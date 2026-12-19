@@ -207,6 +207,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             return ret_ty;
         }
 
+        // Detect mutable array element methods: `arr.push(x)` / `arr.unshift(x)`.
+        if let Some(ret_ty) = self.try_infer_array_push(call, span) {
+            return ret_ty;
+        }
+
         let callee_ty = self.infer_expression(&call.callee);
         let mut arg_tys = Vec::with_capacity(call.arguments.len());
         let mut spread_elem: Option<TypeId> = None;
@@ -214,6 +219,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             match arg {
                 Argument::SpreadElement(spread) => {
                     let spread_span = self.shift_raw_span(spread.span);
+                    self.mark_expr_escaped(&spread.argument);
                     let spread_ty = self.infer_expression(&spread.argument);
                     let elem_ty = match spread_elem {
                         Some(existing) => existing,
@@ -228,6 +234,8 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 }
                 _ => {
                     if let Some(expr) = arg.as_expression() {
+                        // Passing a local object/array into another function escapes it.
+                        self.mark_expr_escaped(expr);
                         let expr_ty = self.infer_expression(expr);
                         if let Some(elem_ty) = spread_elem {
                             self.solver.constrain(expr_ty, elem_ty, self.span_of(expr));
@@ -248,6 +256,60 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             .func_with_rest(arg_tys, spread_elem, ret_ty);
         self.solver.constrain(callee_ty, call_expect, span);
         ret_ty
+    }
+
+    fn try_infer_array_push(&mut self, call: &'a CallExpression<'a>, span: Span) -> Option<TypeId> {
+        let Expression::StaticMemberExpression(member) = &call.callee else {
+            return None;
+        };
+        let method = member.property.name.as_str();
+        if method != "push" && method != "unshift" {
+            return None;
+        }
+        let arr_ty = self.infer_expression(&member.object);
+        // Only intercept when receiver is an Array or an unconstrained/array-bearing Var
+        // (never hijack custom objects that define their own `push` method!).
+        if !self.could_be_array_without_custom_method(arr_ty, method) {
+            return None;
+        }
+        for arg in &call.arguments {
+            match arg {
+                Argument::SpreadElement(spread) => {
+                    let spread_span = self.shift_raw_span(spread.span);
+                    let spread_ty = self.infer_expression(&spread.argument);
+                    let (_, elem_ty) = self.solver.arena.fresh_var(self.level, spread_span);
+                    let req_arr = self.solver.arena.array(elem_ty);
+                    self.solver.constrain(spread_ty, req_arr, spread_span);
+                    self.solver.add_deferred_array_push(arr_ty, elem_ty, span);
+                }
+                _ => {
+                    if let Some(expr) = arg.as_expression() {
+                        self.mark_expr_escaped(expr);
+                        let elem_ty = self.infer_expression(expr);
+                        self.solver.add_deferred_array_push(arr_ty, elem_ty, span);
+                    }
+                }
+            }
+        }
+        Some(self.solver.arena.number())
+    }
+
+    fn could_be_array_without_custom_method(&self, ty: TypeId, method: &str) -> bool {
+        match self.solver.arena.get(ty) {
+            TypeData::Array(_) => true,
+            TypeData::Object { fields, .. } => !fields.contains_key(method) && false,
+            TypeData::Var(v) => {
+                let lowers = &self.solver.arena.var(*v).lower_bounds;
+                if lowers.is_empty() {
+                    true
+                } else {
+                    lowers
+                        .iter()
+                        .any(|&lb| matches!(self.solver.arena.get(lb), TypeData::Array(_)))
+                }
+            }
+            _ => false,
+        }
     }
 
     fn try_infer_correlated_dispatch(
@@ -472,28 +534,71 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             }
         };
 
-        if let AssignmentTarget::AssignmentTargetIdentifier(ident) = &assign.left {
-            let ref_id = ident.reference_id();
-            if let Some(sym_id) = self.scoping.get_reference(ref_id).symbol_id() {
-                self.record_symbol(sym_id, BindingEntry::Mono(new_ty));
-                self.hover_types.push((
-                    self.shift_raw_span(ident.span),
-                    new_ty,
-                    Polarity::Positive,
-                ));
+        match &assign.left {
+            AssignmentTarget::AssignmentTargetIdentifier(ident) => {
+                self.mark_expr_escaped(&assign.right);
+                let ref_id = ident.reference_id();
+                if let Some(sym_id) = self.scoping.get_reference(ref_id).symbol_id() {
+                    self.record_symbol(sym_id, BindingEntry::Mono(new_ty));
+                    self.hover_types.push((
+                        self.shift_raw_span(ident.span),
+                        new_ty,
+                        Polarity::Positive,
+                    ));
+                }
             }
+            AssignmentTarget::StaticMemberExpression(member) => {
+                self.mark_expr_escaped(&assign.right);
+                let prop_name = member.property.name.as_str().to_string();
+                let prop_span = self.shift_raw_span(member.property.span);
+                self.hover_types
+                    .push((prop_span, new_ty, Polarity::Positive));
+
+                // Local strong update if mutating an unescaped local closed object literal.
+                if let Expression::Identifier(obj_ident) = &member.object
+                    && let Some(sym_id) = self
+                        .scoping
+                        .get_reference(obj_ident.reference_id())
+                        .symbol_id()
+                    && !self.escaped_symbols.contains(&sym_id)
+                    && let Some(BindingEntry::Mono(obj_ty)) = self.symbols.get(&sym_id).copied()
+                    && let TypeData::Object { mut fields, open } =
+                        self.solver.arena.get(obj_ty).clone()
+                {
+                    let (_, cell_ty) = self.solver.arena.fresh_var(self.level, prop_span);
+                    self.solver.constrain(new_ty, cell_ty, prop_span);
+                    fields.insert(prop_name, cell_ty);
+                    let updated_obj = self.solver.arena.object(fields, open);
+                    self.record_symbol(sym_id, BindingEntry::Mono(updated_obj));
+                    return new_ty;
+                }
+
+                // Escaped, aliased, or parameter object: perform monotonic weak update.
+                let base_ty = self.infer_expression(&member.object);
+                self.solver
+                    .add_deferred_write_prop(base_ty, prop_name, new_ty, span);
+            }
+            _ => {}
         }
         new_ty
     }
 
-    fn read_assignment_target(&mut self, target: &AssignmentTarget<'_>) -> TypeId {
-        if let AssignmentTarget::AssignmentTargetIdentifier(ident) = target {
-            let ref_id = ident.reference_id();
-            if let Some(sym_id) = self.scoping.get_reference(ref_id).symbol_id() {
-                return self.lookup_symbol(sym_id);
+    fn read_assignment_target(&mut self, target: &'a AssignmentTarget<'a>) -> TypeId {
+        match target {
+            AssignmentTarget::AssignmentTargetIdentifier(ident) => {
+                let ref_id = ident.reference_id();
+                if let Some(sym_id) = self.scoping.get_reference(ref_id).symbol_id() {
+                    return self.lookup_symbol(sym_id);
+                }
+                self.solver.arena.unknown()
             }
+            AssignmentTarget::StaticMemberExpression(member) => {
+                let base_ty = self.infer_expression(&member.object);
+                let prop_name = member.property.name.as_str().to_string();
+                self.constrain_property_read(base_ty, prop_name, self.shift_raw_span(member.span))
+            }
+            _ => self.solver.arena.unknown(),
         }
-        self.solver.arena.unknown()
     }
 
     fn infer_array_expression(&mut self, arr: &'a ArrayExpression<'a>, span: Span) -> TypeId {
@@ -513,6 +618,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 }
                 _ => {
                     if let Some(expr) = elem.as_expression() {
+                        self.mark_expr_escaped(expr);
                         let expr_ty = self.infer_expression(expr);
                         self.solver.constrain(expr_ty, elem_var, self.span_of(expr));
                     }
@@ -529,9 +635,20 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         for prop in &obj.properties {
             match prop {
                 ObjectPropertyKind::ObjectProperty(prop) => {
+                    self.mark_expr_escaped(&prop.value);
                     let val_ty = self.infer_expression(&prop.value);
                     if let Some(key_name) = static_property_key(&prop.key) {
-                        fields.insert(key_name, val_ty);
+                        let stored_ty =
+                            if matches!(self.solver.arena.get(val_ty), TypeData::Func { .. }) {
+                                val_ty
+                            } else {
+                                let prop_span = self.shift_raw_span(prop.span);
+                                let (_, cell_ty) =
+                                    self.solver.arena.fresh_var(self.level, prop_span);
+                                self.solver.constrain(val_ty, cell_ty, prop_span);
+                                cell_ty
+                            };
+                        fields.insert(key_name, stored_ty);
                     } else {
                         open = true;
                     }

@@ -81,6 +81,21 @@ pub enum DeferredConstraint {
         out: TypeId,
         span: Span,
     },
+    /// Weak-update property mutation `base.prop = value`, flowing `value` into the
+    /// mutable field cell of concrete object lower bounds on `base`.
+    WriteProp {
+        base: TypeId,
+        prop: String,
+        value: TypeId,
+        span: Span,
+    },
+    /// Array element mutation `array.push(elem)`, flowing `elem` into the element variable
+    /// of concrete array lower bounds on `array`.
+    ArrayPush {
+        array: TypeId,
+        elem: TypeId,
+        span: Span,
+    },
 }
 
 /// Maximum structural subtyping recursion depth before widening/stopping to guarantee
@@ -168,6 +183,35 @@ impl Solver {
         self.fire_deferred(&constraint);
     }
 
+    /// Register a weak-update property write `base.prop = value`.
+    pub fn add_deferred_write_prop(
+        &mut self,
+        base: TypeId,
+        prop: String,
+        value: TypeId,
+        span: Span,
+    ) {
+        let constraint = DeferredConstraint::WriteProp {
+            base,
+            prop,
+            value,
+            span,
+        };
+        let idx = self.deferred.len();
+        self.deferred.push(constraint.clone());
+        self.watch_vars_in(base, idx);
+        self.fire_deferred(&constraint);
+    }
+
+    /// Register a mutable array push `array.push(elem)`.
+    pub fn add_deferred_array_push(&mut self, array: TypeId, elem: TypeId, span: Span) {
+        let constraint = DeferredConstraint::ArrayPush { array, elem, span };
+        let idx = self.deferred.len();
+        self.deferred.push(constraint.clone());
+        self.watch_vars_in(array, idx);
+        self.fire_deferred(&constraint);
+    }
+
     fn watch_vars_in(&mut self, ty: TypeId, deferred_idx: usize) {
         let mut visited = Vec::new();
         self.watch_vars_rec(ty, deferred_idx, &mut visited);
@@ -217,6 +261,12 @@ impl Solver {
                     DeferredConstraint::CorrelatedCall { table, source, .. } => {
                         self.watch_vars_in(*table, idx);
                         self.watch_vars_in(*source, idx);
+                    }
+                    DeferredConstraint::WriteProp { base, .. } => {
+                        self.watch_vars_in(*base, idx);
+                    }
+                    DeferredConstraint::ArrayPush { array, .. } => {
+                        self.watch_vars_in(*array, idx);
                     }
                 }
                 self.fire_deferred(&c);
@@ -323,6 +373,33 @@ impl Solver {
                             let req_obj = self.arena.object(req, true);
                             self.constrain(table, req_obj, span);
                         }
+                    }
+                }
+            }
+            DeferredConstraint::WriteProp {
+                base,
+                ref prop,
+                value,
+                span,
+            } => {
+                let mut targets = Vec::new();
+                let mut visited = Vec::new();
+                self.collect_concrete_leaves(base, &mut targets, &mut visited);
+                for target in targets {
+                    if let TypeData::Object { fields, .. } = self.arena.get(target).clone()
+                        && let Some(&field_cell) = fields.get(prop)
+                    {
+                        self.constrain(value, field_cell, span);
+                    }
+                }
+            }
+            DeferredConstraint::ArrayPush { array, elem, span } => {
+                let mut targets = Vec::new();
+                let mut visited = Vec::new();
+                self.collect_concrete_leaves(array, &mut targets, &mut visited);
+                for target in targets {
+                    if let TypeData::Array(elem_cell) = *self.arena.get(target) {
+                        self.constrain(elem, elem_cell, span);
                     }
                 }
             }
@@ -693,6 +770,25 @@ impl Solver {
                                 new_table, new_source, key_prop, val_prop, new_out, span,
                             );
                         }
+                        DeferredConstraint::WriteProp {
+                            base,
+                            prop,
+                            value,
+                            span,
+                        } => {
+                            let new_base =
+                                self.instantiate_rec(base, scheme.level, at_level, &mut copies);
+                            let new_val =
+                                self.instantiate_rec(value, scheme.level, at_level, &mut copies);
+                            self.add_deferred_write_prop(new_base, prop, new_val, span);
+                        }
+                        DeferredConstraint::ArrayPush { array, elem, span } => {
+                            let new_arr =
+                                self.instantiate_rec(array, scheme.level, at_level, &mut copies);
+                            let new_elem =
+                                self.instantiate_rec(elem, scheme.level, at_level, &mut copies);
+                            self.add_deferred_array_push(new_arr, new_elem, span);
+                        }
                     }
                 }
             }
@@ -872,6 +968,7 @@ impl Solver {
                             .map(|ub| self.extrude(ub, pol, target_level, cache))
                             .collect();
                         self.arena.var_mut(new_var).upper_bounds = extruded_uppers;
+                        self.wake_watchers(v);
                     }
                 }
                 new_ty

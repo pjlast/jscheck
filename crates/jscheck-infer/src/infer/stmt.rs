@@ -535,15 +535,42 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
     fn infer_variable_declaration(&mut self, decl: &'a VariableDeclaration<'a>) {
         for declarator in &decl.declarations {
+            // Value Restriction (Wright, 1995): only generalize function values and combinator
+            // call results into polymorphic schemes; keep mutable objects/arrays monomorphic
+            // so strong/weak updates target the shared allocation cell.
+            let should_generalize = matches!(
+                declarator.init.as_ref(),
+                Some(
+                    oxc_ast::ast::Expression::ArrowFunctionExpression(_)
+                        | oxc_ast::ast::Expression::FunctionExpression(_)
+                        | oxc_ast::ast::Expression::CallExpression(_)
+                )
+            );
             let outer_level = self.level;
-            self.level += 1;
+            if should_generalize {
+                self.level += 1;
+            }
+            let is_alias = matches!(
+                declarator.init.as_ref(),
+                Some(oxc_ast::ast::Expression::Identifier(_))
+            );
             let init_ty = match &declarator.init {
-                Some(expr) => self.infer_expression(expr),
+                Some(expr) => {
+                    // Assigning an existing object/array binding into a new variable aliases it.
+                    self.mark_expr_escaped(expr);
+                    self.infer_expression(expr)
+                }
                 None => self.solver.arena.undefined(),
             };
             self.level = outer_level;
 
             self.bind_pattern(&declarator.id, init_ty, false, outer_level);
+            if is_alias
+                && let oxc_ast::ast::BindingPattern::BindingIdentifier(ident) = &declarator.id
+                && let Some(sym_id) = ident.symbol_id.get()
+            {
+                self.escaped_symbols.insert(sym_id);
+            }
         }
     }
 }

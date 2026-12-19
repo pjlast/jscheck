@@ -13,6 +13,13 @@ This project stands on decades of programming language theory, static analysis, 
   - Damas & Milner (POPL 1982): <https://doi.org/10.1145/582153.582176>
 - **How we use it:** Generalization levels, let-polymorphism, and instantiating polymorphic function schemes at call sites so `function wrap(x) { return [x]; }` infers `<T>(x: T) => T[]` without annotations.
 
+### Value Restriction for Imperative Polymorphism
+- **Origin:** Andrew K. Wright (*Simple Imperative Polymorphism*, LISP and Symbolic Computation 1995).
+- **Links:**
+  - Paper DOI: <https://doi.org/10.1007/BF01018828>
+  - Wikipedia: <https://en.wikipedia.org/wiki/Value_restriction>
+- **How we use it:** Only function expressions, arrow functions, function declarations, and combinator call results are let-generalized into polymorphic `TypeScheme`s. Mutable object and array allocations (`{}`, `[]`) remain monomorphic at their declaration level so strong/weak updates mutate the true cell rather than cloning fresh copies per reference.
+
 ### Algebraic Subtyping (`MLsub`)
 - **Origin:** Stephen Dolan (PhD Thesis, University of Cambridge, 2017) and Stephen Dolan & Alan Mycroft (*Polymorphism, Subtyping, and Type Inference in MLsub*, POPL 2017).
 - **Links:**
@@ -122,6 +129,6 @@ This project stands on decades of programming language theory, static analysis, 
 
 *(Document any new algorithms, heuristics, or JavaScript-specific extensions invented in this repository as they are developed, explaining why existing prior art was insufficient and how our extension works.)*
 
-### Deferred Polar Operator Constraints (`Add`, `GetProp`, Correlated Union Dispatch)
-- **Why needed:** Classic Simple-sub (Parreaux, ICFP 2020) solves purely structural subtyping constraints (`lhs <: rhs`), whereas JavaScript's `+` operator and dynamic `obj[key]` / `handlers[msg.kind](msg.val)` dispatch are value/type-dependent across call sites (`add(1, 2) -> number` vs. `add("a", "b") -> string`, and correlated union dispatch that strict TypeScript rejects).
-- **How it works:** We attach lightweight `DeferredConstraint` nodes (`Add`, `GetProp`, `CorrelatedCall`) to `VarId`s in `jscheck-types::Solver`. When a polymorphic scheme is instantiated at a call site, deferred constraints referencing generalized variables are cloned transitively alongside those variables and fire lazily as concrete lower bounds arrive. For correlated `table[src.tag](src.payload)` calls over a discriminated union, `CorrelatedCall` distributes the dispatch per object variant of `src` so each handler only receives its matching payload type.
+### Deferred Polar Operator Constraints (`Add`, `GetProp`, `WriteProp`, `ArrayPush`, Correlated Union Dispatch)
+- **Why needed:** Classic Simple-sub (Parreaux, ICFP 2020) solves purely structural subtyping constraints (`lhs <: rhs`), whereas JavaScript's `+` operator, dynamic `obj[key]` / `handlers[msg.kind](msg.val)` dispatch, and in-place mutations across aliases (`o.x = v`, `arr.push(v)`) are value/type-dependent or contravariant write effects across call sites.
+- **How it works:** We attach lightweight `DeferredConstraint` nodes (`Add`, `GetProp`, `CorrelatedCall`, `WriteProp`, `ArrayPush`) to `VarId`s in `jscheck-types::Solver`. When a polymorphic scheme is instantiated at a call site, deferred constraints referencing generalized variables are cloned transitively alongside those variables and fire lazily as concrete lower bounds arrive. Unescaped local object literals use flow-sensitive strong updates (replacing field snapshots), while escaped/aliased objects and mutable arrays receive monotonic weak updates via mutable field/element cells (`TAJS` strong vs. weak update discipline).

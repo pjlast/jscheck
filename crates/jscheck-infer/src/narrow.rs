@@ -462,15 +462,38 @@ fn leaf_matches_fact(solver: &Solver, leaf: TypeId, fact: &NarrowFact) -> bool {
             ..
         } => match data {
             TypeData::Object { fields, open } => match fields.get(prop) {
-                Some(&field_ty) => match solver.arena.get(field_ty) {
-                    TypeData::LiteralStr(lit) => {
-                        let eq = lit == value;
-                        if *positive { eq } else { !eq }
+                Some(&field_ty) => {
+                    let mut leaves = Vec::new();
+                    let mut visited = Vec::new();
+                    let is_open =
+                        collect_narrowable_leaves(solver, field_ty, &mut leaves, &mut visited);
+                    if leaves.is_empty() {
+                        return true;
                     }
-                    // General `string` or variable could match either branch.
-                    TypeData::Prim(Prim::String) | TypeData::Var(_) | TypeData::Unknown => true,
-                    _ => !*positive,
-                },
+                    let mut saw_match = false;
+                    let mut saw_non_match = false;
+                    for leaf in leaves {
+                        match solver.arena.get(leaf) {
+                            TypeData::LiteralStr(lit) => {
+                                if lit == value {
+                                    saw_match = true;
+                                } else {
+                                    saw_non_match = true;
+                                }
+                            }
+                            TypeData::Prim(Prim::String) => {
+                                saw_match = true;
+                                saw_non_match = true;
+                            }
+                            _ => saw_non_match = true,
+                        }
+                    }
+                    if *positive {
+                        saw_match || is_open
+                    } else {
+                        saw_non_match || is_open
+                    }
+                }
                 None => *open || !*positive,
             },
             _ => !*positive,

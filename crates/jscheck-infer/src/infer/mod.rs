@@ -14,7 +14,7 @@ mod stmt;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use jscheck_types::{Polarity, Solver, Span, TypeId, TypeScheme, format_type_with_polarity};
 use oxc_ast::ast::{Expression, Function, Program, PropertyKey};
@@ -86,6 +86,8 @@ pub(crate) fn infer_program_with_env<'a>(
         declared_symbols: HashMap::new(),
         hoisted_schemes: HashMap::new(),
         param_symbols: HashMap::new(),
+        symbol_levels: HashMap::new(),
+        escaped_symbols: HashSet::new(),
         pending_functions: HashMap::new(),
         in_progress_functions: HashMap::new(),
         return_stack: Vec::new(),
@@ -111,6 +113,10 @@ pub(super) struct InferCtx<'a, 'e> {
     /// Finalized hoisted function schemes (persists across branch snapshots when inferred on demand).
     pub(super) hoisted_schemes: HashMap<SymbolId, BindingEntry>,
     pub(super) param_symbols: HashMap<SymbolId, bool>,
+    /// Generalization level at which each binding was declared (used for closure escape detection).
+    pub(super) symbol_levels: HashMap<SymbolId, u32>,
+    /// Bindings whose underlying object/array has escaped or been aliased (requires weak updates).
+    pub(super) escaped_symbols: HashSet<SymbolId>,
     /// Hoisted function declarations in enclosing blocks not yet inferred (demand-driven hoisting).
     pub(super) pending_functions: HashMap<SymbolId, (&'a Function<'a>, u32)>,
     /// Hoisted functions currently being inferred (mapped to their recursion placeholder `TypeId`).
@@ -125,11 +131,26 @@ impl<'a, 'e> InferCtx<'a, 'e> {
     pub(super) fn record_symbol(&mut self, sym_id: SymbolId, entry: BindingEntry) {
         self.symbols.insert(sym_id, entry);
         self.declared_symbols.insert(sym_id, entry);
+        self.symbol_levels.entry(sym_id).or_insert(self.level);
         if self.write_globals
             && self.scoping.symbol_scope_id(sym_id) == self.scoping.root_scope_id()
         {
             let name = self.scoping.symbol_name(sym_id).to_string();
             self.globals.insert(name, entry);
+        }
+    }
+
+    /// Mark an identifier expression's binding as escaped/aliased so subsequent property
+    /// mutations downgrade from strong updates to monotonic weak updates.
+    pub(super) fn mark_expr_escaped(&mut self, expr: &Expression<'_>) {
+        match expr {
+            Expression::Identifier(ident) => {
+                if let Some(sym_id) = self.scoping.get_reference(ident.reference_id()).symbol_id() {
+                    self.escaped_symbols.insert(sym_id);
+                }
+            }
+            Expression::ParenthesizedExpression(p) => self.mark_expr_escaped(&p.expression),
+            _ => {}
         }
     }
 
@@ -149,6 +170,12 @@ impl<'a, 'e> InferCtx<'a, 'e> {
     }
 
     pub(super) fn lookup_symbol(&mut self, sym_id: SymbolId) -> TypeId {
+        // Capturing an outer binding from inside a nested closure escapes it.
+        if let Some(&decl_level) = self.symbol_levels.get(&sym_id)
+            && self.level > decl_level
+        {
+            self.escaped_symbols.insert(sym_id);
+        }
         if let Some(&placeholder) = self.in_progress_functions.get(&sym_id) {
             return placeholder;
         }

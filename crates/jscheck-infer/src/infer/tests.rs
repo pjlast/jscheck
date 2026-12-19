@@ -574,6 +574,75 @@ const nested = nest(10);
 }
 
 #[test]
+fn supports_reassignment_strong_updates_array_push_and_escape_widening() {
+    assert_inline(
+        r#"
+// Sequential flow-sensitive local variable reassignment
+let x = 1;
+const before = x;
+//    ^? number
+x = "now-string";
+const after = x;
+//    ^? string
+
+// Local unescaped object literal — strong updates (TEST_CORPUS §6)
+function makeUser(name) {
+  const obj = {};
+  obj.name = name;
+  obj.active = true;
+  return obj;
+}
+const u = makeUser("Ada");
+//    ^? { active: boolean, name: string }
+
+// Local unescaped strong overwrite replaces the field type
+const local = { count: 1 };
+local.count = "one";
+const overwritten = local.count;
+//    ^? string
+
+// Local empty array evolution via `.push()` (TEST_CORPUS §6)
+function collect() {
+  const items = [];
+  items.push(1);
+  items.push(2);
+  return items;
+}
+const nums = collect();
+//    ^? number[]
+
+// Escaped mutation across function call — weak update widens (TEST_CORPUS §6)
+const shared = { x: 1 };
+function mutate(o) {
+  o.x = "changed";
+}
+mutate(shared);
+const val = shared.x;
+//    ^? number | string
+
+// Aliased local mutation — weak update widens both aliases
+const orig = { flag: true };
+const alias = orig;
+alias.flag = 0;
+const origFlag = orig.flag;
+//    ^? number | boolean
+const aliasFlag = alias.flag;
+//    ^? number | boolean
+
+// Polymorphic array push helper
+function pushInto(arr, item) {
+  arr.push(item);
+}
+const bag = [];
+pushInto(bag, "a");
+pushInto(bag, 10);
+const bagRef = bag;
+//    ^? (number | string)[]
+"#,
+    );
+}
+
+#[test]
 fn terminates_cleanly_on_y_combinator_self_application() {
     assert_inline(
         r#"
