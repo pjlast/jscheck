@@ -11,6 +11,13 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
+[workspace.dependencies]
+oxc_allocator = "0.163.0"
+oxc_diagnostics = "0.163.0"
+oxc_parser = "0.163.0"
+oxc_semantic = "0.163.0"
+oxc_span = "0.163.0"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

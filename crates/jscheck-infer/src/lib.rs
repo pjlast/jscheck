@@ -1,7 +1,11 @@
 //! JavaScript frontend, intra-procedural CFG lowering, constraint generation,
 //! and Success-Typing diagnostics.
 
+mod frontend;
+
 use jscheck_types::Span;
+
+pub use frontend::analyze_source;
 
 /// Severity of a diagnostic emitted by the analyzer.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -28,6 +32,35 @@ impl Diagnostic {
     }
 }
 
+/// Information about a lexical binding discovered in a JS file.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct BindingInfo {
+    pub name: String,
+    pub span: Span,
+    pub scope_id: u32,
+    pub inferred_type: String,
+}
+
+/// Owned, lifetime-free result of analyzing a single JavaScript file.
+#[derive(Clone, Eq, PartialEq, Debug, Default)]
+pub struct AnalysisResult {
+    pub bindings: Vec<BindingInfo>,
+    pub hover_entries: Vec<(Span, String)>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub fatal_parse_error: bool,
+}
+
+impl AnalysisResult {
+    /// Look up the narrowest inferred type span covering the given byte offset.
+    pub fn type_at_offset(&self, offset: u32) -> Option<(&str, Span)> {
+        self.hover_entries
+            .iter()
+            .filter(|(span, _)| span.start <= offset && offset < span.end)
+            .min_by_key(|(span, _)| span.end.saturating_sub(span.start))
+            .map(|(span, ty)| (ty.as_str(), *span))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -38,5 +71,78 @@ mod tests {
         assert_eq!(d.severity, Severity::Error);
         assert_eq!(d.span, Span::new(0, 3));
         assert_eq!(d.message, "cannot call number");
+    }
+
+    #[test]
+    fn parses_valid_js_and_resolves_bindings() {
+        let src = r#"
+function wrap(x) {
+  return [x];
+}
+const a = wrap("hello");
+"#;
+        let res = analyze_source(src, "test.js");
+        assert!(!res.fatal_parse_error);
+        assert!(
+            res.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            res.diagnostics
+        );
+
+        let names: Vec<&str> = res.bindings.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, vec!["wrap", "x", "a"]);
+
+        // `x` is declared in an inner scope, while `wrap` and `a` share the root scope.
+        assert_eq!(res.bindings[0].scope_id, res.bindings[2].scope_id);
+        assert_ne!(res.bindings[0].scope_id, res.bindings[1].scope_id);
+    }
+
+    #[test]
+    fn recovers_from_recoverable_syntax_errors_and_extracts_bindings() {
+        let src = r#"
+const ok = 123;
+const missingInit;
+const after = "still here";
+"#;
+        let res = analyze_source(src, "recoverable.js");
+        assert!(!res.fatal_parse_error);
+        assert!(!res.diagnostics.is_empty(), "expected syntax diagnostic");
+
+        let names: Vec<&str> = res.bindings.iter().map(|b| b.name.as_str()).collect();
+        assert!(names.contains(&"ok"));
+        assert!(names.contains(&"missingInit"));
+        assert!(names.contains(&"after"));
+    }
+
+    #[test]
+    fn reports_fatal_syntax_errors_without_panicking() {
+        let src = "const broken = ;";
+        let res = analyze_source(src, "fatal.js");
+        assert!(res.fatal_parse_error);
+        assert!(!res.diagnostics.is_empty(), "expected syntax diagnostic");
+    }
+
+    #[test]
+    fn parses_esm_and_cjs_files() {
+        let esm = "export const answer = 42;\n";
+        let res = analyze_source(esm, "mod.mjs");
+        assert!(res.diagnostics.is_empty());
+        assert_eq!(res.bindings.len(), 1);
+        assert_eq!(res.bindings[0].name, "answer");
+
+        let cjs = "const x = require('./foo');\nmodule.exports = x;\n";
+        let res_cjs = analyze_source(cjs, "mod.cjs");
+        assert!(res_cjs.diagnostics.is_empty());
+        assert_eq!(res_cjs.bindings[0].name, "x");
+    }
+
+    #[test]
+    fn looks_up_type_at_byte_offset() {
+        let src = "const greeting = 'hi';";
+        let res = analyze_source(src, "test.js");
+        let offset = u32::try_from(src.find("greeting").unwrap()).unwrap();
+        let (ty, span) = res.type_at_offset(offset).expect("expected hover type");
+        assert_eq!(ty, "unknown");
+        assert_eq!(&src[span.start as usize..span.end as usize], "greeting");
     }
 }
