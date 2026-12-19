@@ -1,0 +1,421 @@
+//! Control-flow type narrowing predicate extraction and type refinement.
+//!
+//! Supports `typeof x === "..."`, `x === null` / `x != null`, `x === undefined`,
+//! truthiness (`if (x)` / `if (!x)`), compound `&&`/`||` guards (via De Morgan's law),
+//! `"prop" in obj`, and `Array.isArray(x)`.
+
+use std::collections::BTreeMap;
+
+use jscheck_types::{Prim, Solver, TypeData, TypeId};
+use oxc_ast::ast::{BinaryOperator, Expression, LogicalOperator, UnaryOperator};
+use oxc_semantic::{Scoping, SymbolId};
+
+/// A single flow-sensitive narrowing fact extracted from a branch condition.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub(crate) enum NarrowFact {
+    Typeof {
+        sym: SymbolId,
+        tag: String,
+        positive: bool,
+    },
+    NullCheck {
+        sym: SymbolId,
+        include_undefined: bool,
+        positive: bool,
+    },
+    UndefinedCheck {
+        sym: SymbolId,
+        positive: bool,
+    },
+    Truthy {
+        sym: SymbolId,
+        positive: bool,
+    },
+    HasProp {
+        sym: SymbolId,
+        prop: String,
+        positive: bool,
+    },
+    IsArray {
+        sym: SymbolId,
+        positive: bool,
+    },
+}
+
+impl NarrowFact {
+    pub(crate) fn symbol(&self) -> SymbolId {
+        match self {
+            Self::Typeof { sym, .. }
+            | Self::NullCheck { sym, .. }
+            | Self::UndefinedCheck { sym, .. }
+            | Self::Truthy { sym, .. }
+            | Self::HasProp { sym, .. }
+            | Self::IsArray { sym, .. } => *sym,
+        }
+    }
+}
+
+/// Extract narrowing facts that hold when `expr` evaluates to `truthy` (`true` for then-branch,
+/// `false` for else-branch).
+pub(crate) fn extract_facts(
+    expr: &Expression<'_>,
+    scoping: &Scoping,
+    truthy: bool,
+) -> Vec<NarrowFact> {
+    let mut facts = Vec::new();
+    extract_facts_into(expr, scoping, truthy, &mut facts);
+    facts
+}
+
+fn extract_facts_into(
+    expr: &Expression<'_>,
+    scoping: &Scoping,
+    truthy: bool,
+    out: &mut Vec<NarrowFact>,
+) {
+    match expr {
+        Expression::ParenthesizedExpression(paren) => {
+            extract_facts_into(&paren.expression, scoping, truthy, out);
+        }
+        Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::LogicalNot => {
+            extract_facts_into(&unary.argument, scoping, !truthy, out);
+        }
+        Expression::LogicalExpression(logical) => match (logical.operator, truthy) {
+            // `a && b` is true => both `a` and `b` are true.
+            (LogicalOperator::And, true) => {
+                extract_facts_into(&logical.left, scoping, true, out);
+                extract_facts_into(&logical.right, scoping, true, out);
+            }
+            // `a || b` is false => both `a` and `b` are false (De Morgan).
+            (LogicalOperator::Or, false) => {
+                extract_facts_into(&logical.left, scoping, false, out);
+                extract_facts_into(&logical.right, scoping, false, out);
+            }
+            _ => {}
+        },
+        Expression::Identifier(ident) => {
+            if let Some(sym) = scoping.get_reference(ident.reference_id()).symbol_id() {
+                out.push(NarrowFact::Truthy {
+                    sym,
+                    positive: truthy,
+                });
+            }
+        }
+        Expression::BinaryExpression(bin) => {
+            match bin.operator {
+                BinaryOperator::StrictEquality
+                | BinaryOperator::Equality
+                | BinaryOperator::StrictInequality
+                | BinaryOperator::Inequality => {
+                    let is_eq = matches!(
+                        bin.operator,
+                        BinaryOperator::StrictEquality | BinaryOperator::Equality
+                    );
+                    let is_loose = matches!(
+                        bin.operator,
+                        BinaryOperator::Equality | BinaryOperator::Inequality
+                    );
+                    let positive = if is_eq { truthy } else { !truthy };
+
+                    // Check `typeof x === "tag"` and `"tag" === typeof x`.
+                    if let Some((sym, tag)) = extract_typeof_pair(&bin.left, &bin.right, scoping)
+                        .or_else(|| extract_typeof_pair(&bin.right, &bin.left, scoping))
+                    {
+                        out.push(NarrowFact::Typeof { sym, tag, positive });
+                        return;
+                    }
+
+                    // Check `x === null` / `x == null` / `x === undefined` (both sides).
+                    if let Some(fact) =
+                        extract_nullish_pair(&bin.left, &bin.right, scoping, is_loose, positive)
+                            .or_else(|| {
+                                extract_nullish_pair(
+                                    &bin.right, &bin.left, scoping, is_loose, positive,
+                                )
+                            })
+                    {
+                        out.push(fact);
+                    }
+                }
+                BinaryOperator::In => {
+                    if let (Some(prop), Some(sym)) = (
+                        string_literal_value(&bin.left),
+                        ident_symbol(&bin.right, scoping),
+                    ) {
+                        out.push(NarrowFact::HasProp {
+                            sym,
+                            prop,
+                            positive: truthy,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        Expression::CallExpression(call) => {
+            // `Array.isArray(x)`
+            if let Expression::StaticMemberExpression(member) = &call.callee
+                && let Expression::Identifier(obj) = &member.object
+                && obj.name.as_str() == "Array"
+                && member.property.name.as_str() == "isArray"
+                && let Some(arg) = call.arguments.first().and_then(|a| a.as_expression())
+                && let Some(sym) = ident_symbol(arg, scoping)
+            {
+                out.push(NarrowFact::IsArray {
+                    sym,
+                    positive: truthy,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_typeof_pair(
+    lhs: &Expression<'_>,
+    rhs: &Expression<'_>,
+    scoping: &Scoping,
+) -> Option<(SymbolId, String)> {
+    let Expression::UnaryExpression(unary) = lhs else {
+        return None;
+    };
+    if unary.operator != UnaryOperator::Typeof {
+        return None;
+    }
+    let sym = ident_symbol(&unary.argument, scoping)?;
+    let tag = string_literal_value(rhs)?;
+    Some((sym, tag))
+}
+
+fn extract_nullish_pair(
+    ident_side: &Expression<'_>,
+    lit_side: &Expression<'_>,
+    scoping: &Scoping,
+    is_loose: bool,
+    positive: bool,
+) -> Option<NarrowFact> {
+    let sym = ident_symbol(ident_side, scoping)?;
+    match lit_side {
+        Expression::NullLiteral(_) => Some(NarrowFact::NullCheck {
+            sym,
+            include_undefined: is_loose,
+            positive,
+        }),
+        Expression::Identifier(id)
+            if id.name.as_str() == "undefined"
+                && scoping
+                    .get_reference(id.reference_id())
+                    .symbol_id()
+                    .is_none() =>
+        {
+            if is_loose {
+                Some(NarrowFact::NullCheck {
+                    sym,
+                    include_undefined: true,
+                    positive,
+                })
+            } else {
+                Some(NarrowFact::UndefinedCheck { sym, positive })
+            }
+        }
+        _ => None,
+    }
+}
+
+fn ident_symbol(expr: &Expression<'_>, scoping: &Scoping) -> Option<SymbolId> {
+    match expr {
+        Expression::Identifier(ident) => scoping.get_reference(ident.reference_id()).symbol_id(),
+        Expression::ParenthesizedExpression(p) => ident_symbol(&p.expression, scoping),
+        _ => None,
+    }
+}
+
+fn string_literal_value(expr: &Expression<'_>) -> Option<String> {
+    match expr {
+        Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
+        Expression::ParenthesizedExpression(p) => string_literal_value(&p.expression),
+        _ => None,
+    }
+}
+
+/// Refine `ty` according to a single [`NarrowFact`], returning the narrowed [`TypeId`].
+pub(crate) fn narrow_type(solver: &mut Solver, ty: TypeId, fact: &NarrowFact) -> TypeId {
+    let mut leaves = Vec::new();
+    let mut visited = Vec::new();
+    let has_unconstrained = collect_narrowable_leaves(solver, ty, &mut leaves, &mut visited);
+
+    // If `ty` is purely an unconstrained type variable (e.g. an uncalled function parameter),
+    // narrow positive guards directly to the proven runtime type without polluting outer bounds.
+    if leaves.is_empty() && has_unconstrained {
+        return narrow_unconstrained(solver, ty, fact);
+    }
+
+    if leaves.is_empty() {
+        return ty;
+    }
+
+    let kept: Vec<TypeId> = leaves
+        .into_iter()
+        .filter(|&leaf| leaf_matches_fact(solver, leaf, fact))
+        .collect();
+
+    if kept.is_empty() && has_unconstrained {
+        narrow_unconstrained(solver, ty, fact)
+    } else {
+        solver.arena.union(kept)
+    }
+}
+
+/// Collect concrete union/lower-bound leaves of `ty`. Returns `true` if an unconstrained
+/// `Var` or `Unknown`/`Dynamic` was encountered.
+fn collect_narrowable_leaves(
+    solver: &Solver,
+    ty: TypeId,
+    out: &mut Vec<TypeId>,
+    visited: &mut Vec<TypeId>,
+) -> bool {
+    if visited.contains(&ty) {
+        return false;
+    }
+    visited.push(ty);
+    match solver.arena.get(ty) {
+        TypeData::Union(ms) => {
+            let mut open = false;
+            for &m in ms {
+                open |= collect_narrowable_leaves(solver, m, out, visited);
+            }
+            open
+        }
+        TypeData::Var(v) => {
+            let lowers = &solver.arena.var(*v).lower_bounds;
+            if lowers.is_empty() {
+                true
+            } else {
+                let mut open = false;
+                for &lb in lowers {
+                    open |= collect_narrowable_leaves(solver, lb, out, visited);
+                }
+                open
+            }
+        }
+        TypeData::Unknown | TypeData::Dynamic => true,
+        TypeData::Never => false,
+        _ => {
+            if !out.contains(&ty) {
+                out.push(ty);
+            }
+            false
+        }
+    }
+}
+
+fn narrow_unconstrained(solver: &mut Solver, orig: TypeId, fact: &NarrowFact) -> TypeId {
+    match fact {
+        NarrowFact::Typeof {
+            tag,
+            positive: true,
+            ..
+        } => match tag.as_str() {
+            "string" => solver.arena.string(),
+            "number" => solver.arena.number(),
+            "boolean" => solver.arena.boolean(),
+            "undefined" => solver.arena.undefined(),
+            "bigint" => solver.arena.bigint(),
+            "symbol" => solver.arena.symbol(),
+            _ => orig,
+        },
+        NarrowFact::NullCheck {
+            include_undefined,
+            positive: true,
+            ..
+        } => {
+            if *include_undefined {
+                let n = solver.arena.null();
+                let u = solver.arena.undefined();
+                solver.arena.union(vec![n, u])
+            } else {
+                solver.arena.null()
+            }
+        }
+        NarrowFact::UndefinedCheck { positive: true, .. } => solver.arena.undefined(),
+        NarrowFact::IsArray { positive: true, .. } => {
+            let u = solver.arena.unknown();
+            solver.arena.array(u)
+        }
+        NarrowFact::HasProp {
+            prop,
+            positive: true,
+            ..
+        } => {
+            let mut fields = BTreeMap::new();
+            fields.insert(prop.clone(), solver.arena.unknown());
+            solver.arena.object(fields, true)
+        }
+        _ => orig,
+    }
+}
+
+fn leaf_matches_fact(solver: &Solver, leaf: TypeId, fact: &NarrowFact) -> bool {
+    let data = solver.arena.get(leaf);
+    match fact {
+        NarrowFact::Typeof { tag, positive, .. } => {
+            let matches = matches!(
+                (data, tag.as_str()),
+                (TypeData::Prim(Prim::String), "string")
+                    | (TypeData::Prim(Prim::Number), "number")
+                    | (TypeData::Prim(Prim::Boolean), "boolean")
+                    | (TypeData::Prim(Prim::Undefined), "undefined")
+                    | (TypeData::Prim(Prim::BigInt), "bigint")
+                    | (TypeData::Prim(Prim::Symbol), "symbol")
+                    | (TypeData::Func { .. }, "function")
+                    | (
+                        TypeData::Prim(Prim::Null) | TypeData::Object { .. } | TypeData::Array(_),
+                        "object"
+                    )
+            );
+            if *positive { matches } else { !matches }
+        }
+        NarrowFact::NullCheck {
+            include_undefined,
+            positive,
+            ..
+        } => {
+            let is_match = matches!(data, TypeData::Prim(Prim::Null))
+                || (*include_undefined && matches!(data, TypeData::Prim(Prim::Undefined)));
+            if *positive { is_match } else { !is_match }
+        }
+        NarrowFact::UndefinedCheck { positive, .. } => {
+            let is_undef = matches!(data, TypeData::Prim(Prim::Undefined));
+            if *positive { is_undef } else { !is_undef }
+        }
+        NarrowFact::Truthy { positive, .. } => {
+            if *positive {
+                // Truthy branch eliminates guaranteed-falsy null/undefined.
+                !matches!(data, TypeData::Prim(Prim::Null | Prim::Undefined))
+            } else {
+                // Falsy branch keeps null/undefined and primitives that have falsy values (0, "", false, 0n).
+                // Objects, arrays, and functions are always truthy in JS!
+                !matches!(
+                    data,
+                    TypeData::Object { .. } | TypeData::Array(_) | TypeData::Func { .. }
+                )
+            }
+        }
+        NarrowFact::HasProp { prop, positive, .. } => match data {
+            TypeData::Object { fields, open } => {
+                if fields.contains_key(prop) {
+                    *positive
+                } else if *open {
+                    true
+                } else {
+                    !*positive
+                }
+            }
+            _ => !*positive,
+        },
+        NarrowFact::IsArray { positive, .. } => {
+            let is_arr = matches!(data, TypeData::Array(_));
+            if *positive { is_arr } else { !is_arr }
+        }
+    }
+}

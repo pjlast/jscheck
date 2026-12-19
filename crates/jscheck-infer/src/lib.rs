@@ -4,6 +4,7 @@
 mod frontend;
 pub mod html;
 mod infer;
+mod narrow;
 pub mod test_harness;
 
 use jscheck_types::Span;

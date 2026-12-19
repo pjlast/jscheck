@@ -25,6 +25,7 @@ use oxc_semantic::{Scoping, SymbolId};
 use oxc_span::GetSpan;
 
 use crate::BindingInfo;
+use crate::narrow::{NarrowFact, extract_facts, narrow_type};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(crate) enum BindingEntry {
@@ -82,6 +83,7 @@ pub(crate) fn infer_program_with_env(
         base_offset,
         level: 0,
         symbols: HashMap::new(),
+        declared_symbols: HashMap::new(),
         param_symbols: HashMap::new(),
         return_stack: Vec::new(),
         terminated: false,
@@ -101,6 +103,8 @@ struct InferCtx<'a, 'e> {
     base_offset: u32,
     level: u32,
     symbols: HashMap<SymbolId, BindingEntry>,
+    /// Preserves inferred types for bindings declared inside branch-local blocks (`then`/`else`/`case`).
+    declared_symbols: HashMap<SymbolId, BindingEntry>,
     param_symbols: HashMap<SymbolId, bool>,
     return_stack: Vec<ReturnFrame>,
     /// True once control flow in the current path has unconditionally returned or thrown.
@@ -111,6 +115,7 @@ struct InferCtx<'a, 'e> {
 impl<'a, 'e> InferCtx<'a, 'e> {
     fn record_symbol(&mut self, sym_id: SymbolId, entry: BindingEntry) {
         self.symbols.insert(sym_id, entry);
+        self.declared_symbols.insert(sym_id, entry);
         if self.write_globals
             && self.scoping.symbol_scope_id(sym_id) == self.scoping.root_scope_id()
         {
@@ -251,14 +256,19 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         let span = self.shift_raw_span(if_stmt.span);
         let base_symbols = self.symbols.clone();
 
-        // Consequent branch.
+        let then_facts = extract_facts(&if_stmt.test, self.scoping, true);
+        let else_facts = extract_facts(&if_stmt.test, self.scoping, false);
+
+        // Consequent branch with positive narrowing facts.
         self.terminated = false;
+        self.apply_narrow_facts(&then_facts);
         self.infer_statement(&if_stmt.consequent);
         let then_symbols = std::mem::replace(&mut self.symbols, base_symbols);
         let then_terminated = self.terminated;
 
-        // Alternate branch.
+        // Alternate branch with negative narrowing facts.
         self.terminated = false;
+        self.apply_narrow_facts(&else_facts);
         if let Some(alt) = &if_stmt.alternate {
             self.infer_statement(alt);
         }
@@ -272,6 +282,19 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             else_terminated,
             span,
         );
+    }
+
+    fn apply_narrow_facts(&mut self, facts: &[NarrowFact]) {
+        for fact in facts {
+            let sym = fact.symbol();
+            if let Some(&entry) = self.symbols.get(&sym) {
+                let current_ty = self.resolve_entry(entry);
+                let narrowed = narrow_type(self.solver, current_ty, fact);
+                if narrowed != current_ty {
+                    self.symbols.insert(sym, BindingEntry::Mono(narrowed));
+                }
+            }
+        }
     }
 
     fn infer_switch_statement(&mut self, switch_stmt: &SwitchStatement<'_>) {
@@ -997,10 +1020,14 @@ impl<'a, 'e> InferCtx<'a, 'e> {
     ) -> TypeId {
         self.infer_expression(&cond.test);
         let base_symbols = self.symbols.clone();
+        let then_facts = extract_facts(&cond.test, self.scoping, true);
+        let else_facts = extract_facts(&cond.test, self.scoping, false);
 
+        self.apply_narrow_facts(&then_facts);
         let cons_ty = self.infer_expression(&cond.consequent);
         let cons_symbols = std::mem::replace(&mut self.symbols, base_symbols);
 
+        self.apply_narrow_facts(&else_facts);
         let alt_ty = self.infer_expression(&cond.alternate);
         let alt_symbols = std::mem::take(&mut self.symbols);
 
@@ -1185,7 +1212,12 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 Polarity::Positive
             };
 
-            let inferred_type = match self.symbols.get(&symbol_id).copied() {
+            let inferred_type = match self
+                .symbols
+                .get(&symbol_id)
+                .or_else(|| self.declared_symbols.get(&symbol_id))
+                .copied()
+            {
                 Some(BindingEntry::Mono(ty)) => {
                     format_type_with_polarity(&self.solver.arena, ty, polarity)
                 }
@@ -1608,6 +1640,75 @@ function switchTest(k) {
 }
 const sw = switchTest(1);
 //    ^? number | string | boolean
+"#,
+        );
+    }
+
+    #[test]
+    fn narrows_types_across_typeof_nullish_truthiness_in_and_is_array() {
+        assert_inline(
+            r#"
+// typeof narrowing on a concrete union
+const mixed = true ? "hi" : 42;
+if (typeof mixed === "string") {
+  const s = mixed;
+  //    ^? string
+} else {
+  const n = mixed;
+  //    ^? number
+}
+
+// Early-return typeof guard narrows the remainder of the function!
+function onlyString(v) {
+  if (typeof v !== "string") {
+    return "fallback";
+  }
+  const narrowed = v;
+  //    ^? string
+  return narrowed;
+}
+const r = onlyString(123);
+//    ^? string
+
+// Nullish narrowing (`!= null` strips both null and undefined)
+const maybe = true ? "ok" : (false ? null : undefined);
+if (maybe != null) {
+  const present = maybe;
+  //    ^? string
+} else {
+  const absent = maybe;
+  //    ^? null | undefined
+}
+
+// Truthiness guard & compound `&&`
+if (maybe) {
+  const truthy = maybe;
+  //    ^? string
+}
+
+// `"prop" in obj` narrowing on structural union
+const shape = true ? { radius: 10 } : { width: 5, height: 8 };
+if ("radius" in shape) {
+  const rad = shape.radius;
+  //    ^? number
+} else {
+  const w = shape.width;
+  //    ^? number
+}
+
+// `Array.isArray(x)` narrowing
+const arrOrStr = true ? [1, 2] : "hello";
+if (Array.isArray(arrOrStr)) {
+  const first = arrOrStr[0];
+  //    ^? number
+} else {
+  const strVal = arrOrStr;
+  //    ^? string
+}
+
+// Ternary narrowing
+const ternNarrow = typeof mixed === "number" ? mixed : 0;
+//    ^? number
 "#,
         );
     }
