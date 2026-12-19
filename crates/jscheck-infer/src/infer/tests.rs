@@ -891,6 +891,91 @@ const r2 = maybeRun({ run: () => "ok" });
 }
 
 #[test]
+fn emits_success_typing_errors_with_provenance_and_zero_false_positives() {
+    // TEST_CORPUS §8: guaranteed runtime crashes produce errors with accurate spans.
+    assert_inline(
+        r#"
+function getPort() {
+  return 8080;
+}
+const port = getPort();
+port();
+// ^ @error: cannot call value of type `number`
+
+function findNothing() {
+  return null;
+}
+const nothing = findNothing();
+nothing.foo;
+// ^ @error: cannot read property `foo` of `null`
+
+function greet(user) {
+  return user.name.toUpperCase();
+}
+greet({ name: 123 });
+// @error: property `toUpperCase` does not exist on `number`
+
+const counter = {
+  value: 0,
+  inc() {
+    this.value += 1;
+    return this.value;
+  },
+};
+const detached = counter.inc;
+detached();
+// @error: cannot read property `value` of `undefined`
+"#,
+    );
+
+    // TEST_CORPUS §8: valid dynamic idioms MUST produce ZERO errors!
+    assert_inline(
+        r#"
+function maybeRun(x) {
+  if (x) {
+    return x.run();
+  }
+  return null;
+}
+maybeRun(null);
+// @no-error
+
+// Union containing a callable branch might succeed at runtime — no hard error!
+const maybeFn = true ? (() => 42) : null;
+const res = maybeFn();
+//    ^? number
+// @no-error
+
+// Dynamic boundary never produces false-positive errors
+function readDyn(obj, key) {
+  if (typeof key === "string") {
+    return obj[key];
+  }
+  return null;
+}
+const d = readDyn({}, "any");
+const deep = d.anything.nested();
+// @no-error
+"#,
+    );
+
+    // HTML `<script>` Success-Typing error maps to exact host `.html` line & column!
+    assert_inline_html(
+        r#"<!doctype html>
+<html>
+  <body>
+    <script>
+      const count = 42;
+      count();
+      // ^ @error: cannot call value of type `number`
+    </script>
+  </body>
+</html>
+"#,
+    );
+}
+
+#[test]
 fn terminates_cleanly_on_y_combinator_self_application() {
     assert_inline(
         r#"

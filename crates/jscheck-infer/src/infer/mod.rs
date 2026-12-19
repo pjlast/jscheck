@@ -17,13 +17,14 @@ mod tests;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use jscheck_types::{
-    ClassId, Polarity, Solver, Span, TypeConflict, TypeId, TypeScheme, format_type_with_polarity,
+    ClassId, ConflictReason, Polarity, Solver, Span, TypeConflict, TypeId, TypeScheme, format_type,
+    format_type_with_polarity,
 };
 use oxc_ast::ast::{Expression, Function, Program, PropertyKey};
 use oxc_semantic::{Scoping, SymbolId};
 use oxc_span::GetSpan;
 
-use crate::BindingInfo;
+use crate::{BindingInfo, Diagnostic};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(crate) enum BindingEntry {
@@ -63,6 +64,7 @@ pub(super) enum Undefinedness {
 pub struct InferredSlice {
     pub bindings: Vec<BindingInfo>,
     pub hover_entries: Vec<(Span, String)>,
+    pub diagnostics: Vec<Diagnostic>,
     pub type_conflicts: Vec<TypeConflict>,
 }
 
@@ -272,12 +274,58 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             hover_entries.push((span, rendered));
         }
 
+        let type_conflicts = self.solver.conflicts().to_vec();
+        let diagnostics = conflicts_to_diagnostics(&self.solver.arena, &type_conflicts);
+
         InferredSlice {
             bindings,
             hover_entries,
-            type_conflicts: self.solver.conflicts().to_vec(),
+            diagnostics,
+            type_conflicts,
         }
     }
+}
+
+/// Convert provable solver conflicts into Success-Typing diagnostics with secondary provenance labels.
+///
+/// Only guaranteed runtime failures (`NotCallable`, `InvalidPropertyAccess`) produce hard errors
+/// (Lindahl & Sagonas, PPDP 2006).
+fn conflicts_to_diagnostics(
+    arena: &jscheck_types::TypeArena,
+    conflicts: &[TypeConflict],
+) -> Vec<Diagnostic> {
+    let mut seen = HashSet::new();
+    let mut diagnostics = Vec::new();
+
+    for conflict in conflicts {
+        let lhs_str = format_type(arena, conflict.lhs);
+        let message = match &conflict.reason {
+            ConflictReason::NotCallable => format!("cannot call value of type `{lhs_str}`"),
+            ConflictReason::InvalidPropertyAccess { property } => {
+                if lhs_str == "null" || lhs_str == "undefined" {
+                    format!("cannot read property `{property}` of `{lhs_str}`")
+                } else {
+                    format!("property `{property}` does not exist on `{lhs_str}`")
+                }
+            }
+            ConflictReason::IncompatibleTypes => continue,
+        };
+
+        if !seen.insert((conflict.span, message.clone())) {
+            continue;
+        }
+
+        let mut diag = Diagnostic::error(conflict.span, message);
+        if let Some(origin) = conflict.origin_span
+            && origin != conflict.span
+            && origin != Span::default()
+        {
+            diag = diag.with_label(origin, format!("value of type `{lhs_str}` originated here"));
+        }
+        diagnostics.push(diag);
+    }
+
+    diagnostics
 }
 
 pub(super) fn static_property_key(key: &PropertyKey<'_>) -> Option<String> {

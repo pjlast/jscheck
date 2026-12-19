@@ -97,6 +97,7 @@ fn analyze_js_slice(
         };
         bindings = inferred.bindings;
         hover_entries = inferred.hover_entries;
+        diagnostics.extend(inferred.diagnostics);
         type_conflicts = inferred.type_conflicts;
     }
 

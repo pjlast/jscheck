@@ -18,12 +18,20 @@ pub enum Severity {
     Warning,
 }
 
-/// A single diagnostic with primary span and message.
+/// Secondary provenance label pointing to where an incompatible value originated.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct DiagnosticLabel {
+    pub span: Span,
+    pub message: String,
+}
+
+/// A single diagnostic with primary span, message, and optional provenance labels.
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub struct Diagnostic {
     pub severity: Severity,
     pub span: Span,
     pub message: String,
+    pub labels: Vec<DiagnosticLabel>,
 }
 
 impl Diagnostic {
@@ -32,7 +40,16 @@ impl Diagnostic {
             severity: Severity::Error,
             span,
             message: message.into(),
+            labels: Vec::new(),
         }
+    }
+
+    pub fn with_label(mut self, span: Span, message: impl Into<String>) -> Self {
+        self.labels.push(DiagnosticLabel {
+            span,
+            message: message.into(),
+        });
+        self
     }
 }
 
