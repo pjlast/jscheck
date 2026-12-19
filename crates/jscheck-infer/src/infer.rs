@@ -12,8 +12,9 @@ use jscheck_types::{
 };
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression,
-    BindingPattern, CallExpression, Declaration, Expression, FormalParameters, Function,
-    FunctionBody, ObjectExpression, ObjectPropertyKind, Program, PropertyKey, Statement,
+    BinaryExpression, BinaryOperator, BindingPattern, CallExpression, Declaration, Expression,
+    FormalParameters, Function, FunctionBody, LogicalExpression, LogicalOperator, ObjectExpression,
+    ObjectPropertyKind, Program, PropertyKey, Statement, UnaryExpression, UnaryOperator,
     VariableDeclaration,
 };
 use oxc_semantic::{Scoping, SymbolId};
@@ -250,7 +251,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
     fn infer_expression(&mut self, expr: &Expression<'_>) -> TypeId {
         let span = self.span_of(expr);
         let ty = match expr {
-            Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => {
+            Expression::StringLiteral(_) => self.solver.arena.string(),
+            Expression::TemplateLiteral(tpl) => {
+                for sub_expr in &tpl.expressions {
+                    self.infer_expression(sub_expr);
+                }
                 self.solver.arena.string()
             }
             Expression::NumericLiteral(_) => self.solver.arena.number(),
@@ -326,6 +331,10 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             }
             Expression::ArrowFunctionExpression(arrow) => self.infer_arrow_function(arrow),
             Expression::CallExpression(call) => self.infer_call_expression(call, span),
+            Expression::BinaryExpression(bin) => self.infer_binary_expression(bin, span),
+            Expression::UnaryExpression(unary) => self.infer_unary_expression(unary),
+            Expression::LogicalExpression(logical) => self.infer_logical_expression(logical, span),
+            Expression::UpdateExpression(_) => self.solver.arena.number(),
             _ => self.solver.arena.unknown(),
         };
 
@@ -598,6 +607,175 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             .func_with_rest(arg_tys, spread_elem, ret_ty);
         self.solver.constrain(callee_ty, call_expect, span);
         ret_ty
+    }
+
+    fn infer_binary_expression(&mut self, bin: &BinaryExpression<'_>, span: Span) -> TypeId {
+        let lhs = self.infer_expression(&bin.left);
+        let rhs = self.infer_expression(&bin.right);
+        match bin.operator {
+            BinaryOperator::Addition => {
+                let (_, out) = self.solver.arena.fresh_var(self.level, span);
+                self.solver.add_deferred_add(lhs, rhs, out, span);
+                out
+            }
+            BinaryOperator::Subtraction
+            | BinaryOperator::Multiplication
+            | BinaryOperator::Division
+            | BinaryOperator::Remainder
+            | BinaryOperator::Exponential
+            | BinaryOperator::ShiftLeft
+            | BinaryOperator::ShiftRight
+            | BinaryOperator::ShiftRightZeroFill
+            | BinaryOperator::BitwiseOR
+            | BinaryOperator::BitwiseXOR
+            | BinaryOperator::BitwiseAnd => {
+                if matches!(
+                    (self.solver.arena.get(lhs), self.solver.arena.get(rhs)),
+                    (
+                        TypeData::Prim(jscheck_types::Prim::BigInt),
+                        TypeData::Prim(jscheck_types::Prim::BigInt)
+                    )
+                ) {
+                    self.solver.arena.bigint()
+                } else {
+                    self.solver.arena.number()
+                }
+            }
+            BinaryOperator::Equality
+            | BinaryOperator::Inequality
+            | BinaryOperator::StrictEquality
+            | BinaryOperator::StrictInequality
+            | BinaryOperator::LessThan
+            | BinaryOperator::LessEqualThan
+            | BinaryOperator::GreaterThan
+            | BinaryOperator::GreaterEqualThan
+            | BinaryOperator::In
+            | BinaryOperator::Instanceof => self.solver.arena.boolean(),
+        }
+    }
+
+    fn infer_unary_expression(&mut self, unary: &UnaryExpression<'_>) -> TypeId {
+        let _arg = self.infer_expression(&unary.argument);
+        match unary.operator {
+            UnaryOperator::LogicalNot | UnaryOperator::Delete => self.solver.arena.boolean(),
+            UnaryOperator::Typeof => self.solver.arena.string(),
+            UnaryOperator::UnaryPlus | UnaryOperator::UnaryNegation | UnaryOperator::BitwiseNot => {
+                self.solver.arena.number()
+            }
+            UnaryOperator::Void => self.solver.arena.undefined(),
+        }
+    }
+
+    fn infer_logical_expression(&mut self, logical: &LogicalExpression<'_>, span: Span) -> TypeId {
+        let lhs = self.infer_expression(&logical.left);
+        let rhs = self.infer_expression(&logical.right);
+        match logical.operator {
+            LogicalOperator::Coalesce => {
+                let mut visited = Vec::new();
+                match self.classify_nullishness(lhs, &mut visited) {
+                    Undefinedness::Always => rhs,
+                    Undefinedness::Never => lhs,
+                    Undefinedness::Maybe => {
+                        let (_, out) = self.solver.arena.fresh_var(self.level, span);
+                        let non_nullish = self.strip_nullish(lhs);
+                        self.solver.constrain(non_nullish, out, span);
+                        self.solver.constrain(rhs, out, span);
+                        out
+                    }
+                }
+            }
+            LogicalOperator::Or => {
+                let mut visited = Vec::new();
+                match self.classify_nullishness(lhs, &mut visited) {
+                    Undefinedness::Always => rhs,
+                    _ => {
+                        let (_, out) = self.solver.arena.fresh_var(self.level, span);
+                        let non_nullish = self.strip_nullish(lhs);
+                        self.solver.constrain(non_nullish, out, span);
+                        self.solver.constrain(rhs, out, span);
+                        out
+                    }
+                }
+            }
+            LogicalOperator::And => {
+                let mut visited = Vec::new();
+                match self.classify_nullishness(lhs, &mut visited) {
+                    Undefinedness::Always => lhs,
+                    _ => {
+                        let (_, out) = self.solver.arena.fresh_var(self.level, span);
+                        self.solver.constrain(lhs, out, span);
+                        self.solver.constrain(rhs, out, span);
+                        out
+                    }
+                }
+            }
+        }
+    }
+
+    fn classify_nullishness(&self, ty: TypeId, visited: &mut Vec<TypeId>) -> Undefinedness {
+        if visited.contains(&ty) {
+            return Undefinedness::Maybe;
+        }
+        visited.push(ty);
+        match self.solver.arena.get(ty) {
+            TypeData::Prim(jscheck_types::Prim::Null | jscheck_types::Prim::Undefined) => {
+                Undefinedness::Always
+            }
+            TypeData::Prim(_)
+            | TypeData::Array(_)
+            | TypeData::Object { .. }
+            | TypeData::Func { .. } => Undefinedness::Never,
+            TypeData::Union(ms) => {
+                let mut saw_nullish = false;
+                let mut saw_non_nullish = false;
+                for &m in ms {
+                    match self.classify_nullishness(m, visited) {
+                        Undefinedness::Always => saw_nullish = true,
+                        Undefinedness::Never => saw_non_nullish = true,
+                        Undefinedness::Maybe => return Undefinedness::Maybe,
+                    }
+                }
+                match (saw_nullish, saw_non_nullish) {
+                    (true, false) => Undefinedness::Always,
+                    (false, true) => Undefinedness::Never,
+                    _ => Undefinedness::Maybe,
+                }
+            }
+            TypeData::Var(v) => {
+                let lowers = &self.solver.arena.var(*v).lower_bounds;
+                if lowers.is_empty() {
+                    return Undefinedness::Maybe;
+                }
+                let mut saw_nullish = false;
+                let mut saw_non_nullish = false;
+                for &lb in lowers {
+                    match self.classify_nullishness(lb, visited) {
+                        Undefinedness::Always => saw_nullish = true,
+                        Undefinedness::Never => saw_non_nullish = true,
+                        Undefinedness::Maybe => return Undefinedness::Maybe,
+                    }
+                }
+                match (saw_nullish, saw_non_nullish) {
+                    (true, false) => Undefinedness::Always,
+                    (false, true) => Undefinedness::Never,
+                    _ => Undefinedness::Maybe,
+                }
+            }
+            _ => Undefinedness::Maybe,
+        }
+    }
+
+    fn strip_nullish(&mut self, ty: TypeId) -> TypeId {
+        match self.solver.arena.get(ty).clone() {
+            TypeData::Prim(jscheck_types::Prim::Null | jscheck_types::Prim::Undefined) => {
+                self.solver.arena.never()
+            }
+            TypeData::Union(ms) => {
+                let kept: Vec<TypeId> = ms.into_iter().map(|m| self.strip_nullish(m)).collect();
+                self.solver.arena.union(kept)
+            }
+            _ => ty,
+        }
     }
 
     fn infer_array_expression(&mut self, arr: &ArrayExpression<'_>, span: Span) -> TypeId {
@@ -1016,6 +1194,54 @@ const c = tracedWrap(true);
 //    ^? boolean[]
 const d = tracedWrap("hello");
 //    ^? string[]
+"#,
+        );
+    }
+
+    #[test]
+    fn infers_deferred_polymorphic_add_and_operators() {
+        assert_inline(
+            r#"
+function add(a, b) {
+  return a + b;
+}
+
+const n = add(1, 2);
+//    ^? number
+
+const s = add("foo", "bar");
+//    ^? string
+
+const mixed = add("count: ", 5);
+//    ^? string
+
+const big = add(1n, 2n);
+//    ^? bigint
+
+// Chained deferred `+` must instantiate transitively!
+function add3(a, b, c) {
+  return a + b + c;
+}
+const n3 = add3(1, 2, 3);
+//    ^? number
+const s3 = add3(1, 2, "!");
+//    ^? string
+
+const diff = 10 - 3;
+//    ^? number
+const cmp = 1 < 2;
+//    ^? boolean
+const neg = !cmp;
+//    ^? boolean
+const tag = typeof n;
+//    ^? string
+
+const fallback1 = null ?? "default";
+//    ^? string
+const fallback2 = 42 ?? "default";
+//    ^? number
+const orVal = undefined || true;
+//    ^? boolean
 "#,
         );
     }

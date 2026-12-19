@@ -122,4 +122,6 @@ This project stands on decades of programming language theory, static analysis, 
 
 *(Document any new algorithms, heuristics, or JavaScript-specific extensions invented in this repository as they are developed, explaining why existing prior art was insufficient and how our extension works.)*
 
-- *None recorded yet — add entries here when introducing novel solver or analysis techniques.*
+### Deferred Polar Operator Constraints (`Add`, Computed Property Dispatch)
+- **Why needed:** Classic Simple-sub (Parreaux, ICFP 2020) solves purely structural subtyping constraints (`lhs <: rhs`), whereas JavaScript's `+` operator and dynamic `obj[key]` dispatch are value/type-dependent across call sites (`add(1, 2) -> number` vs. `add("a", "b") -> string`).
+- **How it works:** We attach lightweight `DeferredConstraint` nodes to `VarId`s in `jscheck-types::Solver`. When a polymorphic scheme is instantiated at a call site, deferred constraints referencing generalized variables are cloned alongside those variables and fire lazily as soon as concrete lower bounds flow into their operands—preserving both modular per-function summaries and call-site-specific operator polymorphism.

@@ -50,6 +50,22 @@ pub enum ConflictReason {
     IncompatibleTypes,
 }
 
+/// A deferred type-level constraint attached to type variables that fires lazily
+/// as concrete lower bounds arrive (e.g. polymorphic JS `+` operator).
+///
+/// See `docs/REFERENCES.md` §5 (Deferred Polar Operator Constraints).
+#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+pub enum DeferredConstraint {
+    /// JavaScript `+` operator: `(number, number) -> number`, `(string, _) -> string`,
+    /// `(_, string) -> string`, `(bigint, bigint) -> bigint`, etc.
+    Add {
+        lhs: TypeId,
+        rhs: TypeId,
+        out: TypeId,
+        span: Span,
+    },
+}
+
 /// Simple-sub constraint solver operating over a [`TypeArena`].
 #[derive(Clone, Debug, Default)]
 pub struct Solver {
@@ -58,6 +74,10 @@ pub struct Solver {
     cache: HashSet<(TypeId, TypeId)>,
     /// Recorded conflicts discovered during solving.
     conflicts: Vec<TypeConflict>,
+    /// Deferred operator constraints that wake up when their watched variables receive lower bounds.
+    deferred: Vec<DeferredConstraint>,
+    /// Index from `VarId` to indices in `self.deferred` watching that variable.
+    var_watchers: HashMap<VarId, Vec<usize>>,
 }
 
 impl Solver {
@@ -67,6 +87,168 @@ impl Solver {
 
     pub fn conflicts(&self) -> &[TypeConflict] {
         &self.conflicts
+    }
+
+    /// Register a deferred JavaScript `+` constraint `lhs + rhs -> out` and immediately
+    /// evaluate it for any concrete lower bounds already present.
+    pub fn add_deferred_add(&mut self, lhs: TypeId, rhs: TypeId, out: TypeId, span: Span) {
+        let constraint = DeferredConstraint::Add {
+            lhs,
+            rhs,
+            out,
+            span,
+        };
+        let idx = self.deferred.len();
+        self.deferred.push(constraint.clone());
+        self.watch_vars_in(lhs, idx);
+        self.watch_vars_in(rhs, idx);
+        self.fire_deferred(&constraint);
+    }
+
+    fn watch_vars_in(&mut self, ty: TypeId, deferred_idx: usize) {
+        let mut visited = Vec::new();
+        self.watch_vars_rec(ty, deferred_idx, &mut visited);
+    }
+
+    fn watch_vars_rec(&mut self, ty: TypeId, deferred_idx: usize, visited: &mut Vec<TypeId>) {
+        if visited.contains(&ty) {
+            return;
+        }
+        visited.push(ty);
+        match self.arena.get(ty).clone() {
+            TypeData::Var(v) => {
+                let entry = self.var_watchers.entry(v).or_default();
+                if !entry.contains(&deferred_idx) {
+                    entry.push(deferred_idx);
+                }
+                let lowers = self.arena.var(v).lower_bounds.clone();
+                for lb in lowers {
+                    self.watch_vars_rec(lb, deferred_idx, visited);
+                }
+            }
+            TypeData::Union(ms) | TypeData::Inter(ms) => {
+                for m in ms {
+                    self.watch_vars_rec(m, deferred_idx, visited);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn wake_watchers(&mut self, v: VarId) {
+        let Some(indices) = self.var_watchers.get(&v).cloned() else {
+            return;
+        };
+        for idx in indices {
+            if let Some(c) = self.deferred.get(idx).cloned() {
+                // Propagate watcher registration to any newly arrived lower-bound vars.
+                match &c {
+                    DeferredConstraint::Add { lhs, rhs, .. } => {
+                        self.watch_vars_in(*lhs, idx);
+                        self.watch_vars_in(*rhs, idx);
+                    }
+                }
+                self.fire_deferred(&c);
+            }
+        }
+    }
+
+    fn fire_deferred(&mut self, constraint: &DeferredConstraint) {
+        match *constraint {
+            DeferredConstraint::Add {
+                lhs,
+                rhs,
+                out,
+                span,
+            } => {
+                let mut lhs_prims = Vec::new();
+                let mut rhs_prims = Vec::new();
+                let mut visited = Vec::new();
+                self.collect_concrete_leaves(lhs, &mut lhs_prims, &mut visited);
+                visited.clear();
+                self.collect_concrete_leaves(rhs, &mut rhs_prims, &mut visited);
+
+                if lhs_prims.is_empty() && rhs_prims.is_empty() {
+                    return;
+                }
+
+                // In JavaScript `+`: if EITHER operand is known `string`, result is `string`
+                // even before the other operand is fully resolved.
+                let lhs_has_string = lhs_prims
+                    .iter()
+                    .any(|t| matches!(self.arena.get(*t), TypeData::Prim(crate::Prim::String)));
+                let rhs_has_string = rhs_prims
+                    .iter()
+                    .any(|t| matches!(self.arena.get(*t), TypeData::Prim(crate::Prim::String)));
+                if lhs_has_string || rhs_has_string {
+                    let s = self.arena.string();
+                    self.constrain(s, out, span);
+                }
+
+                // Pairwise evaluation when both sides have concrete leaves.
+                for &l in &lhs_prims {
+                    for &r in &rhs_prims {
+                        if let Some(res) = self.eval_add_pair(l, r) {
+                            self.constrain(res, out, span);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_concrete_leaves(
+        &self,
+        ty: TypeId,
+        out: &mut Vec<TypeId>,
+        visited: &mut Vec<TypeId>,
+    ) {
+        if visited.contains(&ty) {
+            return;
+        }
+        visited.push(ty);
+        match self.arena.get(ty) {
+            TypeData::Var(v) => {
+                for &lb in &self.arena.var(*v).lower_bounds {
+                    self.collect_concrete_leaves(lb, out, visited);
+                }
+            }
+            TypeData::Union(ms) => {
+                for &m in ms {
+                    self.collect_concrete_leaves(m, out, visited);
+                }
+            }
+            TypeData::Never | TypeData::Unknown => {}
+            _ => {
+                if !out.contains(&ty) {
+                    out.push(ty);
+                }
+            }
+        }
+    }
+
+    fn eval_add_pair(&self, lhs: TypeId, rhs: TypeId) -> Option<TypeId> {
+        use crate::Prim;
+        match (self.arena.get(lhs), self.arena.get(rhs)) {
+            (TypeData::Dynamic, _) | (_, TypeData::Dynamic) => Some(self.arena.dynamic()),
+            (TypeData::Error, _) | (_, TypeData::Error) => Some(self.arena.error()),
+            (TypeData::Prim(Prim::String), _) | (_, TypeData::Prim(Prim::String)) => {
+                Some(self.arena.string())
+            }
+            (TypeData::Prim(Prim::BigInt), TypeData::Prim(Prim::BigInt)) => {
+                Some(self.arena.bigint())
+            }
+            (
+                TypeData::Prim(Prim::Number | Prim::Boolean | Prim::Null | Prim::Undefined),
+                TypeData::Prim(Prim::Number | Prim::Boolean | Prim::Null | Prim::Undefined),
+            ) => Some(self.arena.number()),
+            // Objects/arrays/functions coerce via ToPrimitive (typically string concatenation).
+            (TypeData::Array(_) | TypeData::Object { .. } | TypeData::Func { .. }, _)
+            | (_, TypeData::Array(_) | TypeData::Object { .. } | TypeData::Func { .. }) => {
+                Some(self.arena.string())
+            }
+            _ => None,
+        }
     }
 
     /// Constrain `lhs <: rhs` ("values of `lhs` may flow into consumers expecting `rhs`").
@@ -148,6 +330,7 @@ impl Solver {
                     for ub in uppers {
                         self.constrain(lhs, ub, span);
                     }
+                    self.wake_watchers(v);
                 }
             }
 
@@ -283,12 +466,55 @@ impl Solver {
     }
 
     /// Instantiate a polymorphic [`TypeScheme`] at `at_level`, cloning every generalized
-    /// type variable (`var.level > scheme.level`) into fresh independent variables.
+    /// type variable (`var.level > scheme.level`) into fresh independent variables and
+    /// cloning any deferred constraints attached to those variables.
     ///
-    /// Cycle-safe via `copies: HashMap<VarId, (VarId, TypeId)>`.
+    /// Cycle-safe via `copies: HashMap<VarId, TypeId>`.
     pub fn instantiate(&mut self, scheme: TypeScheme, at_level: u32) -> TypeId {
         let mut copies = HashMap::new();
-        self.instantiate_rec(scheme.body, scheme.level, at_level, &mut copies)
+        let instantiated = self.instantiate_rec(scheme.body, scheme.level, at_level, &mut copies);
+
+        // Clone any deferred constraints transitively attached to variables instantiated in this scheme.
+        let mut cloned_deferred = HashSet::new();
+        loop {
+            let mut next_indices = Vec::new();
+            for orig_var in copies.keys() {
+                if let Some(idxs) = self.var_watchers.get(orig_var) {
+                    for &idx in idxs {
+                        if !cloned_deferred.contains(&idx) && !next_indices.contains(&idx) {
+                            next_indices.push(idx);
+                        }
+                    }
+                }
+            }
+            if next_indices.is_empty() {
+                break;
+            }
+            next_indices.sort_unstable();
+            for idx in next_indices {
+                cloned_deferred.insert(idx);
+                if let Some(c) = self.deferred.get(idx).cloned() {
+                    match c {
+                        DeferredConstraint::Add {
+                            lhs,
+                            rhs,
+                            out,
+                            span,
+                        } => {
+                            let new_lhs =
+                                self.instantiate_rec(lhs, scheme.level, at_level, &mut copies);
+                            let new_rhs =
+                                self.instantiate_rec(rhs, scheme.level, at_level, &mut copies);
+                            let new_out =
+                                self.instantiate_rec(out, scheme.level, at_level, &mut copies);
+                            self.add_deferred_add(new_lhs, new_rhs, new_out, span);
+                        }
+                    }
+                }
+            }
+        }
+
+        instantiated
     }
 
     fn instantiate_rec(

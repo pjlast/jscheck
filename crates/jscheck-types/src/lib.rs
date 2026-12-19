@@ -12,7 +12,7 @@ mod solver;
 
 pub use arena::{Prim, TypeArena, TypeData, TypeScheme, VarState};
 pub use pretty::{format_type, format_type_with_polarity};
-pub use solver::{ConflictReason, Polarity, Solver, TypeConflict};
+pub use solver::{ConflictReason, DeferredConstraint, Polarity, Solver, TypeConflict};
 
 /// Source span (byte offsets into a source file), decoupled from parser lifetimes.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
