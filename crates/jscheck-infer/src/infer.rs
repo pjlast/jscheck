@@ -1,8 +1,11 @@
 //! AST constraint generation driving the `jscheck-types` Simple-sub solver.
 //!
 //! # Attribution
-//! Constraint generation and level-based let-polymorphism follow Hindley–Milner
-//! (Damas & Milner, POPL 1982) and Simple-sub (Parreaux, ICFP 2020).
+//! - Constraint generation and level-based let-polymorphism follow Hindley–Milner
+//!   (Damas & Milner, POPL 1982) and Simple-sub (Parreaux, ICFP 2020).
+//! - Flow-sensitive branch splitting, reachability (`Never`), and SSA-style phi merges follow
+//!   Cytron et al. (TOPLAS 1991) and Abstract Interpretation (Cousot & Cousot, POPL 1977).
+//!
 //! See `docs/REFERENCES.md`.
 
 use std::collections::{BTreeMap, HashMap};
@@ -12,17 +15,18 @@ use jscheck_types::{
 };
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression,
-    BinaryExpression, BinaryOperator, BindingPattern, CallExpression, Declaration, Expression,
-    FormalParameters, Function, FunctionBody, LogicalExpression, LogicalOperator, ObjectExpression,
-    ObjectPropertyKind, Program, PropertyKey, Statement, UnaryExpression, UnaryOperator,
-    VariableDeclaration,
+    AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator,
+    BindingPattern, CallExpression, ConditionalExpression, Declaration, Expression,
+    FormalParameters, Function, FunctionBody, IfStatement, LogicalExpression, LogicalOperator,
+    ObjectExpression, ObjectPropertyKind, Program, PropertyKey, Statement, SwitchStatement,
+    TryStatement, UnaryExpression, UnaryOperator, VariableDeclaration,
 };
 use oxc_semantic::{Scoping, SymbolId};
 use oxc_span::GetSpan;
 
 use crate::BindingInfo;
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(crate) enum BindingEntry {
     Mono(TypeId),
     Poly(TypeScheme),
@@ -80,6 +84,7 @@ pub(crate) fn infer_program_with_env(
         symbols: HashMap::new(),
         param_symbols: HashMap::new(),
         return_stack: Vec::new(),
+        terminated: false,
         hover_types: Vec::new(),
     };
 
@@ -98,6 +103,8 @@ struct InferCtx<'a, 'e> {
     symbols: HashMap<SymbolId, BindingEntry>,
     param_symbols: HashMap<SymbolId, bool>,
     return_stack: Vec<ReturnFrame>,
+    /// True once control flow in the current path has unconditionally returned or thrown.
+    terminated: bool,
     hover_types: Vec<(Span, TypeId, Polarity)>,
 }
 
@@ -184,8 +191,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             }
         }
 
-        // Pass 2: Infer all remaining statements in source order.
+        // Pass 2: Infer all remaining statements in source order, stopping live flow once terminated.
         for stmt in stmts {
+            if self.terminated {
+                break;
+            }
             match stmt {
                 Statement::FunctionDeclaration(_) => {}
                 Statement::ExportDeclaration(export)
@@ -204,6 +214,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             Statement::BlockStatement(block) => {
                 self.infer_statements(&block.body);
             }
+            Statement::IfStatement(if_stmt) => self.infer_if_statement(if_stmt),
+            Statement::SwitchStatement(switch_stmt) => self.infer_switch_statement(switch_stmt),
+            Statement::TryStatement(try_stmt) => self.infer_try_statement(try_stmt),
             Statement::ReturnStatement(ret) => {
                 let val_ty = match &ret.argument {
                     Some(expr) => self.infer_expression(expr),
@@ -215,6 +228,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     let span = self.shift_raw_span(ret.span);
                     self.solver.constrain(val_ty, target, span);
                 }
+                self.terminated = true;
+            }
+            Statement::ThrowStatement(throw_stmt) => {
+                self.infer_expression(&throw_stmt.argument);
+                self.terminated = true;
             }
             Statement::ExportDeclaration(export) => {
                 self.infer_declaration(&export.declaration);
@@ -226,6 +244,182 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             }
             _ => {}
         }
+    }
+
+    fn infer_if_statement(&mut self, if_stmt: &IfStatement<'_>) {
+        self.infer_expression(&if_stmt.test);
+        let span = self.shift_raw_span(if_stmt.span);
+        let base_symbols = self.symbols.clone();
+
+        // Consequent branch.
+        self.terminated = false;
+        self.infer_statement(&if_stmt.consequent);
+        let then_symbols = std::mem::replace(&mut self.symbols, base_symbols);
+        let then_terminated = self.terminated;
+
+        // Alternate branch.
+        self.terminated = false;
+        if let Some(alt) = &if_stmt.alternate {
+            self.infer_statement(alt);
+        }
+        let else_symbols = std::mem::take(&mut self.symbols);
+        let else_terminated = self.terminated;
+
+        self.merge_branches(
+            then_symbols,
+            then_terminated,
+            else_symbols,
+            else_terminated,
+            span,
+        );
+    }
+
+    fn infer_switch_statement(&mut self, switch_stmt: &SwitchStatement<'_>) {
+        self.infer_expression(&switch_stmt.discriminant);
+        let span = self.shift_raw_span(switch_stmt.span);
+        let entry_symbols = self.symbols.clone();
+
+        let mut has_default = false;
+        let mut surviving_envs: Vec<HashMap<SymbolId, BindingEntry>> = Vec::new();
+        let mut all_cases_terminated = true;
+
+        for case in &switch_stmt.cases {
+            if let Some(test) = &case.test {
+                self.infer_expression(test);
+            } else {
+                has_default = true;
+            }
+            self.symbols = entry_symbols.clone();
+            self.terminated = false;
+
+            let mut broke = false;
+            for stmt in &case.consequent {
+                if self.terminated {
+                    break;
+                }
+                if matches!(stmt, Statement::BreakStatement(_)) {
+                    broke = true;
+                    break;
+                }
+                self.infer_statement(stmt);
+            }
+
+            if !self.terminated || broke {
+                all_cases_terminated = false;
+                surviving_envs.push(self.symbols.clone());
+            }
+        }
+
+        if !has_default {
+            all_cases_terminated = false;
+            surviving_envs.push(entry_symbols);
+        }
+
+        if all_cases_terminated && has_default {
+            self.terminated = true;
+        } else {
+            self.terminated = false;
+            self.symbols = self.merge_env_list(surviving_envs, span);
+        }
+    }
+
+    fn infer_try_statement(&mut self, try_stmt: &TryStatement<'_>) {
+        let span = self.shift_raw_span(try_stmt.span);
+        let pre_try = self.symbols.clone();
+
+        self.terminated = false;
+        self.infer_statements(&try_stmt.block.body);
+        let try_symbols = self.symbols.clone();
+        let try_terminated = self.terminated;
+
+        if let Some(handler) = &try_stmt.handler {
+            self.symbols = pre_try;
+            self.terminated = false;
+            if let Some(param) = &handler.param {
+                let err_ty = self.solver.arena.unknown();
+                self.bind_pattern(&param.pattern, err_ty, false, self.level);
+            }
+            self.infer_statements(&handler.body.body);
+            let catch_symbols = std::mem::take(&mut self.symbols);
+            let catch_terminated = self.terminated;
+            self.merge_branches(
+                try_symbols,
+                try_terminated,
+                catch_symbols,
+                catch_terminated,
+                span,
+            );
+        }
+
+        if let Some(finalizer) = &try_stmt.finalizer {
+            let prev_terminated = self.terminated;
+            self.terminated = false;
+            self.infer_statements(&finalizer.body);
+            self.terminated |= prev_terminated;
+        }
+    }
+
+    fn merge_branches(
+        &mut self,
+        then_symbols: HashMap<SymbolId, BindingEntry>,
+        then_terminated: bool,
+        else_symbols: HashMap<SymbolId, BindingEntry>,
+        else_terminated: bool,
+        span: Span,
+    ) {
+        match (then_terminated, else_terminated) {
+            (true, true) => {
+                self.symbols = then_symbols;
+                self.terminated = true;
+            }
+            (true, false) => {
+                self.symbols = else_symbols;
+                self.terminated = false;
+            }
+            (false, true) => {
+                self.symbols = then_symbols;
+                self.terminated = false;
+            }
+            (false, false) => {
+                self.symbols = self.merge_env_list(vec![then_symbols, else_symbols], span);
+                self.terminated = false;
+            }
+        }
+    }
+
+    fn merge_env_list(
+        &mut self,
+        envs: Vec<HashMap<SymbolId, BindingEntry>>,
+        span: Span,
+    ) -> HashMap<SymbolId, BindingEntry> {
+        let mut iter = envs.into_iter();
+        let Some(mut merged) = iter.next() else {
+            return HashMap::new();
+        };
+
+        for other in iter {
+            let mut keys: Vec<SymbolId> = merged.keys().copied().collect();
+            keys.sort_unstable();
+            for sym_id in keys {
+                let Some(&a) = merged.get(&sym_id) else {
+                    continue;
+                };
+                let Some(&b) = other.get(&sym_id) else {
+                    continue;
+                };
+                if a == b {
+                    continue;
+                }
+                let ty_a = self.resolve_entry(a);
+                let ty_b = self.resolve_entry(b);
+                let (_, phi) = self.solver.arena.fresh_var(self.level, span);
+                self.solver.constrain(ty_a, phi, span);
+                self.solver.constrain(ty_b, phi, span);
+                merged.insert(sym_id, BindingEntry::Mono(phi));
+            }
+        }
+
+        merged
     }
 
     fn infer_declaration(&mut self, decl: &Declaration<'_>) {
@@ -334,6 +528,12 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             Expression::BinaryExpression(bin) => self.infer_binary_expression(bin, span),
             Expression::UnaryExpression(unary) => self.infer_unary_expression(unary),
             Expression::LogicalExpression(logical) => self.infer_logical_expression(logical, span),
+            Expression::ConditionalExpression(cond) => {
+                self.infer_conditional_expression(cond, span)
+            }
+            Expression::AssignmentExpression(assign) => {
+                self.infer_assignment_expression(assign, span)
+            }
             Expression::UpdateExpression(_) => self.solver.arena.number(),
             _ => self.solver.arena.unknown(),
         };
@@ -351,6 +551,8 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             .arena
             .fresh_var(self.level, self.shift_raw_span(arrow.span));
 
+        let prev_terminated = self.terminated;
+        self.terminated = false;
         match &arrow.body {
             ArrowFunctionBody::FunctionBody(body) => {
                 self.return_stack.push(ReturnFrame {
@@ -359,11 +561,8 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 });
                 self.infer_statements(&body.statements);
                 let frame = self.return_stack.pop().expect("return frame balanced");
-                if !frame.saw_return {
-                    let undef = self.solver.arena.undefined();
-                    self.solver
-                        .constrain(undef, ret_ty, self.shift_raw_span(arrow.span));
-                }
+                let body_span = self.shift_raw_span(arrow.span);
+                self.finalize_function_return(frame, body_span);
             }
             _ => {
                 if let Some(expr) = arrow.body.as_expression() {
@@ -372,6 +571,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 }
             }
         }
+        self.terminated = prev_terminated;
 
         self.level = outer_level;
         self.solver.arena.func_with_rest(param_tys, rest_ty, ret_ty)
@@ -388,6 +588,8 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             .unwrap_or_else(|| self.shift_raw_span(params.span));
         let (_, ret_ty) = self.solver.arena.fresh_var(self.level, body_span);
 
+        let prev_terminated = self.terminated;
+        self.terminated = false;
         if let Some(body) = body {
             self.return_stack.push(ReturnFrame {
                 ret_ty,
@@ -395,16 +597,26 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             });
             self.infer_statements(&body.statements);
             let frame = self.return_stack.pop().expect("return frame balanced");
-            if !frame.saw_return {
-                let undef = self.solver.arena.undefined();
-                self.solver.constrain(undef, ret_ty, body_span);
-            }
+            self.finalize_function_return(frame, body_span);
         } else {
             let undef = self.solver.arena.undefined();
             self.solver.constrain(undef, ret_ty, body_span);
         }
+        self.terminated = prev_terminated;
 
         self.solver.arena.func_with_rest(param_tys, rest_ty, ret_ty)
+    }
+
+    fn finalize_function_return(&mut self, frame: ReturnFrame, span: Span) {
+        if !self.terminated {
+            // Execution can fall off the end of the function body → implicit `undefined`.
+            let undef = self.solver.arena.undefined();
+            self.solver.constrain(undef, frame.ret_ty, span);
+        } else if !frame.saw_return {
+            // Function terminated unconditionally without returning (e.g. `throw`).
+            let never = self.solver.arena.never();
+            self.solver.constrain(never, frame.ret_ty, span);
+        }
     }
 
     fn bind_parameters(&mut self, params: &FormalParameters<'_>) -> (Vec<TypeId>, Option<TypeId>) {
@@ -776,6 +988,90 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             }
             _ => ty,
         }
+    }
+
+    fn infer_conditional_expression(
+        &mut self,
+        cond: &ConditionalExpression<'_>,
+        span: Span,
+    ) -> TypeId {
+        self.infer_expression(&cond.test);
+        let base_symbols = self.symbols.clone();
+
+        let cons_ty = self.infer_expression(&cond.consequent);
+        let cons_symbols = std::mem::replace(&mut self.symbols, base_symbols);
+
+        let alt_ty = self.infer_expression(&cond.alternate);
+        let alt_symbols = std::mem::take(&mut self.symbols);
+
+        self.symbols = self.merge_env_list(vec![cons_symbols, alt_symbols], span);
+
+        let (_, out) = self.solver.arena.fresh_var(self.level, span);
+        self.solver
+            .constrain(cons_ty, out, self.span_of(&cond.consequent));
+        self.solver
+            .constrain(alt_ty, out, self.span_of(&cond.alternate));
+        out
+    }
+
+    fn infer_assignment_expression(
+        &mut self,
+        assign: &AssignmentExpression<'_>,
+        span: Span,
+    ) -> TypeId {
+        let rhs_ty = self.infer_expression(&assign.right);
+        let new_ty = match assign.operator {
+            AssignmentOperator::Assign => rhs_ty,
+            AssignmentOperator::Addition => {
+                let lhs_ty = self.read_assignment_target(&assign.left);
+                let (_, out) = self.solver.arena.fresh_var(self.level, span);
+                self.solver.add_deferred_add(lhs_ty, rhs_ty, out, span);
+                out
+            }
+            AssignmentOperator::Subtraction
+            | AssignmentOperator::Multiplication
+            | AssignmentOperator::Division
+            | AssignmentOperator::Remainder
+            | AssignmentOperator::Exponential
+            | AssignmentOperator::ShiftLeft
+            | AssignmentOperator::ShiftRight
+            | AssignmentOperator::ShiftRightZeroFill
+            | AssignmentOperator::BitwiseOR
+            | AssignmentOperator::BitwiseXOR
+            | AssignmentOperator::BitwiseAnd => self.solver.arena.number(),
+            AssignmentOperator::LogicalAnd
+            | AssignmentOperator::LogicalOr
+            | AssignmentOperator::LogicalNullish => {
+                let lhs_ty = self.read_assignment_target(&assign.left);
+                let (_, out) = self.solver.arena.fresh_var(self.level, span);
+                self.solver.constrain(lhs_ty, out, span);
+                self.solver.constrain(rhs_ty, out, span);
+                out
+            }
+        };
+
+        if let AssignmentTarget::AssignmentTargetIdentifier(ident) = &assign.left {
+            let ref_id = ident.reference_id();
+            if let Some(sym_id) = self.scoping.get_reference(ref_id).symbol_id() {
+                self.record_symbol(sym_id, BindingEntry::Mono(new_ty));
+                self.hover_types.push((
+                    self.shift_raw_span(ident.span),
+                    new_ty,
+                    Polarity::Positive,
+                ));
+            }
+        }
+        new_ty
+    }
+
+    fn read_assignment_target(&mut self, target: &AssignmentTarget<'_>) -> TypeId {
+        if let AssignmentTarget::AssignmentTargetIdentifier(ident) = target {
+            let ref_id = ident.reference_id();
+            if let Some(sym_id) = self.scoping.get_reference(ref_id).symbol_id() {
+                return self.lookup_symbol(sym_id);
+            }
+        }
+        self.solver.arena.unknown()
     }
 
     fn infer_array_expression(&mut self, arr: &ArrayExpression<'_>, span: Span) -> TypeId {
@@ -1242,6 +1538,76 @@ const fallback2 = 42 ?? "default";
 //    ^? number
 const orVal = undefined || true;
 //    ^? boolean
+"#,
+        );
+    }
+
+    #[test]
+    fn infers_branches_ternary_switch_ssa_phi_and_never_propagation() {
+        assert_inline(
+            r#"
+function pick(flag) {
+  if (flag) {
+    return 1;
+  } else {
+    return "one";
+  }
+}
+const p = pick(true);
+//    ^? number | string
+
+function maybe(flag) {
+  if (flag) {
+    return 1;
+  }
+}
+const m = maybe(true);
+//    ^? number | undefined
+
+function fail() {
+  throw "boom";
+}
+const dead = fail();
+//    ^? never
+
+function guardReturn(flag) {
+  if (flag) {
+    throw "bad";
+  }
+  return 42;
+}
+const ok = guardReturn(false);
+//    ^? number
+
+const tern = true ? 1 : "hi";
+//    ^? number | string
+
+// SSA-style phi merge across if/else reassignment
+function phiMerge(flag) {
+  let out = null;
+  if (flag) {
+    out = 10;
+  } else {
+    out = "ten";
+  }
+  return out;
+}
+const merged = phiMerge(true);
+//    ^? number | string
+
+// Exhaustive switch with default produces no spurious `undefined`
+function switchTest(k) {
+  switch (k) {
+    case 1:
+      return "a";
+    case 2:
+      return 2;
+    default:
+      return true;
+  }
+}
+const sw = switchTest(1);
+//    ^? number | string | boolean
 "#,
         );
     }

@@ -263,6 +263,14 @@ impl Solver {
         let rhs_data = self.arena.get(rhs).clone();
 
         match (lhs_data, rhs_data) {
+            // `Never` flowing into a type variable records `Never` as a lower bound so
+            // unreachable/always-throwing expressions render as `never` (and disappear in unions).
+            (TypeData::Never, TypeData::Var(v)) => {
+                if !self.arena.var(v).lower_bounds.contains(&lhs) {
+                    self.arena.var_mut(v).lower_bounds.push(lhs);
+                }
+            }
+
             // Bottom, Top, Dynamic, and Error short-circuit without false conflicts.
             (TypeData::Never, _)
             | (_, TypeData::Unknown)
