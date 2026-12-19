@@ -11,13 +11,15 @@ mod pretty;
 mod solver;
 
 pub use arena::{ClassDef, ClassId, Prim, TypeArena, TypeData, TypeScheme, VarState};
-pub use pretty::{format_type, format_type_with_polarity};
+pub use pretty::{
+    MemberKind, TypeMember, collect_type_members, format_type, format_type_with_polarity,
+};
 pub use solver::{
     ConflictReason, DeferredConstraint, GraftMap, GuardKind, Polarity, Solver, TypeConflict,
 };
 
 /// Source span (byte offsets into a source file), decoupled from parser lifetimes.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
 pub struct Span {
     pub start: u32,
     pub end: u32,

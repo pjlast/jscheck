@@ -9,7 +9,7 @@ mod module;
 mod narrow;
 pub mod test_harness;
 
-use jscheck_types::{Span, TypeConflict};
+use jscheck_types::{Span, TypeConflict, TypeMember};
 
 pub use frontend::{analyze_html_with_deps, analyze_module_with_imports, analyze_source};
 pub use module::{ModuleSummary, extract_js_specifiers};
@@ -65,11 +65,46 @@ pub struct BindingInfo {
     pub inferred_type: String,
 }
 
-/// Owned, lifetime-free result of analyzing a single JavaScript file.
+/// A resolved identifier reference pointing to a lexical declaration in the same script/module.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct SymbolReference {
+    pub name: String,
+    pub span: Span,
+    pub target_span: Span,
+}
+
+/// An unbound identifier reference that may resolve to an earlier classic `<script>` global
+/// or an external `<script src="...">` declaration in the host HTML document.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct GlobalReference {
+    pub name: String,
+    pub span: Span,
+}
+
+/// Maps a local imported binding declaration back to its source module specifier and export name.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct ImportLink {
+    pub local_span: Span,
+    pub specifier: String,
+    /// Export name in the target module (`Some("default")` for default imports, `None` for namespace).
+    pub imported_name: Option<String>,
+}
+
+/// Owned, lifetime-free result of analyzing a single JavaScript or HTML file.
 #[derive(Clone, Eq, PartialEq, Debug, Default)]
 pub struct AnalysisResult {
     pub bindings: Vec<BindingInfo>,
     pub hover_entries: Vec<(Span, String)>,
+    /// Expression spans paired with inferred structural properties/methods for dot-completion.
+    pub member_entries: Vec<(Span, Vec<TypeMember>)>,
+    /// Resolved local symbol references (for go-to-definition and find-references).
+    pub references: Vec<SymbolReference>,
+    /// Unbound global identifier references (for cross-`<script>` go-to-definition/references).
+    pub global_references: Vec<GlobalReference>,
+    /// Links from local imported bindings to their source module specifier + export name.
+    pub import_links: Vec<ImportLink>,
+    /// Available global bindings in scope (builtins + classic script globals) for completion.
+    pub global_completions: Vec<(String, String)>,
     pub diagnostics: Vec<Diagnostic>,
     pub type_conflicts: Vec<TypeConflict>,
     pub fatal_parse_error: bool,
@@ -83,6 +118,36 @@ impl AnalysisResult {
             .filter(|(span, _)| span.start <= offset && offset < span.end)
             .min_by_key(|(span, _)| span.end.saturating_sub(span.start))
             .map(|(span, ty)| (ty.as_str(), *span))
+    }
+
+    /// Look up the narrowest expression span with inferred structural members covering `offset`.
+    pub fn members_at_offset(&self, offset: u32) -> Option<&[TypeMember]> {
+        self.member_entries
+            .iter()
+            .filter(|(span, members)| {
+                !members.is_empty() && span.start <= offset && offset < span.end
+            })
+            .min_by_key(|(span, _)| span.end.saturating_sub(span.start))
+            .map(|(_, members)| members.as_slice())
+    }
+
+    /// Find a local symbol reference covering `offset`.
+    pub fn reference_at_offset(&self, offset: u32) -> Option<&SymbolReference> {
+        self.references
+            .iter()
+            .find(|r| r.span.start <= offset && offset < r.span.end)
+    }
+
+    /// Find an unbound global reference covering `offset`.
+    pub fn global_reference_at_offset(&self, offset: u32) -> Option<&GlobalReference> {
+        self.global_references
+            .iter()
+            .find(|r| r.span.start <= offset && offset < r.span.end)
+    }
+
+    /// Find an import link matching a local declaration span.
+    pub fn import_link_for_decl(&self, decl_span: Span) -> Option<&ImportLink> {
+        self.import_links.iter().find(|l| l.local_span == decl_span)
     }
 }
 

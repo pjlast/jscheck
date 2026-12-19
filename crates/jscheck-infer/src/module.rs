@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use jscheck_types::{ClassId, GraftMap, Polarity, Solver, TypeScheme, format_type_with_polarity};
+use jscheck_types::{
+    ClassId, GraftMap, Polarity, Solver, Span, TypeScheme, format_type_with_polarity,
+};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, Statement};
 use oxc_parser::Parser;
@@ -38,6 +40,10 @@ pub struct ModuleSummary {
     pub(crate) default_class: Option<ClassId>,
     /// Constructor/prototype metadata for classes retained in this summary.
     pub(crate) class_meta: BTreeMap<ClassId, ClassMeta>,
+    /// Declaration byte spans of exported names (and `"default"`) in the defining file.
+    pub export_spans: BTreeMap<String, Span>,
+    /// Declaration byte spans of top-level classic script globals in the defining file.
+    pub global_spans: BTreeMap<String, Span>,
     /// Deterministic structural signature of all exported and global types.
     ///
     /// When a file is re-analyzed after an edit and `fingerprint` is unchanged, dependent
@@ -57,6 +63,8 @@ impl ModuleSummary {
         classes: &BTreeMap<String, ClassId>,
         default_class: Option<ClassId>,
         src_class_meta: &std::collections::HashMap<ClassId, ClassMeta>,
+        export_spans: BTreeMap<String, Span>,
+        global_spans: BTreeMap<String, Span>,
     ) -> Self {
         let mut solver = Solver::new();
         let mut map = GraftMap::new();
@@ -143,8 +151,20 @@ impl ModuleSummary {
             classes: out_classes,
             default_class: out_default_class,
             class_meta: out_class_meta,
+            export_spans,
+            global_spans,
             fingerprint,
         }
+    }
+
+    /// Look up the declaration span of an exported symbol (including `"default"`).
+    pub fn export_span(&self, name: &str) -> Option<Span> {
+        self.export_spans.get(name).copied()
+    }
+
+    /// Look up the declaration span of a top-level classic script global.
+    pub fn global_span(&self, name: &str) -> Option<Span> {
+        self.global_spans.get(name).copied()
     }
 
     /// Names of ESM named exports captured in this summary.

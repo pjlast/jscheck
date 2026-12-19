@@ -1003,6 +1003,8 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     {
                         let (entry, cls) = self.infer_export_value_entry(&p.value);
                         self.cjs_named.insert(key.clone(), entry);
+                        self.export_spans
+                            .insert(key.clone(), self.shift_raw_span(p.span));
                         if let Some(cid) = cls {
                             self.exported_classes.insert(key.clone(), cid);
                         }
@@ -1015,10 +1017,14 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 }
                 let obj_ty = self.solver.arena.object(fields, false);
                 self.exported_default = Some(BindingEntry::Mono(obj_ty));
+                self.export_spans
+                    .insert("default".to_string(), self.shift_raw_span(assign.span));
                 return Some(obj_ty);
             }
             let (entry, cls) = self.infer_export_value_entry(&assign.right);
             self.exported_default = Some(entry);
+            self.export_spans
+                .insert("default".to_string(), self.shift_raw_span(assign.span));
             if let Some(cid) = cls {
                 self.default_class = Some(cid);
             }
@@ -1058,6 +1064,10 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         if is_exports_target {
             let (entry, cls) = self.infer_export_value_entry(&assign.right);
             self.cjs_named.insert(prop_name.to_string(), entry);
+            self.export_spans.insert(
+                prop_name.to_string(),
+                self.shift_raw_span(member.property.span),
+            );
             if let Some(cid) = cls {
                 self.exported_classes.insert(prop_name.to_string(), cid);
             }

@@ -17,15 +17,15 @@ mod tests;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use jscheck_types::{
-    ClassId, ConflictReason, GraftMap, Polarity, Solver, Span, TypeConflict, TypeId, TypeScheme,
-    format_type, format_type_with_polarity,
+    ClassId, ConflictReason, GraftMap, Polarity, Solver, Span, TypeConflict, TypeId, TypeMember,
+    TypeScheme, collect_type_members, format_type, format_type_with_polarity,
 };
 use oxc_ast::ast::{Expression, Function, ModuleExportName, Program, PropertyKey};
 use oxc_semantic::{Scoping, SymbolId};
 use oxc_span::GetSpan;
 
 use crate::module::ModuleSummary;
-use crate::{BindingInfo, Diagnostic};
+use crate::{BindingInfo, Diagnostic, ImportLink};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(crate) enum BindingEntry {
@@ -65,6 +65,9 @@ pub(super) enum Undefinedness {
 pub struct InferredSlice {
     pub bindings: Vec<BindingInfo>,
     pub hover_entries: Vec<(Span, String)>,
+    pub member_entries: Vec<(Span, Vec<TypeMember>)>,
+    pub import_links: Vec<ImportLink>,
+    pub global_completions: Vec<(String, String)>,
     pub diagnostics: Vec<Diagnostic>,
     pub type_conflicts: Vec<TypeConflict>,
     pub summary: ModuleSummary,
@@ -181,6 +184,9 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
         default_class: None,
         user_globals: BTreeMap::new(),
         user_classes: BTreeMap::new(),
+        export_spans: BTreeMap::new(),
+        global_spans: BTreeMap::new(),
+        import_links: Vec::new(),
     };
 
     ctx.infer_statements(&program.body);
@@ -239,6 +245,12 @@ pub(super) struct InferCtx<'a, 'e> {
     pub(super) user_globals: BTreeMap<String, BindingEntry>,
     /// Top-level classes declared by THIS file.
     pub(super) user_classes: BTreeMap<String, ClassId>,
+    /// Declaration byte spans for exported symbols (including `"default"`).
+    pub(super) export_spans: BTreeMap<String, Span>,
+    /// Declaration byte spans for top-level classic script globals.
+    pub(super) global_spans: BTreeMap<String, Span>,
+    /// Import links for cross-file go-to-definition.
+    pub(super) import_links: Vec<ImportLink>,
 }
 
 impl<'a, 'e> InferCtx<'a, 'e> {
@@ -248,7 +260,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.symbol_levels.entry(sym_id).or_insert(self.level);
         if self.scoping.symbol_scope_id(sym_id) == self.scoping.root_scope_id() {
             let name = self.scoping.symbol_name(sym_id).to_string();
+            let decl_span = self.shift_raw_span(self.scoping.symbol_span(sym_id));
             self.user_globals.insert(name.clone(), entry);
+            self.global_spans.entry(name.clone()).or_insert(decl_span);
             if self.write_globals {
                 self.globals.insert(name, entry);
             }
@@ -404,6 +418,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
     fn finish(self) -> InferredSlice {
         let mut bindings = Vec::new();
         let mut hover_entries = Vec::new();
+        let mut member_entries = Vec::new();
 
         for symbol_id in self.scoping.symbol_ids() {
             let name = self.scoping.symbol_name(symbol_id).to_string();
@@ -416,16 +431,25 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 Polarity::Positive
             };
 
-            let inferred_type = match self
+            let entry_opt = self
                 .symbols
                 .get(&symbol_id)
                 .or_else(|| self.declared_symbols.get(&symbol_id))
-                .copied()
-            {
+                .copied();
+
+            let inferred_type = match entry_opt {
                 Some(BindingEntry::Mono(ty)) => {
+                    let members = collect_type_members(&self.solver.arena, ty);
+                    if !members.is_empty() {
+                        member_entries.push((span, members));
+                    }
                     format_type_with_polarity(&self.solver.arena, ty, polarity)
                 }
                 Some(BindingEntry::Poly(scheme)) => {
+                    let members = collect_type_members(&self.solver.arena, scheme.body);
+                    if !members.is_empty() {
+                        member_entries.push((span, members));
+                    }
                     format_type_with_polarity(&self.solver.arena, scheme.body, Polarity::Positive)
                 }
                 None => "unknown".to_string(),
@@ -443,7 +467,26 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         for (span, ty, pol) in self.hover_types {
             let rendered = format_type_with_polarity(&self.solver.arena, ty, pol);
             hover_entries.push((span, rendered));
+            let members = collect_type_members(&self.solver.arena, ty);
+            if !members.is_empty() {
+                member_entries.push((span, members));
+            }
         }
+
+        let mut global_comp_map: BTreeMap<String, String> = BTreeMap::new();
+        if self.read_globals {
+            for (name, &entry) in self.globals.iter() {
+                let ty = match entry {
+                    BindingEntry::Mono(t) => t,
+                    BindingEntry::Poly(s) => s.body,
+                };
+                global_comp_map.insert(
+                    name.clone(),
+                    format_type_with_polarity(&self.solver.arena, ty, Polarity::Positive),
+                );
+            }
+        }
+        let global_completions: Vec<(String, String)> = global_comp_map.into_iter().collect();
 
         let type_conflicts = self.solver.conflicts()[self.conflict_start..].to_vec();
         let diagnostics = conflicts_to_diagnostics(&self.solver.arena, &type_conflicts);
@@ -462,11 +505,16 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             &all_classes,
             self.default_class,
             self.class_meta,
+            self.export_spans,
+            self.global_spans,
         );
 
         InferredSlice {
             bindings,
             hover_entries,
+            member_entries,
+            import_links: self.import_links,
+            global_completions,
             diagnostics,
             type_conflicts,
             summary,

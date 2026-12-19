@@ -13,6 +13,7 @@ use oxc_ast::ast::{
 };
 use oxc_semantic::SymbolId;
 
+use crate::ImportLink;
 use crate::narrow::{NarrowFact, extract_facts, narrow_type};
 
 use super::{
@@ -59,8 +60,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                                 .get(&sym_id)
                                 .or_else(|| self.hoisted_schemes.get(&sym_id))
                         {
-                            self.exported_named
-                                .insert(id.name.as_str().to_string(), entry);
+                            let name = id.name.as_str().to_string();
+                            self.exported_named.insert(name.clone(), entry);
+                            self.export_spans.insert(name, self.shift_raw_span(id.span));
                         }
                     }
                     _ => self.infer_statement(stmt),
@@ -813,15 +815,18 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     if let Some(cid) = cls {
                         self.class_ids.insert(sym_id, cid);
                     }
+                    let local_span = self.shift_raw_span(ident.span);
+                    self.import_links.push(ImportLink {
+                        local_span,
+                        specifier: spec.clone(),
+                        imported_name: Some("default".to_string()),
+                    });
                     let hover_ty = match entry {
                         BindingEntry::Mono(t) => t,
                         BindingEntry::Poly(s) => s.body,
                     };
-                    self.hover_types.push((
-                        self.shift_raw_span(ident.span),
-                        hover_ty,
-                        Polarity::Positive,
-                    ));
+                    self.hover_types
+                        .push((local_span, hover_ty, Polarity::Positive));
                 }
                 true
             }
@@ -860,15 +865,18 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                         if let Some(cid) = cls {
                             self.class_ids.insert(sym_id, cid);
                         }
+                        let local_span = self.shift_raw_span(local.span);
+                        self.import_links.push(ImportLink {
+                            local_span,
+                            specifier: spec.clone(),
+                            imported_name: Some(key_name.clone()),
+                        });
                         let hover_ty = match entry {
                             BindingEntry::Mono(t) => t,
                             BindingEntry::Poly(s) => s.body,
                         };
-                        self.hover_types.push((
-                            self.shift_raw_span(local.span),
-                            hover_ty,
-                            Polarity::Positive,
-                        ));
+                        self.hover_types
+                            .push((local_span, hover_ty, Polarity::Positive));
                     }
                 }
                 self.solver.finish_graft(&summary.solver, &mut map, true);
@@ -883,6 +891,36 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             return;
         };
         let spec_str = import.source.value.as_str().unwrap_or("");
+
+        // Always record import links so go-to-definition can jump across modules.
+        for spec in specifiers {
+            match spec {
+                ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                    if let Some(imported_name) = module_export_name_str(&s.imported) {
+                        self.import_links.push(ImportLink {
+                            local_span: self.shift_raw_span(s.local.span),
+                            specifier: spec_str.to_string(),
+                            imported_name: Some(imported_name),
+                        });
+                    }
+                }
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                    self.import_links.push(ImportLink {
+                        local_span: self.shift_raw_span(s.local.span),
+                        specifier: spec_str.to_string(),
+                        imported_name: Some("default".to_string()),
+                    });
+                }
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                    self.import_links.push(ImportLink {
+                        local_span: self.shift_raw_span(s.local.span),
+                        specifier: spec_str.to_string(),
+                        imported_name: None,
+                    });
+                }
+            }
+        }
+
         let summary_opt = self.module_imports.get(spec_str).copied();
 
         let Some(summary) = summary_opt else {
@@ -1032,8 +1070,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                         .get(&sym_id)
                         .or_else(|| self.hoisted_schemes.get(&sym_id))
                 {
-                    self.exported_named
-                        .insert(id.name.as_str().to_string(), entry);
+                    let name = id.name.as_str().to_string();
+                    self.exported_named.insert(name.clone(), entry);
+                    self.export_spans.insert(name, self.shift_raw_span(id.span));
                 }
             }
             Declaration::ClassDeclaration(c) => {
@@ -1045,8 +1084,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                         self.exported_named.insert(name.clone(), entry);
                     }
                     if let Some(&cid) = self.class_ids.get(&sym_id) {
-                        self.exported_classes.insert(name, cid);
+                        self.exported_classes.insert(name.clone(), cid);
                     }
+                    self.export_spans.insert(name, self.shift_raw_span(id.span));
                 }
             }
             _ => {}
@@ -1062,8 +1102,10 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     let name = ident.name.as_str().to_string();
                     self.exported_named.insert(name.clone(), entry);
                     if let Some(&cid) = self.class_ids.get(&sym_id) {
-                        self.exported_classes.insert(name, cid);
+                        self.exported_classes.insert(name.clone(), cid);
                     }
+                    self.export_spans
+                        .insert(name, self.shift_raw_span(ident.span));
                 }
             }
             BindingPattern::ObjectPattern(obj) => {
@@ -1111,6 +1153,8 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     .or_else(|| self.hoisted_schemes.get(&sym_id))
                 {
                     self.exported_named.insert(exported_name.clone(), entry);
+                    let decl_span = self.shift_raw_span(self.scoping.symbol_span(sym_id));
+                    self.export_spans.insert(exported_name.clone(), decl_span);
                 }
                 if let Some(&cid) = self.class_ids.get(&sym_id) {
                     self.exported_classes.insert(exported_name, cid);
@@ -1206,6 +1250,22 @@ impl<'a, 'e> InferCtx<'a, 'e> {
     }
 
     fn infer_export_default_declaration(&mut self, export: &'a ExportDefaultDeclaration<'a>) {
+        let default_span = match &export.declaration {
+            ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                f.id.as_ref()
+                    .map(|id| self.shift_raw_span(id.span))
+                    .unwrap_or_else(|| self.shift_raw_span(f.span))
+            }
+            ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                c.id.as_ref()
+                    .map(|id| self.shift_raw_span(id.span))
+                    .unwrap_or_else(|| self.shift_raw_span(c.span))
+            }
+            _ => self.shift_raw_span(export.span),
+        };
+        self.export_spans
+            .insert("default".to_string(), default_span);
+
         match &export.declaration {
             ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
                 let outer_level = self.level;

@@ -1,16 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use jscheck_types::Span;
 use oxc_allocator::Allocator;
 use oxc_diagnostics::OxcDiagnostic;
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
-use oxc_span::SourceType;
+use oxc_span::{GetSpan, SourceType};
 
 use crate::html::{ScriptEntry, ScriptKind, extract_html_scripts, is_html_filename};
 use crate::infer::{ScriptEnv, infer_program_with_env};
 use crate::module::ModuleSummary;
-use crate::{AnalysisResult, Diagnostic};
+use crate::{AnalysisResult, Diagnostic, GlobalReference, SymbolReference};
 
 /// Parse and analyze a standalone JavaScript or HTML source file without resolving external imports.
 pub fn analyze_source(source: &str, filename: &str) -> AnalysisResult {
@@ -85,12 +85,44 @@ pub fn analyze_html_with_deps(
                 );
                 combined.bindings.extend(part.bindings);
                 combined.hover_entries.extend(part.hover_entries);
+                combined.member_entries.extend(part.member_entries);
+                combined.references.extend(part.references);
+                combined.global_references.extend(part.global_references);
+                combined.import_links.extend(part.import_links);
+                if !part.global_completions.is_empty() {
+                    combined.global_completions = part.global_completions;
+                }
                 combined.diagnostics.extend(part.diagnostics);
                 combined.type_conflicts.extend(part.type_conflicts);
                 combined.fatal_parse_error |= part.fatal_parse_error;
             }
         }
     }
+
+    // Link unbound global references inside later `<script>` blocks to earlier classic inline
+    // root declarations in the same HTML document!
+    let mut inline_classic_roots: BTreeMap<String, Span> = BTreeMap::new();
+    for b in &combined.bindings {
+        if b.scope_id == 0 {
+            inline_classic_roots.entry(b.name.clone()).or_insert(b.span);
+        }
+    }
+    let mut remaining_globals = Vec::new();
+    for gref in combined.global_references {
+        if let Some(&target_span) = inline_classic_roots.get(&gref.name) {
+            combined.references.push(SymbolReference {
+                name: gref.name,
+                span: gref.span,
+                target_span,
+            });
+        } else {
+            remaining_globals.push(gref);
+        }
+    }
+    combined.global_references = remaining_globals;
+    combined
+        .references
+        .sort_by_key(|r| (r.span.start, r.span.end));
 
     combined
 }
@@ -115,12 +147,18 @@ fn analyze_js_slice(
 
     let mut bindings = Vec::new();
     let mut hover_entries = Vec::new();
+    let mut member_entries = Vec::new();
+    let mut references = Vec::new();
+    let mut global_references = Vec::new();
+    let mut import_links = Vec::new();
+    let mut global_completions = Vec::new();
     let mut type_conflicts = Vec::new();
     let mut summary = ModuleSummary::default();
 
     if !parsed.fatal_error {
         let semantic_ret = SemanticBuilder::new()
             .with_check_syntax_error(true)
+            .with_build_nodes(true)
             .build(&parsed.program);
         diagnostics.extend(
             semantic_ret
@@ -129,9 +167,39 @@ fn analyze_js_slice(
                 .map(|err| convert_oxc_diagnostic(err, base_offset)),
         );
 
+        let scoping = semantic_ret.semantic.scoping();
+        let nodes = semantic_ret.semantic.nodes();
+        for symbol_id in scoping.symbol_ids() {
+            let name = scoping.symbol_name(symbol_id).to_string();
+            let raw_decl = scoping.symbol_span(symbol_id);
+            let target_span = shift_span(Span::new(raw_decl.start, raw_decl.end), base_offset);
+            for reference in scoping.get_resolved_references(symbol_id) {
+                let raw_ref = nodes.get_node(reference.node_id()).span();
+                let ref_span = shift_span(Span::new(raw_ref.start, raw_ref.end), base_offset);
+                references.push(SymbolReference {
+                    name: name.clone(),
+                    span: ref_span,
+                    target_span,
+                });
+            }
+        }
+        for (name, ref_ids) in scoping.root_unresolved_references() {
+            for &ref_id in ref_ids {
+                let reference = scoping.get_reference(ref_id);
+                let raw_ref = nodes.get_node(reference.node_id()).span();
+                let ref_span = shift_span(Span::new(raw_ref.start, raw_ref.end), base_offset);
+                global_references.push(GlobalReference {
+                    name: name.as_str().to_string(),
+                    span: ref_span,
+                });
+            }
+        }
+        references.sort_by_key(|r| (r.span.start, r.span.end));
+        global_references.sort_by_key(|r| (r.span.start, r.span.end));
+
         let inferred = infer_program_with_env(
             &parsed.program,
-            semantic_ret.semantic.scoping(),
+            scoping,
             base_offset,
             env,
             read_globals,
@@ -140,6 +208,9 @@ fn analyze_js_slice(
         );
         bindings = inferred.bindings;
         hover_entries = inferred.hover_entries;
+        member_entries = inferred.member_entries;
+        import_links = inferred.import_links;
+        global_completions = inferred.global_completions;
         diagnostics.extend(inferred.diagnostics);
         type_conflicts = inferred.type_conflicts;
         summary = inferred.summary;
@@ -149,6 +220,11 @@ fn analyze_js_slice(
         AnalysisResult {
             bindings,
             hover_entries,
+            member_entries,
+            references,
+            global_references,
+            import_links,
+            global_completions,
             diagnostics,
             type_conflicts,
             fatal_parse_error: parsed.fatal_error,

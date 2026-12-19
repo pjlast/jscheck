@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 jscheck-infer = { path = "../jscheck-infer" }
+jscheck-types = { path = "../jscheck-types" }
 oxc_resolver.workspace = true
 
 [lints]

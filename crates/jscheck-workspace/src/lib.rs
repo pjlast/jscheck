@@ -14,7 +14,33 @@ use jscheck_infer::{
     AnalysisResult, ModuleSummary, analyze_html_with_deps, analyze_module_with_imports,
     extract_js_specifiers,
 };
+use jscheck_types::{MemberKind, Span, TypeMember};
 use oxc_resolver::{ResolveOptions, Resolver};
+
+/// A resolved source location across files in a workspace (for go-to-definition / references).
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub struct FileLocation {
+    pub path: PathBuf,
+    pub span: Span,
+}
+
+/// Category of an editor completion suggestion.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
+pub enum CompletionKind {
+    Function,
+    Class,
+    Method,
+    Property,
+    Variable,
+}
+
+/// A single editor completion item produced from inferred structural types and lexical scope.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
+pub struct CompletionEntry {
+    pub label: String,
+    pub detail: String,
+    pub kind: CompletionKind,
+}
 
 /// Multi-file analyzer managing module resolution, HTML `<script src="...">` chaining,
 /// cycle-safe dependency ordering, in-memory file overlays, and cached per-file export summaries.
@@ -140,6 +166,386 @@ impl Workspace {
             return Ok(content.clone());
         }
         fs::read_to_string(&norm)
+    }
+
+    /// Look up the simplified inferred hover type and span at UTF-8 byte `offset` in `path`.
+    pub fn hover_at(&mut self, path: impl AsRef<Path>, offset: u32) -> Option<(String, Span)> {
+        let res = self.analyze_file(path).ok()?;
+        res.type_at_offset(offset)
+            .map(|(ty, span)| (ty.to_string(), span))
+    }
+
+    /// Resolve go-to-definition at UTF-8 byte `offset` in `path` (supports local bindings,
+    /// cross-file ESM/CJS imports, and HTML `<script src="...">` classic globals).
+    pub fn goto_definition(&mut self, path: impl AsRef<Path>, offset: u32) -> Option<FileLocation> {
+        let norm = normalize_path(path.as_ref(), Some(&self.root));
+        let res = self.analyze_file(&norm).ok()?;
+
+        // 1. Local symbol reference or cursor directly on a declaration binding.
+        let local_decl_span = res
+            .reference_at_offset(offset)
+            .map(|r| r.target_span)
+            .or_else(|| {
+                res.bindings
+                    .iter()
+                    .find(|b| b.span.start <= offset && offset < b.span.end)
+                    .map(|b| b.span)
+            });
+
+        if let Some(decl_span) = local_decl_span {
+            // If the declaration is itself an import (`import { foo } from "./mod"` or CJS `require`),
+            // jump straight to the exported symbol in the target module!
+            if let Some(link) = res.import_link_for_decl(decl_span) {
+                let import_map = self.html_import_map_for(&norm);
+                if let Some(target_path) =
+                    self.resolve_js_specifier(&norm, &link.specifier, import_map.as_ref())
+                {
+                    let _ = self.analyze_file(&target_path);
+                    let target_span = self
+                        .summaries
+                        .get(&target_path)
+                        .and_then(|summary| match &link.imported_name {
+                            Some(name) => summary
+                                .export_span(name)
+                                .or_else(|| summary.global_span(name)),
+                            None => None,
+                        })
+                        .unwrap_or(Span::new(0, 0));
+                    return Some(FileLocation {
+                        path: target_path,
+                        span: target_span,
+                    });
+                }
+            }
+            return Some(FileLocation {
+                path: norm,
+                span: decl_span,
+            });
+        }
+
+        // 2. Unbound global reference inside an HTML `<script>` referring to an external `<script src="...">`.
+        if let Some(gref) = res.global_reference_at_offset(offset)
+            && is_html_filename(norm.to_string_lossy().as_ref())
+        {
+            let source = self.read_file_content(&norm).ok()?;
+            let extracted = extract_html_scripts(&source);
+            let mut ext_paths = Vec::new();
+            for entry in extracted.entries {
+                if let ScriptEntry::External {
+                    kind: ScriptKind::Classic,
+                    src,
+                    ..
+                } = entry
+                    && let Some(dep_path) = self.resolve_html_script_src(&norm, &src)
+                {
+                    ext_paths.push(dep_path);
+                }
+            }
+            // Browser load order: last classic `<script src>` defining the global wins.
+            for dep_path in ext_paths.into_iter().rev() {
+                let _ = self.analyze_file(&dep_path);
+                if let Some(span) = self
+                    .summaries
+                    .get(&dep_path)
+                    .and_then(|s| s.global_span(&gref.name))
+                {
+                    return Some(FileLocation {
+                        path: dep_path,
+                        span,
+                    });
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Find all local and known cross-file references to the symbol at UTF-8 byte `offset`.
+    pub fn find_references(
+        &mut self,
+        path: impl AsRef<Path>,
+        offset: u32,
+        include_declaration: bool,
+    ) -> Vec<FileLocation> {
+        let Some(target) = self.goto_definition(path, offset) else {
+            return Vec::new();
+        };
+
+        let mut locs: BTreeSet<FileLocation> = BTreeSet::new();
+        if include_declaration {
+            locs.insert(target.clone());
+        }
+
+        // Collect local references in the defining file.
+        if let Ok(target_res) = self.analyze_file(&target.path) {
+            for r in &target_res.references {
+                if r.target_span == target.span {
+                    locs.insert(FileLocation {
+                        path: target.path.clone(),
+                        span: r.span,
+                    });
+                }
+            }
+        }
+
+        // Determine exported/global names that correspond to `target.span` in `target.path`.
+        let mut exported_names: Vec<String> = Vec::new();
+        let mut global_names: Vec<String> = Vec::new();
+        if let Some(summary) = self.summaries.get(&target.path) {
+            for (name, &span) in &summary.export_spans {
+                if span == target.span {
+                    exported_names.push(name.clone());
+                }
+            }
+            for (name, &span) in &summary.global_spans {
+                if span == target.span {
+                    global_names.push(name.clone());
+                }
+            }
+        }
+
+        // Scan known reverse dependents for cross-file imports and HTML classic global usages.
+        let dependents: Vec<PathBuf> = self
+            .rev_deps
+            .get(&target.path)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default();
+
+        for dep_file in dependents {
+            let Ok(dep_res) = self.analyze_file(&dep_file) else {
+                continue;
+            };
+            let import_map = self.html_import_map_for(&dep_file);
+            for link in &dep_res.import_links {
+                let resolved =
+                    self.resolve_js_specifier(&dep_file, &link.specifier, import_map.as_ref());
+                if resolved.as_deref() != Some(target.path.as_path()) {
+                    continue;
+                }
+                let matches_export = match &link.imported_name {
+                    Some(name) => exported_names.contains(name),
+                    None => false,
+                };
+                if !matches_export {
+                    continue;
+                }
+                if include_declaration {
+                    locs.insert(FileLocation {
+                        path: dep_file.clone(),
+                        span: link.local_span,
+                    });
+                }
+                for r in &dep_res.references {
+                    if r.target_span == link.local_span {
+                        locs.insert(FileLocation {
+                            path: dep_file.clone(),
+                            span: r.span,
+                        });
+                    }
+                }
+            }
+
+            if !global_names.is_empty() && is_html_filename(dep_file.to_string_lossy().as_ref()) {
+                for gref in &dep_res.global_references {
+                    if global_names.contains(&gref.name) {
+                        locs.insert(FileLocation {
+                            path: dep_file.clone(),
+                            span: gref.span,
+                        });
+                    }
+                }
+            }
+        }
+
+        locs.into_iter().collect()
+    }
+
+    /// Compute structural member completions (`expr.`) or in-scope identifier completions
+    /// at UTF-8 byte `offset` in `path`.
+    ///
+    /// Includes inferred upper-bound requirements on uncalled function parameters
+    /// (e.g. `function greet(user) { user.name.toUpperCase(); user.| }`) and gracefully
+    /// recovers from incomplete trailing dots (`user.`).
+    pub fn completions_at(&mut self, path: impl AsRef<Path>, offset: u32) -> Vec<CompletionEntry> {
+        let norm = normalize_path(path.as_ref(), Some(&self.root));
+        let Ok(source) = self.read_file_content(&norm) else {
+            return Vec::new();
+        };
+        let cursor = (offset as usize).min(source.len());
+        let bytes = source.as_bytes();
+
+        // Walk back over any partially typed identifier prefix.
+        let mut ident_start = cursor;
+        while ident_start > 0 && is_js_ident_continue(bytes[ident_start - 1]) {
+            ident_start -= 1;
+        }
+        let prefix = &source[ident_start..cursor];
+
+        // Check if preceded by `.` (member property completion).
+        let mut before_ident = ident_start;
+        while before_ident > 0 && bytes[before_ident - 1].is_ascii_whitespace() {
+            before_ident -= 1;
+        }
+        if before_ident > 0 && bytes[before_ident - 1] == b'.' {
+            let dot_pos = before_ident - 1;
+            let mut recv_end = dot_pos;
+            while recv_end > 0 && bytes[recv_end - 1].is_ascii_whitespace() {
+                recv_end -= 1;
+            }
+            if recv_end == 0 {
+                return Vec::new();
+            }
+            let recv_offset = u32::try_from(recv_end - 1).unwrap_or(0);
+
+            // Try current analysis first; if trailing `.` broke syntax recovery, surgically
+            // blank `dot_pos..cursor` with spaces (preserving all prior byte offsets!).
+            let members: Option<Vec<TypeMember>> = self
+                .analyze_file(&norm)
+                .ok()
+                .and_then(|res| res.members_at_offset(recv_offset).map(|m| m.to_vec()))
+                .or_else(|| {
+                    let mut patched = source.clone().into_bytes();
+                    for b in &mut patched[dot_pos..cursor] {
+                        *b = b' ';
+                    }
+                    let patched_str = String::from_utf8(patched).ok()?;
+                    let patched_res = self.analyze_ephemeral(&norm, &patched_str)?;
+                    patched_res
+                        .members_at_offset(recv_offset)
+                        .map(|m| m.to_vec())
+                });
+
+            let Some(members) = members else {
+                return Vec::new();
+            };
+
+            let prefix_lower = prefix.to_ascii_lowercase();
+            return members
+                .into_iter()
+                .filter(|m| {
+                    prefix_lower.is_empty()
+                        || m.name.to_ascii_lowercase().starts_with(&prefix_lower)
+                })
+                .map(|m| CompletionEntry {
+                    label: m.name,
+                    detail: m.detail,
+                    kind: match m.kind {
+                        MemberKind::Method => CompletionKind::Method,
+                        MemberKind::Property => CompletionKind::Property,
+                    },
+                })
+                .collect();
+        }
+
+        // Otherwise: identifier completions from local bindings + in-scope globals/builtins.
+        let Ok(res) = self.analyze_file(&norm) else {
+            return Vec::new();
+        };
+        let prefix_lower = prefix.to_ascii_lowercase();
+        let mut by_name: BTreeMap<String, CompletionEntry> = BTreeMap::new();
+
+        for (name, ty) in &res.global_completions {
+            if prefix_lower.is_empty() || name.to_ascii_lowercase().starts_with(&prefix_lower) {
+                by_name.insert(
+                    name.clone(),
+                    CompletionEntry {
+                        label: name.clone(),
+                        detail: ty.clone(),
+                        kind: classify_completion_kind(name, ty),
+                    },
+                );
+            }
+        }
+        for b in &res.bindings {
+            if prefix_lower.is_empty() || b.name.to_ascii_lowercase().starts_with(&prefix_lower) {
+                by_name.insert(
+                    b.name.clone(),
+                    CompletionEntry {
+                        label: b.name.clone(),
+                        detail: b.inferred_type.clone(),
+                        kind: classify_completion_kind(&b.name, &b.inferred_type),
+                    },
+                );
+            }
+        }
+
+        by_name.into_values().collect()
+    }
+
+    fn html_import_map_for(&self, path: &Path) -> Option<BTreeMap<String, String>> {
+        if !is_html_filename(path.to_string_lossy().as_ref()) {
+            return None;
+        }
+        let source = self.read_file_content(path).ok()?;
+        Some(extract_html_scripts(&source).import_map)
+    }
+
+    /// Analyze a temporary patched source string for `path` without mutating cached workspace state
+    /// (used for trailing-dot completion recovery).
+    fn analyze_ephemeral(&mut self, path: &Path, patched_source: &str) -> Option<AnalysisResult> {
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file.js")
+            .to_string();
+        let mut visiting = HashSet::new();
+        visiting.insert(path.to_path_buf());
+
+        if is_html_filename(&filename) {
+            let extracted = extract_html_scripts(patched_source);
+            let mut ext_summaries: HashMap<String, ModuleSummary> = HashMap::new();
+            let mut mod_summaries: HashMap<String, ModuleSummary> = HashMap::new();
+            for entry in &extracted.entries {
+                match entry {
+                    ScriptEntry::External {
+                        kind: ScriptKind::Classic,
+                        src,
+                        ..
+                    } => {
+                        if let Some(target_path) = self.resolve_html_script_src(path, src)
+                            && let Some(summary) =
+                                self.ensure_summary(&target_path, &mut visiting, true)
+                        {
+                            ext_summaries.insert(src.clone(), summary);
+                        }
+                    }
+                    ScriptEntry::Inline(script) if script.kind == ScriptKind::Module => {
+                        for spec in extract_js_specifiers(script.content, "inline.mjs") {
+                            if !mod_summaries.contains_key(&spec)
+                                && let Some(target_path) = self.resolve_js_specifier(
+                                    path,
+                                    &spec,
+                                    Some(&extracted.import_map),
+                                )
+                                && let Some(summary) =
+                                    self.ensure_summary(&target_path, &mut visiting, true)
+                            {
+                                mod_summaries.insert(spec, summary);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let ext_refs: HashMap<String, &ModuleSummary> =
+                ext_summaries.iter().map(|(k, v)| (k.clone(), v)).collect();
+            let mod_refs: HashMap<String, &ModuleSummary> =
+                mod_summaries.iter().map(|(k, v)| (k.clone(), v)).collect();
+            Some(analyze_html_with_deps(patched_source, &ext_refs, &mod_refs))
+        } else {
+            let specs = extract_js_specifiers(patched_source, &filename);
+            let mut dep_summaries: HashMap<String, ModuleSummary> = HashMap::new();
+            for spec in specs {
+                if let Some(target_path) = self.resolve_js_specifier(path, &spec, None)
+                    && let Some(summary) = self.ensure_summary(&target_path, &mut visiting, false)
+                {
+                    dep_summaries.insert(spec, summary);
+                }
+            }
+            let import_refs: HashMap<String, &ModuleSummary> =
+                dep_summaries.iter().map(|(k, v)| (k.clone(), v)).collect();
+            Some(analyze_module_with_imports(patched_source, &filename, &import_refs, false).0)
+        }
     }
 
     fn analyze_file_inner(
@@ -451,6 +857,22 @@ impl Workspace {
     }
 }
 
+fn is_js_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn classify_completion_kind(name: &str, detail: &str) -> CompletionKind {
+    if detail.contains("=>") {
+        if name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            CompletionKind::Class
+        } else {
+            CompletionKind::Function
+        }
+    } else {
+        CompletionKind::Variable
+    }
+}
+
 fn js_candidate_paths(base: &Path) -> Vec<PathBuf> {
     let mut out = vec![base.to_path_buf()];
     if base.extension().is_none() {
@@ -756,5 +1178,88 @@ const p = makePair(1, "x");
         assert_eq!(binding_type(&res, "p"), "(number | string)[]");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn supports_cross_file_definition_references_and_structural_completions() {
+        let mut ws = Workspace::new("/ide-proj");
+        let utils_src = "export function wrap(x) {\n  return [x];\n}\nexport class Box {\n  constructor(v) { this.value = v; }\n  get() { return this.value; }\n}\n";
+        let utils_path = ws.set_overlay("utils.js", utils_src);
+
+        let main_src = r#"import { wrap, Box } from "./utils.js";
+
+const items = wrap("hi");
+const b = new Box(42);
+
+function greet(user) {
+  const upper = user.name.toUpperCase();
+  return upper;
+}
+"#;
+        let main_path = ws.set_overlay("main.js", main_src);
+
+        // 1. Go-to-definition from `wrap("hi")` jumps across files straight into `utils.js`!
+        let call_wrap_off = main_src.find("wrap(\"hi\")").unwrap() as u32;
+        let def = ws
+            .goto_definition(&main_path, call_wrap_off)
+            .expect("expected cross-file definition");
+        assert_eq!(def.path, utils_path);
+        assert_eq!(
+            &utils_src[def.span.start as usize..def.span.end as usize],
+            "wrap"
+        );
+
+        // 2. Find references from `wrap` in `utils.js` finds both declaration & cross-file uses!
+        let decl_wrap_off = utils_src.find("wrap").unwrap() as u32;
+        let refs = ws.find_references(&utils_path, decl_wrap_off, true);
+        assert!(refs.iter().any(|r| r.path == utils_path));
+        assert!(
+            refs.iter()
+                .any(|r| r.path == main_path && r.span.start == call_wrap_off)
+        );
+
+        // 3. Mid-typing dot completion on `b.` suggests imported class fields & methods!
+        let main_b_dot = main_src.replace("const b = new Box(42);", "const b = new Box(42);\nb.");
+        ws.update_file(&main_path, &main_b_dot);
+        let b_dot_off = (main_b_dot.find("b.\n").unwrap() + 2) as u32;
+        let b_comps = ws.completions_at(&main_path, b_dot_off);
+        let b_labels: Vec<&str> = b_comps.iter().map(|c| c.label.as_str()).collect();
+        assert!(b_labels.contains(&"value"), "got: {b_comps:?}");
+        assert!(b_labels.contains(&"get"), "got: {b_comps:?}");
+
+        // 4. Mid-typing dot completion on uncalled parameter `user.` suggests `name` from upper bound!
+        let main_user_dot = main_src.replace("  return upper;", "  user.\n  return upper;");
+        ws.update_file(&main_path, &main_user_dot);
+        let user_dot_off = (main_user_dot.find("user.\n").unwrap() + 5) as u32;
+        let user_comps = ws.completions_at(&main_path, user_dot_off);
+        assert!(
+            user_comps.iter().any(|c| c.label == "name"),
+            "expected upper-bound property `name` on uncalled param, got: {user_comps:?}"
+        );
+
+        // 5. HTML `<script src>` go-to-definition & DOM dot-completion (`document.`)!
+        let html_src = "<!doctype html>\n<script src=\"./utils.js\"></script>\n<script>\n  const list = wrap(1);\n</script>\n";
+        let html_path = ws.set_overlay("index.html", html_src);
+        let html_wrap_off = html_src.find("wrap(1)").unwrap() as u32;
+        let html_def = ws
+            .goto_definition(&html_path, html_wrap_off)
+            .expect("expected HTML script-src definition");
+        assert_eq!(html_def.path, utils_path);
+        assert_eq!(
+            &utils_src[html_def.span.start as usize..html_def.span.end as usize],
+            "wrap"
+        );
+
+        let html_doc_dot = html_src.replace(
+            "const list = wrap(1);",
+            "const list = wrap(1);\n  document.",
+        );
+        ws.update_file(&html_path, &html_doc_dot);
+        let doc_dot_off = (html_doc_dot.find("document.\n").unwrap() + "document.".len()) as u32;
+        let doc_comps = ws.completions_at(&html_path, doc_dot_off);
+        assert!(
+            doc_comps.iter().any(|c| c.label == "getElementById"),
+            "expected DOM completion `getElementById`, got: {doc_comps:?}"
+        );
     }
 }

@@ -37,6 +37,272 @@ enum DisplayType {
     Error,
 }
 
+/// Kind of a structural member discovered on an inferred type for editor completion.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
+pub enum MemberKind {
+    Property,
+    Method,
+}
+
+/// A known property or method available on a type (from positive producer shapes, built-in
+/// prototypes, or negative usage requirements on uncalled function parameters).
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
+pub struct TypeMember {
+    pub name: String,
+    pub detail: String,
+    pub kind: MemberKind,
+}
+
+/// Collect all deterministically ordered properties and methods known for `ty`, traversing
+/// both lower bounds (concrete shapes) and upper bounds (inferred requirements on parameters).
+pub fn collect_type_members(arena: &TypeArena, ty: TypeId) -> Vec<TypeMember> {
+    let mut members: BTreeMap<String, TypeMember> = BTreeMap::new();
+    let mut visited: HashSet<TypeId> = HashSet::new();
+    collect_members_rec(arena, ty, &mut members, &mut visited);
+    members.into_values().collect()
+}
+
+fn collect_members_rec(
+    arena: &TypeArena,
+    ty: TypeId,
+    out: &mut BTreeMap<String, TypeMember>,
+    visited: &mut HashSet<TypeId>,
+) {
+    if !visited.insert(ty) {
+        return;
+    }
+
+    match arena.get(ty) {
+        TypeData::Var(v) => {
+            let state = arena.var(*v);
+            for &lb in &state.lower_bounds {
+                collect_members_rec(arena, lb, out, visited);
+            }
+            for &ub in &state.upper_bounds {
+                collect_members_rec(arena, ub, out, visited);
+            }
+        }
+        TypeData::Object { fields, .. } => {
+            for (name, &field_ty) in fields {
+                let kind = if looks_callable(arena, field_ty) {
+                    MemberKind::Method
+                } else {
+                    MemberKind::Property
+                };
+                let mut detail = format_type(arena, field_ty);
+                if detail == "unknown" {
+                    let neg = format_type_with_polarity(arena, field_ty, Polarity::Negative);
+                    if neg != "unknown" {
+                        detail = neg;
+                    }
+                }
+                out.entry(name.clone()).or_insert(TypeMember {
+                    name: name.clone(),
+                    detail,
+                    kind,
+                });
+            }
+        }
+        TypeData::Array(elem) => {
+            let e = format_type(arena, *elem);
+            let mut add = |name: &str, detail: String, kind: MemberKind| {
+                out.entry(name.to_string()).or_insert(TypeMember {
+                    name: name.to_string(),
+                    detail,
+                    kind,
+                });
+            };
+            add("length", "number".to_string(), MemberKind::Property);
+            add("push", format!("(...{e}[]) => number"), MemberKind::Method);
+            add("pop", format!("() => {e} | undefined"), MemberKind::Method);
+            add(
+                "shift",
+                format!("() => {e} | undefined"),
+                MemberKind::Method,
+            );
+            add(
+                "unshift",
+                format!("(...{e}[]) => number"),
+                MemberKind::Method,
+            );
+            add(
+                "map",
+                format!("<U>(({e}, number, {e}[]) => U) => U[]"),
+                MemberKind::Method,
+            );
+            add(
+                "filter",
+                format!("(({e}, number, {e}[]) => unknown) => {e}[]"),
+                MemberKind::Method,
+            );
+            add(
+                "find",
+                format!("(({e}, number, {e}[]) => unknown) => {e} | undefined"),
+                MemberKind::Method,
+            );
+            add(
+                "forEach",
+                format!("(({e}, number, {e}[]) => unknown) => undefined"),
+                MemberKind::Method,
+            );
+            add(
+                "some",
+                format!("(({e}, number, {e}[]) => unknown) => boolean"),
+                MemberKind::Method,
+            );
+            add(
+                "every",
+                format!("(({e}, number, {e}[]) => unknown) => boolean"),
+                MemberKind::Method,
+            );
+            add("includes", format!("({e}) => boolean"), MemberKind::Method);
+            add("indexOf", format!("({e}) => number"), MemberKind::Method);
+            add("join", "(string) => string".to_string(), MemberKind::Method);
+            add(
+                "slice",
+                format!("(number, number) => {e}[]"),
+                MemberKind::Method,
+            );
+            add(
+                "concat",
+                format!("(...unknown[]) => {e}[]"),
+                MemberKind::Method,
+            );
+            add("reverse", format!("() => {e}[]"), MemberKind::Method);
+            add(
+                "sort",
+                format!("(...unknown[]) => {e}[]"),
+                MemberKind::Method,
+            );
+        }
+        TypeData::Promise(inner) => {
+            let t = format_type(arena, *inner);
+            let mut add = |name: &str, detail: String| {
+                out.entry(name.to_string()).or_insert(TypeMember {
+                    name: name.to_string(),
+                    detail,
+                    kind: MemberKind::Method,
+                });
+            };
+            add("then", format!("<U>(({t}) => U) => Promise<U>"));
+            add("catch", format!("<U>((unknown) => U) => Promise<{t} | U>"));
+            add("finally", format!("(() => unknown) => Promise<{t}>"));
+        }
+        TypeData::Prim(Prim::String) | TypeData::LiteralStr(_) => {
+            let mut add = |name: &str, detail: &str, kind: MemberKind| {
+                out.entry(name.to_string()).or_insert(TypeMember {
+                    name: name.to_string(),
+                    detail: detail.to_string(),
+                    kind,
+                });
+            };
+            add("length", "number", MemberKind::Property);
+            for m in [
+                "toUpperCase",
+                "toLowerCase",
+                "trim",
+                "trimStart",
+                "trimEnd",
+                "toString",
+                "valueOf",
+            ] {
+                add(m, "() => string", MemberKind::Method);
+            }
+            for m in [
+                "slice",
+                "substring",
+                "replace",
+                "replaceAll",
+                "concat",
+                "repeat",
+                "padStart",
+                "padEnd",
+                "charAt",
+            ] {
+                add(m, "(...unknown[]) => string", MemberKind::Method);
+            }
+            add("split", "(...unknown[]) => string[]", MemberKind::Method);
+            for m in ["includes", "startsWith", "endsWith"] {
+                add(m, "(...unknown[]) => boolean", MemberKind::Method);
+            }
+            for m in [
+                "indexOf",
+                "lastIndexOf",
+                "charCodeAt",
+                "codePointAt",
+                "localeCompare",
+            ] {
+                add(m, "(...unknown[]) => number", MemberKind::Method);
+            }
+        }
+        TypeData::Prim(Prim::Number) => {
+            for m in [
+                "toFixed",
+                "toExponential",
+                "toPrecision",
+                "toString",
+                "toLocaleString",
+            ] {
+                out.entry(m.to_string()).or_insert(TypeMember {
+                    name: m.to_string(),
+                    detail: "(...unknown[]) => string".to_string(),
+                    kind: MemberKind::Method,
+                });
+            }
+        }
+        TypeData::Prim(Prim::Boolean) => {
+            out.entry("toString".to_string()).or_insert(TypeMember {
+                name: "toString".to_string(),
+                detail: "() => string".to_string(),
+                kind: MemberKind::Method,
+            });
+            out.entry("valueOf".to_string()).or_insert(TypeMember {
+                name: "valueOf".to_string(),
+                detail: "() => boolean".to_string(),
+                kind: MemberKind::Method,
+            });
+        }
+        TypeData::Union(ms) | TypeData::Inter(ms) => {
+            for &m in ms {
+                collect_members_rec(arena, m, out, visited);
+            }
+        }
+        TypeData::Func { .. }
+        | TypeData::Prim(Prim::Null | Prim::Undefined | Prim::Symbol | Prim::BigInt)
+        | TypeData::Unknown
+        | TypeData::Dynamic
+        | TypeData::Never
+        | TypeData::Error => {}
+    }
+}
+
+fn looks_callable(arena: &TypeArena, ty: TypeId) -> bool {
+    let mut visited = Vec::new();
+    looks_callable_rec(arena, ty, &mut visited)
+}
+
+fn looks_callable_rec(arena: &TypeArena, ty: TypeId, visited: &mut Vec<TypeId>) -> bool {
+    if visited.contains(&ty) {
+        return false;
+    }
+    visited.push(ty);
+    match arena.get(ty) {
+        TypeData::Func { .. } => true,
+        TypeData::Var(v) => {
+            let state = arena.var(*v);
+            state
+                .lower_bounds
+                .iter()
+                .chain(state.upper_bounds.iter())
+                .any(|&b| looks_callable_rec(arena, b, visited))
+        }
+        TypeData::Union(ms) | TypeData::Inter(ms) => {
+            ms.iter().any(|&m| looks_callable_rec(arena, m, visited))
+        }
+        _ => false,
+    }
+}
+
 /// Format a type in default positive (value/producer) polarity into a clean,
 /// deterministic human-readable string.
 pub fn format_type(arena: &TypeArena, ty: TypeId) -> String {
@@ -625,6 +891,17 @@ mod tests {
         assert_eq!(format_type(&solver.arena, ret_b), "number[]");
         // Original scheme remains unpolluted!
         assert_eq!(format_type(&solver.arena, wrap_ty), "<T>(T) => T[]");
+
+        // Verify `collect_type_members` extracts upper-bound property requirements on uncalled params!
+        let (_, user_ty) = solver.arena.fresh_var(1, span);
+        let (_, name_ty) = solver.arena.fresh_var(1, span);
+        let mut req = BTreeMap::new();
+        req.insert("name".to_string(), name_ty);
+        let req_obj = solver.arena.object(req, true);
+        solver.constrain(user_ty, req_obj, span);
+
+        let members = collect_type_members(&solver.arena, user_ty);
+        assert!(members.iter().any(|m| m.name == "name"));
     }
 
     #[test]
