@@ -19,6 +19,7 @@ enum DisplayType {
     Object(BTreeMap<String, DisplayType>),
     Func {
         params: Vec<DisplayType>,
+        rest: Option<Box<DisplayType>>,
         ret: Box<DisplayType>,
     },
     Union(Vec<DisplayType>),
@@ -96,9 +97,12 @@ fn collect_polarities(
                 collect_polarities(arena, field_ty, pol, polarities, visited);
             }
         }
-        TypeData::Func { params, ret } => {
+        TypeData::Func { params, rest, ret } => {
             for &p in params {
                 collect_polarities(arena, p, pol.flip(), polarities, visited);
+            }
+            if let Some(r) = rest {
+                collect_polarities(arena, *r, pol.flip(), polarities, visited);
             }
             collect_polarities(arena, *ret, pol, polarities, visited);
         }
@@ -146,14 +150,16 @@ impl<'a> Coalescer<'a> {
                 }
                 DisplayType::Object(out)
             }
-            TypeData::Func { params, ret } => {
+            TypeData::Func { params, rest, ret } => {
                 let c_params = params
                     .iter()
                     .map(|&p| self.coalesce(p, pol.flip()))
                     .collect();
+                let c_rest = rest.map(|r| Box::new(self.coalesce(r, pol.flip())));
                 let c_ret = self.coalesce(*ret, pol);
                 DisplayType::Func {
                     params: c_params,
+                    rest: c_rest,
                     ret: Box::new(c_ret),
                 }
             }
@@ -227,8 +233,9 @@ fn simplify(ty: DisplayType) -> DisplayType {
             let simplified = fields.into_iter().map(|(k, v)| (k, simplify(v))).collect();
             DisplayType::Object(simplified)
         }
-        DisplayType::Func { params, ret } => DisplayType::Func {
+        DisplayType::Func { params, rest, ret } => DisplayType::Func {
             params: params.into_iter().map(simplify).collect(),
+            rest: rest.map(|r| Box::new(simplify(*r))),
             ret: Box::new(simplify(*ret)),
         },
         DisplayType::Rec { var, body } => {
@@ -336,8 +343,10 @@ fn contains_var(ty: &DisplayType, target: u32) -> bool {
         DisplayType::Var(v) => *v == target,
         DisplayType::Array(elem) => contains_var(elem, target),
         DisplayType::Object(fields) => fields.values().any(|v| contains_var(v, target)),
-        DisplayType::Func { params, ret } => {
-            params.iter().any(|p| contains_var(p, target)) || contains_var(ret, target)
+        DisplayType::Func { params, rest, ret } => {
+            params.iter().any(|p| contains_var(p, target))
+                || rest.as_ref().is_some_and(|r| contains_var(r, target))
+                || contains_var(ret, target)
         }
         DisplayType::Union(ms) | DisplayType::Inter(ms) => {
             ms.iter().any(|m| contains_var(m, target))
@@ -402,9 +411,12 @@ fn assign_names(
                 assign_names(v, names, free_vars, bound_rec);
             }
         }
-        DisplayType::Func { params, ret } => {
+        DisplayType::Func { params, rest, ret } => {
             for p in params {
                 assign_names(p, names, free_vars, bound_rec);
+            }
+            if let Some(r) = rest {
+                assign_names(r, names, free_vars, bound_rec);
             }
             assign_names(ret, names, free_vars, bound_rec);
         }
@@ -459,8 +471,11 @@ fn render(ty: &DisplayType, names: &HashMap<u32, String>, min_prec: u8) -> Strin
                 format!("{{ {} }}", parts.join(", "))
             }
         }
-        DisplayType::Func { params, ret } => {
-            let ps: Vec<String> = params.iter().map(|p| render(p, names, 0)).collect();
+        DisplayType::Func { params, rest, ret } => {
+            let mut ps: Vec<String> = params.iter().map(|p| render(p, names, 0)).collect();
+            if let Some(r) = rest {
+                ps.push(format!("...{}[]", render(r, names, 3)));
+            }
             let r = render(ret, names, 0);
             let s = format!("({}) => {r}", ps.join(", "));
             if min_prec > 0 { format!("({s})") } else { s }

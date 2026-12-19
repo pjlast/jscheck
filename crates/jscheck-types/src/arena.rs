@@ -52,7 +52,12 @@ pub enum TypeData {
         open: bool,
     },
     /// A callable function type.
-    Func { params: Vec<TypeId>, ret: TypeId },
+    Func {
+        params: Vec<TypeId>,
+        /// Element type of a rest parameter (`...args: T[]`), if present.
+        rest: Option<TypeId>,
+        ret: TypeId,
+    },
     /// Algebraic union (`A | B`).
     Union(Vec<TypeId>),
     /// Algebraic intersection (`A & B`).
@@ -233,7 +238,20 @@ impl TypeArena {
     }
 
     pub fn func(&mut self, params: Vec<TypeId>, ret: TypeId) -> TypeId {
-        self.alloc(TypeData::Func { params, ret })
+        self.alloc(TypeData::Func {
+            params,
+            rest: None,
+            ret,
+        })
+    }
+
+    pub fn func_with_rest(
+        &mut self,
+        params: Vec<TypeId>,
+        rest: Option<TypeId>,
+        ret: TypeId,
+    ) -> TypeId {
+        self.alloc(TypeData::Func { params, rest, ret })
     }
 
     pub fn union(&mut self, members: Vec<TypeId>) -> TypeId {
@@ -283,13 +301,14 @@ impl TypeArena {
                 .map(|t| self.type_level_rec(*t, visited))
                 .max()
                 .unwrap_or(0),
-            TypeData::Func { params, ret } => {
+            TypeData::Func { params, rest, ret } => {
                 let p_max = params
                     .iter()
                     .map(|t| self.type_level_rec(*t, visited))
                     .max()
                     .unwrap_or(0);
-                p_max.max(self.type_level_rec(*ret, visited))
+                let rest_max = rest.map_or(0, |r| self.type_level_rec(r, visited));
+                p_max.max(rest_max).max(self.type_level_rec(*ret, visited))
             }
             TypeData::Union(ms) | TypeData::Inter(ms) => ms
                 .iter()

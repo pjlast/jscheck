@@ -32,6 +32,13 @@ struct ReturnFrame {
     saw_return: bool,
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum Undefinedness {
+    Always,
+    Never,
+    Maybe,
+}
+
 /// Result of running type inference over a parsed JS AST slice.
 pub struct InferredSlice {
     pub bindings: Vec<BindingInfo>,
@@ -200,21 +207,7 @@ impl<'a> InferCtx<'a> {
             };
             self.level = outer_level;
 
-            if let BindingPattern::BindingIdentifier(ident) = &declarator.id {
-                let span = self.shift_raw_span(ident.span);
-                if let Some(sym_id) = ident.symbol_id.get() {
-                    let entry = if self.solver.arena.type_level(init_ty) > outer_level {
-                        BindingEntry::Poly(TypeScheme {
-                            level: outer_level,
-                            body: init_ty,
-                        })
-                    } else {
-                        BindingEntry::Mono(init_ty)
-                    };
-                    self.symbols.insert(sym_id, entry);
-                }
-                self.hover_types.push((span, init_ty, Polarity::Positive));
-            }
+            self.bind_pattern(&declarator.id, init_ty, false, outer_level);
         }
     }
 
@@ -303,7 +296,7 @@ impl<'a> InferCtx<'a> {
     fn infer_arrow_function(&mut self, arrow: &ArrowFunctionExpression<'_>) -> TypeId {
         let outer_level = self.level;
         self.level += 1;
-        let param_tys = self.bind_parameters(&arrow.params);
+        let (param_tys, rest_ty) = self.bind_parameters(&arrow.params);
         let (_, ret_ty) = self
             .solver
             .arena
@@ -332,7 +325,7 @@ impl<'a> InferCtx<'a> {
         }
 
         self.level = outer_level;
-        self.solver.arena.func(param_tys, ret_ty)
+        self.solver.arena.func_with_rest(param_tys, rest_ty, ret_ty)
     }
 
     fn infer_function_parts(
@@ -340,7 +333,7 @@ impl<'a> InferCtx<'a> {
         params: &FormalParameters<'_>,
         body: Option<&FunctionBody<'_>>,
     ) -> TypeId {
-        let param_tys = self.bind_parameters(params);
+        let (param_tys, rest_ty) = self.bind_parameters(params);
         let body_span = body
             .map(|b| self.shift_raw_span(b.span))
             .unwrap_or_else(|| self.shift_raw_span(params.span));
@@ -362,43 +355,196 @@ impl<'a> InferCtx<'a> {
             self.solver.constrain(undef, ret_ty, body_span);
         }
 
-        self.solver.arena.func(param_tys, ret_ty)
+        self.solver.arena.func_with_rest(param_tys, rest_ty, ret_ty)
     }
 
-    fn bind_parameters(&mut self, params: &FormalParameters<'_>) -> Vec<TypeId> {
+    fn bind_parameters(&mut self, params: &FormalParameters<'_>) -> (Vec<TypeId>, Option<TypeId>) {
         let mut param_tys = Vec::with_capacity(params.items.len());
+        let level = self.level;
         for param in &params.items {
             let span = self.shift_raw_span(param.span);
-            let (_, param_ty) = self.solver.arena.fresh_var(self.level, span);
-            if let BindingPattern::BindingIdentifier(ident) = &param.pattern
-                && let Some(sym_id) = ident.symbol_id.get()
-            {
-                self.symbols.insert(sym_id, BindingEntry::Mono(param_ty));
-                self.param_symbols.insert(sym_id, true);
-                self.hover_types.push((
-                    self.shift_raw_span(ident.span),
-                    param_ty,
-                    Polarity::Negative,
-                ));
-            }
+            let (_, param_ty) = self.solver.arena.fresh_var(level, span);
+            let bound_ty = if let Some(init_expr) = &param.initializer {
+                let default_ty = self.infer_expression(init_expr);
+                self.combine_with_default(param_ty, default_ty, span)
+            } else {
+                param_ty
+            };
+            self.bind_pattern(&param.pattern, bound_ty, true, level);
             param_tys.push(param_ty);
         }
-        param_tys
+
+        let rest_elem_ty = params.rest.as_ref().map(|rest| {
+            let span = self.shift_raw_span(rest.span);
+            let (_, elem_ty) = self.solver.arena.fresh_var(level, span);
+            let arr_ty = self.solver.arena.array(elem_ty);
+            self.bind_pattern(&rest.rest.argument, arr_ty, true, level);
+            elem_ty
+        });
+
+        (param_tys, rest_elem_ty)
+    }
+
+    fn bind_pattern(
+        &mut self,
+        pattern: &BindingPattern<'_>,
+        val_ty: TypeId,
+        is_param: bool,
+        generalize_level: u32,
+    ) {
+        match pattern {
+            BindingPattern::BindingIdentifier(ident) => {
+                let span = self.shift_raw_span(ident.span);
+                let pol = if is_param {
+                    Polarity::Negative
+                } else {
+                    Polarity::Positive
+                };
+                if let Some(sym_id) = ident.symbol_id.get() {
+                    if is_param {
+                        self.symbols.insert(sym_id, BindingEntry::Mono(val_ty));
+                        self.param_symbols.insert(sym_id, true);
+                    } else {
+                        let entry = if self.solver.arena.type_level(val_ty) > generalize_level {
+                            BindingEntry::Poly(TypeScheme {
+                                level: generalize_level,
+                                body: val_ty,
+                            })
+                        } else {
+                            BindingEntry::Mono(val_ty)
+                        };
+                        self.symbols.insert(sym_id, entry);
+                    }
+                }
+                self.hover_types.push((span, val_ty, pol));
+            }
+            BindingPattern::AssignmentPattern(assign) => {
+                let span = self.shift_raw_span(assign.span);
+                let default_ty = self.infer_expression(&assign.right);
+                let combined = self.combine_with_default(val_ty, default_ty, span);
+                self.bind_pattern(&assign.left, combined, is_param, generalize_level);
+            }
+            BindingPattern::ObjectPattern(obj_pat) => {
+                let mut seen_keys = Vec::new();
+                for prop in &obj_pat.properties {
+                    let prop_span = self.shift_raw_span(prop.span);
+                    let prop_ty = if let Some(key_name) = static_property_key(&prop.key) {
+                        seen_keys.push(key_name.clone());
+                        self.constrain_property_read(val_ty, key_name, prop_span)
+                    } else {
+                        self.solver.arena.unknown()
+                    };
+                    self.bind_pattern(&prop.value, prop_ty, is_param, generalize_level);
+                }
+                if let Some(rest) = &obj_pat.rest {
+                    let rest_ty = match self.solver.arena.get(val_ty).clone() {
+                        TypeData::Object { mut fields, open } => {
+                            for k in &seen_keys {
+                                fields.remove(k);
+                            }
+                            self.solver.arena.object(fields, open)
+                        }
+                        _ => self.solver.arena.object(BTreeMap::new(), true),
+                    };
+                    self.bind_pattern(&rest.argument, rest_ty, is_param, generalize_level);
+                }
+            }
+            BindingPattern::ArrayPattern(arr_pat) => {
+                let span = self.shift_raw_span(arr_pat.span);
+                let (_, elem_ty) = self.solver.arena.fresh_var(self.level, span);
+                let arr_req = self.solver.arena.array(elem_ty);
+                self.solver.constrain(val_ty, arr_req, span);
+                for elem in &arr_pat.elements {
+                    if let Some(pat) = elem.as_binding_pattern() {
+                        self.bind_pattern(pat, elem_ty, is_param, generalize_level);
+                    }
+                }
+                if let Some(rest) = &arr_pat.rest {
+                    let rest_arr = self.solver.arena.array(elem_ty);
+                    self.bind_pattern(&rest.argument, rest_arr, is_param, generalize_level);
+                }
+            }
+        }
+    }
+
+    fn combine_with_default(&mut self, val_ty: TypeId, default_ty: TypeId, span: Span) -> TypeId {
+        let mut visited = Vec::new();
+        match self.classify_undefinedness(val_ty, &mut visited) {
+            Undefinedness::Always => default_ty,
+            Undefinedness::Never => val_ty,
+            Undefinedness::Maybe => {
+                let (_, combined) = self.solver.arena.fresh_var(self.level, span);
+                self.solver.constrain(val_ty, combined, span);
+                self.solver.constrain(default_ty, combined, span);
+                combined
+            }
+        }
+    }
+
+    fn classify_undefinedness(&self, ty: TypeId, visited: &mut Vec<TypeId>) -> Undefinedness {
+        if visited.contains(&ty) {
+            return Undefinedness::Maybe;
+        }
+        visited.push(ty);
+        match self.solver.arena.get(ty) {
+            TypeData::Prim(jscheck_types::Prim::Undefined) => Undefinedness::Always,
+            TypeData::Prim(_)
+            | TypeData::Array(_)
+            | TypeData::Object { .. }
+            | TypeData::Func { .. } => Undefinedness::Never,
+            TypeData::Var(v) => {
+                let lowers = &self.solver.arena.var(*v).lower_bounds;
+                if lowers.is_empty() {
+                    return Undefinedness::Maybe;
+                }
+                let mut saw_undef = false;
+                let mut saw_non_undef = false;
+                for &lb in lowers {
+                    match self.classify_undefinedness(lb, visited) {
+                        Undefinedness::Always => saw_undef = true,
+                        Undefinedness::Never => saw_non_undef = true,
+                        Undefinedness::Maybe => return Undefinedness::Maybe,
+                    }
+                }
+                match (saw_undef, saw_non_undef) {
+                    (true, false) => Undefinedness::Always,
+                    (false, true) => Undefinedness::Never,
+                    _ => Undefinedness::Maybe,
+                }
+            }
+            _ => Undefinedness::Maybe,
+        }
     }
 
     fn infer_call_expression(&mut self, call: &CallExpression<'_>, span: Span) -> TypeId {
         let callee_ty = self.infer_expression(&call.callee);
         let mut arg_tys = Vec::with_capacity(call.arguments.len());
+        let mut spread_elem: Option<TypeId> = None;
         for arg in &call.arguments {
             match arg {
                 Argument::SpreadElement(spread) => {
-                    self.infer_expression(&spread.argument);
-                    arg_tys.push(self.solver.arena.unknown());
+                    let spread_span = self.shift_raw_span(spread.span);
+                    let spread_ty = self.infer_expression(&spread.argument);
+                    let elem_ty = match spread_elem {
+                        Some(existing) => existing,
+                        None => {
+                            let (_, fresh) = self.solver.arena.fresh_var(self.level, spread_span);
+                            spread_elem = Some(fresh);
+                            fresh
+                        }
+                    };
+                    let req_arr = self.solver.arena.array(elem_ty);
+                    self.solver.constrain(spread_ty, req_arr, spread_span);
                 }
                 _ => {
                     if let Some(expr) = arg.as_expression() {
-                        arg_tys.push(self.infer_expression(expr));
-                    } else {
+                        let expr_ty = self.infer_expression(expr);
+                        if let Some(elem_ty) = spread_elem {
+                            self.solver.constrain(expr_ty, elem_ty, self.span_of(expr));
+                        } else {
+                            arg_tys.push(expr_ty);
+                        }
+                    } else if spread_elem.is_none() {
                         arg_tys.push(self.solver.arena.unknown());
                     }
                 }
@@ -406,7 +552,10 @@ impl<'a> InferCtx<'a> {
         }
 
         let (_, ret_ty) = self.solver.arena.fresh_var(self.level, span);
-        let call_expect = self.solver.arena.func(arg_tys, ret_ty);
+        let call_expect = self
+            .solver
+            .arena
+            .func_with_rest(arg_tys, spread_elem, ret_ty);
         self.solver.constrain(callee_ty, call_expect, span);
         ret_ty
     }
@@ -757,6 +906,70 @@ const helpers = {
 
 const p = helpers.pair(1, "two");
 //    ^? { first: number, second: string }
+"#,
+        );
+    }
+
+    #[test]
+    fn infers_destructuring_defaults_rest_params_and_variadic_trace() {
+        assert_inline(
+            r#"
+const user = { name: "Ada", age: 36, active: true };
+const { name, age: years, ...restObj } = user;
+//      ^? string
+//                 ^? number
+//                           ^? { active: boolean }
+
+const { missing = "fallback", age = "ignored" } = user;
+//      ^? string
+//                            ^? number
+
+const [first, second, ...tail] = [10, 20, 30];
+//     ^? number
+//            ^? number
+//                       ^? number[]
+
+function getName({ name }) {
+//       ^? <T>({ name: T }) => T
+  return name;
+}
+const n = getName({ name: "Grace", rank: 1 });
+//    ^? string
+
+function head([x]) {
+//       ^? <T>(T[]) => T
+  return x;
+}
+const h = head(["first", "second"]);
+//    ^? string
+
+function collect(...xs) {
+//       ^? <T>(...T[]) => T[]
+  return xs;
+}
+const nums = collect(1, 2, 3);
+//    ^? number[]
+const mixed = collect(1, "two");
+//    ^? (number | string)[]
+
+function withDefault(x = 0) {
+  return x;
+}
+const defStr = withDefault("hi");
+//    ^? number | string
+
+// Variadic higher-order wrapper preserving polymorphism (TEST_CORPUS §1)!
+function wrap(x) {
+  return [x];
+}
+function trace(fn) {
+  return (...args) => fn(...args);
+}
+const tracedWrap = trace(wrap);
+const c = tracedWrap(true);
+//    ^? boolean[]
+const d = tracedWrap("hello");
+//    ^? string[]
 "#,
         );
     }

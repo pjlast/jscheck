@@ -156,22 +156,33 @@ impl Solver {
                 self.constrain(e1, e2, span);
             }
 
-            // Functions: contravariant parameters, covariant return.
-            // Per JS semantics: missing arguments receive `undefined`; extra arguments are ignored.
+            // Functions: contravariant parameters & rest elements, covariant return.
+            // Per JS semantics: missing arguments receive `undefined`; extra arguments are ignored
+            // unless captured by a rest parameter (`...args`).
             (
                 TypeData::Func {
                     params: p1,
+                    rest: rest1,
                     ret: r1,
                 },
                 TypeData::Func {
                     params: p2,
+                    rest: rest2,
                     ret: r2,
                 },
             ) => {
                 let undef = self.arena.undefined();
                 for (idx, param_lhs) in p1.iter().copied().enumerate() {
-                    let arg_rhs = p2.get(idx).copied().unwrap_or(undef);
+                    let arg_rhs = p2.get(idx).copied().or(rest2).unwrap_or(undef);
                     self.constrain(arg_rhs, param_lhs, span);
+                }
+                if let Some(rest_lhs) = rest1 {
+                    for &extra_arg in p2.iter().skip(p1.len()) {
+                        self.constrain(extra_arg, rest_lhs, span);
+                    }
+                    if let Some(rest_rhs) = rest2 {
+                        self.constrain(rest_rhs, rest_lhs, span);
+                    }
                 }
                 self.constrain(r1, r2, span);
             }
@@ -340,7 +351,7 @@ impl Solver {
                     ty
                 }
             }
-            TypeData::Func { params, ret } => {
+            TypeData::Func { params, rest, ret } => {
                 let mut changed = false;
                 let new_params: Vec<TypeId> = params
                     .into_iter()
@@ -352,9 +363,16 @@ impl Solver {
                         np
                     })
                     .collect();
+                let new_rest = rest.map(|r| {
+                    let nr = self.instantiate_rec(r, scheme_level, at_level, copies);
+                    if nr != r {
+                        changed = true;
+                    }
+                    nr
+                });
                 let new_ret = self.instantiate_rec(ret, scheme_level, at_level, copies);
                 if changed || new_ret != ret {
-                    self.arena.func(new_params, new_ret)
+                    self.arena.func_with_rest(new_params, new_rest, new_ret)
                 } else {
                     ty
                 }
@@ -458,13 +476,14 @@ impl Solver {
                     .collect();
                 self.arena.object(new_fields, open)
             }
-            TypeData::Func { params, ret } => {
+            TypeData::Func { params, rest, ret } => {
                 let new_params = params
                     .into_iter()
                     .map(|p| self.extrude(p, pol.flip(), target_level, cache))
                     .collect();
+                let new_rest = rest.map(|r| self.extrude(r, pol.flip(), target_level, cache));
                 let new_ret = self.extrude(ret, pol, target_level, cache);
-                self.arena.func(new_params, new_ret)
+                self.arena.func_with_rest(new_params, new_rest, new_ret)
             }
             TypeData::Union(ms) => {
                 let new_ms = ms
