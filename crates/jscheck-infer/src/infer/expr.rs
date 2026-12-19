@@ -86,15 +86,12 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 } else if matches!(
                     self.solver.arena.get(key_ty),
                     TypeData::Prim(jscheck_types::Prim::Number)
-                ) {
+                ) && matches!(self.solver.arena.get(obj_ty), TypeData::Array(_))
+                {
                     let (_, elem_ty) = self.solver.arena.fresh_var(self.level, span);
                     let arr_req = self.solver.arena.array(elem_ty);
-                    if matches!(self.solver.arena.get(obj_ty), TypeData::Array(_)) {
-                        self.solver.constrain(obj_ty, arr_req, span);
-                        elem_ty
-                    } else {
-                        self.solver.arena.unknown()
-                    }
+                    self.solver.constrain(obj_ty, arr_req, span);
+                    elem_ty
                 } else {
                     let (_, out) = self.solver.arena.fresh_var(self.level, span);
                     self.solver.add_deferred_get_prop(obj_ty, key_ty, out, span);
@@ -779,6 +776,15 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 let base_ty = self.infer_expression(&member.object);
                 self.solver
                     .add_deferred_write_prop(base_ty, prop_name, new_ty, span);
+            }
+            AssignmentTarget::ComputedMemberExpression(member) => {
+                self.mark_expr_escaped(&assign.right);
+                let base_ty = self.infer_expression(&member.object);
+                let _key_ty = self.infer_expression(&member.expression);
+                if let Some(prop_name) = static_string_key(&member.expression) {
+                    self.solver
+                        .add_deferred_write_prop(base_ty, prop_name, new_ty, span);
+                }
             }
             _ => {}
         }

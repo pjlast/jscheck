@@ -330,12 +330,60 @@ impl Solver {
                 let mut key_leaves = Vec::new();
                 let mut visited = Vec::new();
                 self.collect_concrete_leaves(key, &mut key_leaves, &mut visited);
+
+                let mut saw_dynamic_string_key = false;
                 for k in key_leaves {
-                    if let TypeData::LiteralStr(prop_name) = self.arena.get(k).clone() {
-                        let mut req = BTreeMap::new();
-                        req.insert(prop_name, out);
-                        let req_obj = self.arena.object(req, true);
-                        self.constrain(base, req_obj, span);
+                    match self.arena.get(k).clone() {
+                        TypeData::LiteralStr(prop_name) => {
+                            let mut req = BTreeMap::new();
+                            req.insert(prop_name, out);
+                            let req_obj = self.arena.object(req, true);
+                            self.constrain(base, req_obj, span);
+                        }
+                        TypeData::Prim(crate::Prim::String) | TypeData::Dynamic => {
+                            saw_dynamic_string_key = true;
+                        }
+                        TypeData::Prim(crate::Prim::Number) => {
+                            // Numeric dynamic index on an array (`arr[i]`).
+                            let mut base_leaves = Vec::new();
+                            let mut b_visited = Vec::new();
+                            self.collect_concrete_leaves(base, &mut base_leaves, &mut b_visited);
+                            for b in base_leaves {
+                                if let TypeData::Array(elem) = *self.arena.get(b) {
+                                    self.constrain(elem, out, span);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                if saw_dynamic_string_key {
+                    let mut base_leaves = Vec::new();
+                    let mut b_visited = Vec::new();
+                    self.collect_concrete_leaves(base, &mut base_leaves, &mut b_visited);
+                    if base_leaves.is_empty() {
+                        let dyn_ty = self.arena.dynamic();
+                        self.constrain(dyn_ty, out, span);
+                    } else {
+                        let undef = self.arena.undefined();
+                        let dyn_ty = self.arena.dynamic();
+                        for b in base_leaves {
+                            match self.arena.get(b).clone() {
+                                TypeData::Object { fields, open, .. } => {
+                                    if !open && !fields.is_empty() {
+                                        for (_, val_ty) in fields {
+                                            self.constrain(val_ty, out, span);
+                                        }
+                                        self.constrain(undef, out, span);
+                                    } else {
+                                        self.constrain(dyn_ty, out, span);
+                                    }
+                                }
+                                TypeData::Dynamic => self.constrain(dyn_ty, out, span),
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
@@ -482,11 +530,12 @@ impl Solver {
         let rhs_data = self.arena.get(rhs).clone();
 
         match (lhs_data, rhs_data) {
-            // `Never` flowing into a type variable records `Never` as a lower bound so
-            // unreachable/always-throwing expressions render as `never` (and disappear in unions).
-            (TypeData::Never, TypeData::Var(v)) => {
+            // `Never` and `Dynamic` flowing into a type variable record themselves as lower
+            // bounds so unreachable expressions render `never` and dynamic boundaries render `Dynamic`.
+            (TypeData::Never | TypeData::Dynamic, TypeData::Var(v)) => {
                 if !self.arena.var(v).lower_bounds.contains(&lhs) {
                     self.arena.var_mut(v).lower_bounds.push(lhs);
+                    self.wake_watchers(v);
                 }
             }
 
@@ -678,15 +727,47 @@ impl Solver {
                 });
             }
 
-            // Null/undefined (or other incompatible primitive) flowing into property access.
-            (TypeData::Prim(_), TypeData::Object { fields, .. }) => {
-                let property = fields.keys().next().cloned().unwrap_or_default();
-                self.conflicts.push(TypeConflict {
-                    lhs,
-                    rhs,
-                    span,
-                    reason: ConflictReason::InvalidPropertyAccess { property },
-                });
+            // Array built-in prototype properties (`length`, `map`, `filter`, `find`, `join`, etc.).
+            (TypeData::Array(elem), TypeData::Object { fields, .. }) => {
+                for (name, rhs_ty) in fields {
+                    if let Some(member_ty) = self.builtin_array_member(elem, &name, rhs_ty, span) {
+                        self.constrain(member_ty, rhs_ty, span);
+                    } else {
+                        let undef = self.arena.undefined();
+                        self.constrain(undef, rhs_ty, span);
+                    }
+                }
+            }
+
+            // String / Number / Boolean prototype members vs. guaranteed-crashing null/undefined.
+            (TypeData::Prim(prim), TypeData::Object { fields, .. }) => {
+                for (name, rhs_ty) in fields {
+                    if let Some(member_ty) = self.builtin_prim_member(prim, &name) {
+                        self.constrain(member_ty, rhs_ty, span);
+                    } else {
+                        self.conflicts.push(TypeConflict {
+                            lhs,
+                            rhs,
+                            span,
+                            reason: ConflictReason::InvalidPropertyAccess { property: name },
+                        });
+                    }
+                }
+            }
+
+            (TypeData::LiteralStr(_), TypeData::Object { fields, .. }) => {
+                for (name, rhs_ty) in fields {
+                    if let Some(member_ty) = self.builtin_prim_member(crate::Prim::String, &name) {
+                        self.constrain(member_ty, rhs_ty, span);
+                    } else {
+                        self.conflicts.push(TypeConflict {
+                            lhs,
+                            rhs,
+                            span,
+                            reason: ConflictReason::InvalidPropertyAccess { property: name },
+                        });
+                    }
+                }
             }
 
             // Any other concrete mismatch.
@@ -1056,6 +1137,145 @@ impl Solver {
             | TypeData::Dynamic
             | TypeData::Never
             | TypeData::Error => ty,
+        }
+    }
+
+    fn builtin_prim_member(&mut self, prim: crate::Prim, name: &str) -> Option<TypeId> {
+        use crate::Prim;
+        let unknown = self.arena.unknown();
+        match prim {
+            Prim::String => match name {
+                "length" => Some(self.arena.number()),
+                "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd" | "slice"
+                | "substring" | "replace" | "replaceAll" | "concat" | "repeat" | "padStart"
+                | "padEnd" | "charAt" | "toString" | "valueOf" => {
+                    let s = self.arena.string();
+                    Some(self.arena.func_with_rest(vec![], Some(unknown), s))
+                }
+                "split" => {
+                    let s = self.arena.string();
+                    let arr = self.arena.array(s);
+                    Some(self.arena.func_with_rest(vec![], Some(unknown), arr))
+                }
+                "includes" | "startsWith" | "endsWith" => {
+                    let b = self.arena.boolean();
+                    Some(self.arena.func_with_rest(vec![], Some(unknown), b))
+                }
+                "indexOf" | "lastIndexOf" | "charCodeAt" | "codePointAt" | "localeCompare" => {
+                    let n = self.arena.number();
+                    Some(self.arena.func_with_rest(vec![], Some(unknown), n))
+                }
+                _ => None,
+            },
+            Prim::Number => match name {
+                "toFixed" | "toExponential" | "toPrecision" | "toString" | "toLocaleString" => {
+                    let s = self.arena.string();
+                    Some(self.arena.func_with_rest(vec![], Some(unknown), s))
+                }
+                "valueOf" => {
+                    let n = self.arena.number();
+                    Some(self.arena.func(vec![], n))
+                }
+                _ => None,
+            },
+            Prim::Boolean => match name {
+                "toString" => {
+                    let s = self.arena.string();
+                    Some(self.arena.func(vec![], s))
+                }
+                "valueOf" => {
+                    let b = self.arena.boolean();
+                    Some(self.arena.func(vec![], b))
+                }
+                _ => None,
+            },
+            Prim::BigInt => match name {
+                "toString" | "toLocaleString" => {
+                    let s = self.arena.string();
+                    Some(self.arena.func_with_rest(vec![], Some(unknown), s))
+                }
+                "valueOf" => {
+                    let bi = self.arena.bigint();
+                    Some(self.arena.func(vec![], bi))
+                }
+                _ => None,
+            },
+            Prim::Symbol => match name {
+                "description" => {
+                    let s = self.arena.string();
+                    let u = self.arena.undefined();
+                    Some(self.arena.union(vec![s, u]))
+                }
+                "toString" => {
+                    let s = self.arena.string();
+                    Some(self.arena.func(vec![], s))
+                }
+                _ => None,
+            },
+            // `null` and `undefined` NEVER have properties — guaranteed TypeError in JS!
+            Prim::Null | Prim::Undefined => None,
+        }
+    }
+
+    fn builtin_array_member(
+        &mut self,
+        elem: TypeId,
+        name: &str,
+        rhs_ty: TypeId,
+        span: Span,
+    ) -> Option<TypeId> {
+        let unknown = self.arena.unknown();
+        let num = self.arena.number();
+        let arr_self = self.arena.array(elem);
+        let level = self.arena.type_level(rhs_ty);
+        match name {
+            "length" => Some(num),
+            "join" | "toString" => {
+                let s = self.arena.string();
+                Some(self.arena.func_with_rest(vec![], Some(unknown), s))
+            }
+            "includes" => {
+                let b = self.arena.boolean();
+                Some(self.arena.func_with_rest(vec![], Some(unknown), b))
+            }
+            "indexOf" | "lastIndexOf" | "push" | "unshift" => {
+                Some(self.arena.func_with_rest(vec![], Some(unknown), num))
+            }
+            "pop" | "shift" => {
+                let u = self.arena.undefined();
+                let res = self.arena.union(vec![elem, u]);
+                Some(self.arena.func(vec![], res))
+            }
+            "slice" | "concat" | "reverse" | "sort" => {
+                Some(self.arena.func_with_rest(vec![], Some(unknown), arr_self))
+            }
+            "map" => {
+                let (_, mapped_elem) = self.arena.fresh_var(level, span);
+                let cb = self.arena.func(vec![elem, num, arr_self], mapped_elem);
+                let out_arr = self.arena.array(mapped_elem);
+                Some(self.arena.func(vec![cb], out_arr))
+            }
+            "filter" => {
+                let cb = self.arena.func(vec![elem, num, arr_self], unknown);
+                Some(self.arena.func(vec![cb], arr_self))
+            }
+            "find" => {
+                let cb = self.arena.func(vec![elem, num, arr_self], unknown);
+                let u = self.arena.undefined();
+                let res = self.arena.union(vec![elem, u]);
+                Some(self.arena.func(vec![cb], res))
+            }
+            "forEach" => {
+                let cb = self.arena.func(vec![elem, num, arr_self], unknown);
+                let u = self.arena.undefined();
+                Some(self.arena.func(vec![cb], u))
+            }
+            "some" | "every" => {
+                let cb = self.arena.func(vec![elem, num, arr_self], unknown);
+                let b = self.arena.boolean();
+                Some(self.arena.func(vec![cb], b))
+            }
+            _ => None,
         }
     }
 

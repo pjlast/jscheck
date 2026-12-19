@@ -784,6 +784,75 @@ if (pet instanceof Animal) {
 }
 
 #[test]
+fn handles_dynamic_computed_keys_and_builtin_primitive_array_methods() {
+    assert_inline(
+        r#"
+// Closed object with dynamic string key yields value union | undefined
+const scores = { alice: 10, bob: 20 };
+function getScore(k) {
+  if (typeof k === "string") {
+    return scores[k];
+  }
+  return 0;
+}
+const sc = getScore("anyone");
+//    ^? number | undefined
+
+// Open/empty object with dynamic string key falls back explicitly to `Dynamic` (never `any`)
+function readDynamic(obj, key) {
+  if (typeof key === "string") {
+    return obj[key];
+  }
+  return null;
+}
+const dynVal = readDynamic({}, "k");
+//    ^? null | Dynamic
+
+// Built-in String, Number, and Array prototype methods (TEST_CORPUS §4 & §9)
+function format(val) {
+  if (typeof val === "string") {
+    return val.toUpperCase();
+  }
+  if (typeof val === "number") {
+    return val.toFixed(2);
+  }
+  return "";
+}
+const formatted = format(true ? "hi" : 3.14);
+//    ^? string
+
+const lengths = ["a", "bb", "ccc"].map((s) => s.length);
+//    ^? number[]
+
+const found = [10, 20, 30].find((n) => n > 15);
+//    ^? number | undefined
+
+const joined = ["x", "y"].join(",");
+//    ^? string
+"#,
+    );
+
+    // Calling `greet({ name: 123 })` still catches missing `toUpperCase` on `number`!
+    let res = crate::analyze_source(
+        r#"
+function greet(user) {
+  return user.name.toUpperCase();
+}
+greet({ name: 123 });
+"#,
+        "bad_greet.js",
+    );
+    assert!(
+        res.type_conflicts.iter().any(|c| matches!(
+            &c.reason,
+            jscheck_types::ConflictReason::InvalidPropertyAccess { property } if property == "toUpperCase"
+        )),
+        "expected InvalidPropertyAccess for `toUpperCase` on number, got: {:?}",
+        res.type_conflicts
+    );
+}
+
+#[test]
 fn terminates_cleanly_on_y_combinator_self_application() {
     assert_inline(
         r#"

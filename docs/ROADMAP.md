@@ -60,7 +60,7 @@ Goal: Accurately model idiomatic imperative JavaScript without collapsing to `an
 - [x] Escape detection: downgrade mutated objects/arrays to weak updates (union widening) once shared or captured by escaping closures.
 - [x] Model `this` as a hidden first parameter on non-arrow functions (`obj.method()` vs detached `const m = obj.method; m()`).
 - [x] Support `class` declarations, constructors, instance fields, inheritance (`extends`), and `instanceof` narrowing.
-- [ ] Model dynamic computed property access (`obj[k]`) safely (exact lookup for literal keys, union/value-type for known-key maps, `Dynamic` fallback otherwise).
+- [x] Model dynamic computed property access (`obj[k]`) safely (exact lookup for literal keys, union/value-type for known-key maps, `Dynamic` fallback otherwise).
 
 **Phase 3 Exit Criteria:** Idiomatic imperative JS builders (`const o = {}; ...`) infer crisp object shapes, and detached `this` / mutated alias edge cases stay sound.
 
