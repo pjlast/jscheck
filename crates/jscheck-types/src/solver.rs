@@ -1,0 +1,665 @@
+//! Polar algebraic subtyping constraint solver.
+//!
+//! # Attribution
+//! - Polar subtyping, level-based extrusion, and let-polymorphic instantiation are based on
+//!   **Simple-sub** by Lionel Parreaux (*The Simple Essence of Algebraic Subtyping*, ICFP 2020)
+//!   and **MLsub** by Stephen Dolan & Alan Mycroft (POPL 2017).
+//! - Coinductive cycle caching for recursive/self-referential types follows Amadio & Cardelli
+//!   (*Subtyping Recursive Types*, TOPLAS 1993).
+//! - Conflict recording follows the **Success Typing** philosophy (Lindahl & Sagonas, PPDP 2006).
+//!
+//! See `docs/REFERENCES.md` for full citations and links.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::{Span, TypeArena, TypeData, TypeId, TypeScheme, VarId};
+
+/// Polarity of a type position (positive = producer/output, negative = consumer/input).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum Polarity {
+    Positive,
+    Negative,
+}
+
+impl Polarity {
+    pub const fn flip(self) -> Self {
+        match self {
+            Self::Positive => Self::Negative,
+            Self::Negative => Self::Positive,
+        }
+    }
+}
+
+/// A provable subtyping conflict recorded during constraint solving.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct TypeConflict {
+    pub lhs: TypeId,
+    pub rhs: TypeId,
+    pub span: Span,
+    pub reason: ConflictReason,
+}
+
+/// Specific category of a subtyping conflict for clear diagnostics.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum ConflictReason {
+    /// Attempted to call a value that is provably not a function.
+    NotCallable,
+    /// Attempted to access a property on a primitive that cannot host it (e.g. `null`/`undefined`).
+    InvalidPropertyAccess { property: String },
+    /// General incompatible flow (`lhs` cannot flow into `rhs`).
+    IncompatibleTypes,
+}
+
+/// Simple-sub constraint solver operating over a [`TypeArena`].
+#[derive(Clone, Debug, Default)]
+pub struct Solver {
+    pub arena: TypeArena,
+    /// Coinductive cache of `(lhs, rhs)` pairs already constrained or in progress.
+    cache: HashSet<(TypeId, TypeId)>,
+    /// Recorded conflicts discovered during solving.
+    conflicts: Vec<TypeConflict>,
+}
+
+impl Solver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn conflicts(&self) -> &[TypeConflict] {
+        &self.conflicts
+    }
+
+    /// Constrain `lhs <: rhs` ("values of `lhs` may flow into consumers expecting `rhs`").
+    ///
+    /// Guaranteed to terminate on cyclic graphs via the coinductive `(lhs, rhs)` cache.
+    pub fn constrain(&mut self, lhs: TypeId, rhs: TypeId, span: Span) {
+        if lhs == rhs || !self.cache.insert((lhs, rhs)) {
+            return;
+        }
+
+        let lhs_data = self.arena.get(lhs).clone();
+        let rhs_data = self.arena.get(rhs).clone();
+
+        match (lhs_data, rhs_data) {
+            // Bottom, Top, Dynamic, and Error short-circuit without false conflicts.
+            (TypeData::Never, _)
+            | (_, TypeData::Unknown)
+            | (TypeData::Dynamic, _)
+            | (_, TypeData::Dynamic)
+            | (TypeData::Error, _)
+            | (_, TypeData::Error) => {}
+
+            // Unconstrained `Unknown` flowing into a consumer is treated as open (no error).
+            (TypeData::Unknown, _) => {}
+
+            // Identical primitives.
+            (TypeData::Prim(p1), TypeData::Prim(p2)) if p1 == p2 => {}
+
+            // Unions on the left decompose: `(A | B) <: C` iff `A <: C` and `B <: C`.
+            (TypeData::Union(members), _) => {
+                for m in members {
+                    self.constrain(m, rhs, span);
+                }
+            }
+
+            // Intersections on the right decompose: `A <: (B & C)` iff `A <: B` and `A <: C`.
+            (_, TypeData::Inter(members)) => {
+                for m in members {
+                    self.constrain(lhs, m, span);
+                }
+            }
+
+            // Variable on the left: record upper bound (with level extrusion if needed)
+            // and propagate against all existing lower bounds.
+            (TypeData::Var(v), _) => {
+                let v_level = self.arena.var(v).level;
+                let rhs_level = self.arena.type_level(rhs);
+                if rhs_level > v_level {
+                    let mut cache = HashMap::new();
+                    let extruded = self.extrude(rhs, Polarity::Negative, v_level, &mut cache);
+                    self.constrain(lhs, extruded, span);
+                    return;
+                }
+
+                if !self.arena.var(v).upper_bounds.contains(&rhs) {
+                    self.arena.var_mut(v).upper_bounds.push(rhs);
+                    let lowers = self.arena.var(v).lower_bounds.clone();
+                    for lb in lowers {
+                        self.constrain(lb, rhs, span);
+                    }
+                }
+            }
+
+            // Variable on the right: record lower bound (with level extrusion if needed)
+            // and propagate against all existing upper bounds.
+            (_, TypeData::Var(v)) => {
+                let v_level = self.arena.var(v).level;
+                let lhs_level = self.arena.type_level(lhs);
+                if lhs_level > v_level {
+                    let mut cache = HashMap::new();
+                    let extruded = self.extrude(lhs, Polarity::Positive, v_level, &mut cache);
+                    self.constrain(extruded, rhs, span);
+                    return;
+                }
+
+                if !self.arena.var(v).lower_bounds.contains(&lhs) {
+                    self.arena.var_mut(v).lower_bounds.push(lhs);
+                    let uppers = self.arena.var(v).upper_bounds.clone();
+                    for ub in uppers {
+                        self.constrain(lhs, ub, span);
+                    }
+                }
+            }
+
+            // Arrays: covariant element flow.
+            (TypeData::Array(e1), TypeData::Array(e2)) => {
+                self.constrain(e1, e2, span);
+            }
+
+            // Functions: contravariant parameters, covariant return.
+            // Per JS semantics: missing arguments receive `undefined`; extra arguments are ignored.
+            (
+                TypeData::Func {
+                    params: p1,
+                    ret: r1,
+                },
+                TypeData::Func {
+                    params: p2,
+                    ret: r2,
+                },
+            ) => {
+                let undef = self.arena.undefined();
+                for (idx, param_lhs) in p1.iter().copied().enumerate() {
+                    let arg_rhs = p2.get(idx).copied().unwrap_or(undef);
+                    self.constrain(arg_rhs, param_lhs, span);
+                }
+                self.constrain(r1, r2, span);
+            }
+
+            // Objects: structural width & depth subtyping.
+            // In JS, reading an absent property on a closed object yields `undefined`.
+            (
+                TypeData::Object {
+                    fields: lhs_fields,
+                    open: lhs_open,
+                },
+                TypeData::Object {
+                    fields: rhs_fields, ..
+                },
+            ) => {
+                let undef = self.arena.undefined();
+                for (name, rhs_ty) in rhs_fields {
+                    if let Some(&lhs_ty) = lhs_fields.get(&name) {
+                        self.constrain(lhs_ty, rhs_ty, span);
+                    } else if !lhs_open {
+                        self.constrain(undef, rhs_ty, span);
+                    }
+                }
+            }
+
+            // Union on the right: succeed if at least one member can accept `lhs` without new conflicts.
+            (_, TypeData::Union(members)) => {
+                // Only match compatible concrete branches; if none match structurally, record conflict.
+                let mut matched = false;
+                for m in &members {
+                    if self.is_structurally_compatible(lhs, *m) {
+                        self.constrain(lhs, *m, span);
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    self.conflicts.push(TypeConflict {
+                        lhs,
+                        rhs,
+                        span,
+                        reason: ConflictReason::IncompatibleTypes,
+                    });
+                }
+            }
+
+            // Intersection on the left: compatible if any branch satisfies `rhs`.
+            (TypeData::Inter(members), _) => {
+                let mut matched = false;
+                for m in &members {
+                    if self.is_structurally_compatible(*m, rhs) {
+                        self.constrain(*m, rhs, span);
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    self.conflicts.push(TypeConflict {
+                        lhs,
+                        rhs,
+                        span,
+                        reason: ConflictReason::IncompatibleTypes,
+                    });
+                }
+            }
+
+            // Non-function flowing into a function call expectation.
+            (_, TypeData::Func { .. }) => {
+                self.conflicts.push(TypeConflict {
+                    lhs,
+                    rhs,
+                    span,
+                    reason: ConflictReason::NotCallable,
+                });
+            }
+
+            // Null/undefined (or other incompatible primitive) flowing into property access.
+            (TypeData::Prim(_), TypeData::Object { fields, .. }) => {
+                let property = fields.keys().next().cloned().unwrap_or_default();
+                self.conflicts.push(TypeConflict {
+                    lhs,
+                    rhs,
+                    span,
+                    reason: ConflictReason::InvalidPropertyAccess { property },
+                });
+            }
+
+            // Any other concrete mismatch.
+            _ => {
+                self.conflicts.push(TypeConflict {
+                    lhs,
+                    rhs,
+                    span,
+                    reason: ConflictReason::IncompatibleTypes,
+                });
+            }
+        }
+    }
+
+    /// Instantiate a polymorphic [`TypeScheme`] at `at_level`, cloning every generalized
+    /// type variable (`var.level > scheme.level`) into fresh independent variables.
+    ///
+    /// Cycle-safe via `copies: HashMap<VarId, (VarId, TypeId)>`.
+    pub fn instantiate(&mut self, scheme: TypeScheme, at_level: u32) -> TypeId {
+        let mut copies = HashMap::new();
+        self.instantiate_rec(scheme.body, scheme.level, at_level, &mut copies)
+    }
+
+    fn instantiate_rec(
+        &mut self,
+        ty: TypeId,
+        scheme_level: u32,
+        at_level: u32,
+        copies: &mut HashMap<VarId, TypeId>,
+    ) -> TypeId {
+        match self.arena.get(ty).clone() {
+            TypeData::Var(v) => {
+                if self.arena.var(v).level <= scheme_level {
+                    return ty;
+                }
+                if let Some(&existing) = copies.get(&v) {
+                    return existing;
+                }
+                let origin = self.arena.var(v).origin;
+                let (new_var, new_ty) = self.arena.fresh_var(at_level, origin);
+                copies.insert(v, new_ty);
+
+                let lowers = self.arena.var(v).lower_bounds.clone();
+                let uppers = self.arena.var(v).upper_bounds.clone();
+
+                let new_lowers: Vec<TypeId> = lowers
+                    .into_iter()
+                    .map(|lb| self.instantiate_rec(lb, scheme_level, at_level, copies))
+                    .collect();
+                let new_uppers: Vec<TypeId> = uppers
+                    .into_iter()
+                    .map(|ub| self.instantiate_rec(ub, scheme_level, at_level, copies))
+                    .collect();
+
+                let state = self.arena.var_mut(new_var);
+                state.lower_bounds = new_lowers;
+                state.upper_bounds = new_uppers;
+                new_ty
+            }
+            TypeData::Array(elem) => {
+                let new_elem = self.instantiate_rec(elem, scheme_level, at_level, copies);
+                if new_elem == elem {
+                    ty
+                } else {
+                    self.arena.array(new_elem)
+                }
+            }
+            TypeData::Object { fields, open } => {
+                let mut changed = false;
+                let mut new_fields = BTreeMap::new();
+                for (k, v) in fields {
+                    let nv = self.instantiate_rec(v, scheme_level, at_level, copies);
+                    if nv != v {
+                        changed = true;
+                    }
+                    new_fields.insert(k, nv);
+                }
+                if changed {
+                    self.arena.object(new_fields, open)
+                } else {
+                    ty
+                }
+            }
+            TypeData::Func { params, ret } => {
+                let mut changed = false;
+                let new_params: Vec<TypeId> = params
+                    .into_iter()
+                    .map(|p| {
+                        let np = self.instantiate_rec(p, scheme_level, at_level, copies);
+                        if np != p {
+                            changed = true;
+                        }
+                        np
+                    })
+                    .collect();
+                let new_ret = self.instantiate_rec(ret, scheme_level, at_level, copies);
+                if changed || new_ret != ret {
+                    self.arena.func(new_params, new_ret)
+                } else {
+                    ty
+                }
+            }
+            TypeData::Union(ms) => {
+                let mut changed = false;
+                let new_ms: Vec<TypeId> = ms
+                    .into_iter()
+                    .map(|m| {
+                        let nm = self.instantiate_rec(m, scheme_level, at_level, copies);
+                        if nm != m {
+                            changed = true;
+                        }
+                        nm
+                    })
+                    .collect();
+                if changed {
+                    self.arena.union(new_ms)
+                } else {
+                    ty
+                }
+            }
+            TypeData::Inter(ms) => {
+                let mut changed = false;
+                let new_ms: Vec<TypeId> = ms
+                    .into_iter()
+                    .map(|m| {
+                        let nm = self.instantiate_rec(m, scheme_level, at_level, copies);
+                        if nm != m {
+                            changed = true;
+                        }
+                        nm
+                    })
+                    .collect();
+                if changed {
+                    self.arena.inter(new_ms)
+                } else {
+                    ty
+                }
+            }
+            TypeData::Prim(_)
+            | TypeData::Unknown
+            | TypeData::Dynamic
+            | TypeData::Never
+            | TypeData::Error => ty,
+        }
+    }
+
+    /// Extrude a type to `target_level` following Simple-sub (Parreaux, ICFP 2020, §3.3),
+    /// ensuring inner-level polymorphic variables never escape into outer-level bounds.
+    fn extrude(
+        &mut self,
+        ty: TypeId,
+        pol: Polarity,
+        target_level: u32,
+        cache: &mut HashMap<(VarId, Polarity), TypeId>,
+    ) -> TypeId {
+        if self.arena.type_level(ty) <= target_level {
+            return ty;
+        }
+
+        match self.arena.get(ty).clone() {
+            TypeData::Var(v) => {
+                if let Some(&existing) = cache.get(&(v, pol)) {
+                    return existing;
+                }
+                let origin = self.arena.var(v).origin;
+                let (new_var, new_ty) = self.arena.fresh_var(target_level, origin);
+                cache.insert((v, pol), new_ty);
+
+                match pol {
+                    Polarity::Positive => {
+                        self.arena.var_mut(v).upper_bounds.push(new_ty);
+                        let lowers = self.arena.var(v).lower_bounds.clone();
+                        let extruded_lowers: Vec<TypeId> = lowers
+                            .into_iter()
+                            .map(|lb| self.extrude(lb, pol, target_level, cache))
+                            .collect();
+                        self.arena.var_mut(new_var).lower_bounds = extruded_lowers;
+                    }
+                    Polarity::Negative => {
+                        self.arena.var_mut(v).lower_bounds.push(new_ty);
+                        let uppers = self.arena.var(v).upper_bounds.clone();
+                        let extruded_uppers: Vec<TypeId> = uppers
+                            .into_iter()
+                            .map(|ub| self.extrude(ub, pol, target_level, cache))
+                            .collect();
+                        self.arena.var_mut(new_var).upper_bounds = extruded_uppers;
+                    }
+                }
+                new_ty
+            }
+            TypeData::Array(elem) => {
+                let new_elem = self.extrude(elem, pol, target_level, cache);
+                self.arena.array(new_elem)
+            }
+            TypeData::Object { fields, open } => {
+                let new_fields = fields
+                    .into_iter()
+                    .map(|(k, v)| (k, self.extrude(v, pol, target_level, cache)))
+                    .collect();
+                self.arena.object(new_fields, open)
+            }
+            TypeData::Func { params, ret } => {
+                let new_params = params
+                    .into_iter()
+                    .map(|p| self.extrude(p, pol.flip(), target_level, cache))
+                    .collect();
+                let new_ret = self.extrude(ret, pol, target_level, cache);
+                self.arena.func(new_params, new_ret)
+            }
+            TypeData::Union(ms) => {
+                let new_ms = ms
+                    .into_iter()
+                    .map(|m| self.extrude(m, pol, target_level, cache))
+                    .collect();
+                self.arena.union(new_ms)
+            }
+            TypeData::Inter(ms) => {
+                let new_ms = ms
+                    .into_iter()
+                    .map(|m| self.extrude(m, pol, target_level, cache))
+                    .collect();
+                self.arena.inter(new_ms)
+            }
+            TypeData::Prim(_)
+            | TypeData::Unknown
+            | TypeData::Dynamic
+            | TypeData::Never
+            | TypeData::Error => ty,
+        }
+    }
+
+    fn is_structurally_compatible(&self, lhs: TypeId, rhs: TypeId) -> bool {
+        if lhs == rhs {
+            return true;
+        }
+        match (self.arena.get(lhs), self.arena.get(rhs)) {
+            (TypeData::Var(_), _)
+            | (_, TypeData::Var(_))
+            | (TypeData::Never, _)
+            | (_, TypeData::Unknown)
+            | (TypeData::Dynamic, _)
+            | (_, TypeData::Dynamic)
+            | (TypeData::Error, _)
+            | (_, TypeData::Error)
+            | (TypeData::Unknown, _) => true,
+            (TypeData::Prim(a), TypeData::Prim(b)) => a == b,
+            (TypeData::Array(_), TypeData::Array(_)) => true,
+            (TypeData::Object { .. }, TypeData::Object { .. }) => true,
+            (TypeData::Func { .. }, TypeData::Func { .. }) => true,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Prim;
+
+    #[test]
+    fn polymorphic_wrap_isolates_call_sites() {
+        let mut solver = Solver::new();
+        let span = Span::new(0, 1);
+
+        // `function wrap(x) { return [x]; }` at level 1, generalized at level 0.
+        let (_, x_ty) = solver.arena.fresh_var(1, span);
+        let arr_x = solver.arena.array(x_ty);
+        let wrap_fn = solver.arena.func(vec![x_ty], arr_x);
+        let wrap_scheme = TypeScheme {
+            level: 0,
+            body: wrap_fn,
+        };
+
+        // Call site A: wrap("hello")
+        let inst_a = solver.instantiate(wrap_scheme, 0);
+        let (ret_a_var, ret_a_ty) = solver.arena.fresh_var(0, span);
+        let call_a = solver.arena.func(vec![solver.arena.string()], ret_a_ty);
+        solver.constrain(inst_a, call_a, span);
+
+        // Call site B: wrap(42)
+        let inst_b = solver.instantiate(wrap_scheme, 0);
+        let (ret_b_var, ret_b_ty) = solver.arena.fresh_var(0, span);
+        let call_b = solver.arena.func(vec![solver.arena.number()], ret_b_ty);
+        solver.constrain(inst_b, call_b, span);
+
+        assert!(solver.conflicts().is_empty());
+
+        // Inspect lower bounds: `ret_a` must ONLY see `Array(var_a)` with `String` lower bound,
+        // completely unpolluted by `Number` from call site B.
+        let ret_a_arr = solver.arena.var(ret_a_var).lower_bounds[0];
+        let TypeData::Array(elem_a) = *solver.arena.get(ret_a_arr) else {
+            panic!("expected Array for ret_a");
+        };
+        let TypeData::Var(elem_a_var) = *solver.arena.get(elem_a) else {
+            panic!("expected Var inside Array for ret_a");
+        };
+        assert_eq!(
+            solver.arena.var(elem_a_var).lower_bounds,
+            vec![solver.arena.string()]
+        );
+
+        let ret_b_arr = solver.arena.var(ret_b_var).lower_bounds[0];
+        let TypeData::Array(elem_b) = *solver.arena.get(ret_b_arr) else {
+            panic!("expected Array for ret_b");
+        };
+        let TypeData::Var(elem_b_var) = *solver.arena.get(elem_b) else {
+            panic!("expected Var inside Array for ret_b");
+        };
+        assert_eq!(
+            solver.arena.var(elem_b_var).lower_bounds,
+            vec![solver.arena.number()]
+        );
+    }
+
+    #[test]
+    fn terminates_on_cyclic_self_application_types() {
+        let mut solver = Solver::new();
+        let span = Span::new(0, 1);
+
+        // Model `x => x(x)` where `x <: (x) => ret`.
+        let (_, x_ty) = solver.arena.fresh_var(1, span);
+        let (_, ret_ty) = solver.arena.fresh_var(1, span);
+        let call_x = solver.arena.func(vec![x_ty], ret_ty);
+        solver.constrain(x_ty, call_x, span);
+
+        // Now apply `self` to itself: must terminate without stack overflow!
+        let self_fn = solver.arena.func(vec![x_ty], ret_ty);
+        let (_, out_ty) = solver.arena.fresh_var(0, span);
+        let apply_self = solver.arena.func(vec![self_fn], out_ty);
+        solver.constrain(self_fn, apply_self, span);
+
+        assert!(solver.conflicts().is_empty());
+    }
+
+    #[test]
+    fn records_conflict_when_calling_number() {
+        let mut solver = Solver::new();
+        let span = Span::new(10, 15);
+
+        let (_, ret_ty) = solver.arena.fresh_var(0, span);
+        let call_expect = solver.arena.func(vec![], ret_ty);
+        solver.constrain(solver.arena.number(), call_expect, span);
+
+        assert_eq!(solver.conflicts().len(), 1);
+        assert_eq!(solver.conflicts()[0].reason, ConflictReason::NotCallable);
+        assert_eq!(solver.conflicts()[0].span, span);
+    }
+
+    #[test]
+    fn closed_object_missing_field_flows_undefined_and_catches_crash() {
+        let mut solver = Solver::new();
+        let span = Span::new(0, 5);
+
+        // Consumer: `user => user.name.toUpperCase()`
+        let (_, user_ty) = solver.arena.fresh_var(1, span);
+        let (_, name_ty) = solver.arena.fresh_var(1, span);
+        let (_, method_ty) = solver.arena.fresh_var(1, span);
+        let (_, ret_ty) = solver.arena.fresh_var(1, span);
+
+        let mut req_user = BTreeMap::new();
+        req_user.insert("name".to_string(), name_ty);
+        let open_user = solver.arena.object(req_user, true);
+        solver.constrain(user_ty, open_user, span);
+
+        let mut req_name = BTreeMap::new();
+        req_name.insert("toUpperCase".to_string(), method_ty);
+        let open_name = solver.arena.object(req_name, true);
+        solver.constrain(name_ty, open_name, span);
+
+        let call_method = solver.arena.func(vec![], ret_ty);
+        solver.constrain(method_ty, call_method, span);
+
+        // Passing closed `{}` flows `undefined` into `name_ty`, which conflicts with `.toUpperCase`.
+        let empty_obj = solver.arena.object(BTreeMap::new(), false);
+        solver.constrain(empty_obj, user_ty, span);
+
+        assert_eq!(solver.conflicts().len(), 1);
+        assert_eq!(
+            solver.conflicts()[0].reason,
+            ConflictReason::InvalidPropertyAccess {
+                property: "toUpperCase".to_string()
+            }
+        );
+        assert_eq!(
+            solver.arena.get(solver.conflicts()[0].lhs),
+            &TypeData::Prim(Prim::Undefined)
+        );
+    }
+
+    #[test]
+    fn extrusion_prevents_inner_variable_from_escaping_to_outer_level() {
+        let mut solver = Solver::new();
+        let span = Span::new(0, 1);
+
+        let (outer_v, outer_ty) = solver.arena.fresh_var(0, span);
+        let (_, inner_ty) = solver.arena.fresh_var(2, span);
+        let inner_arr = solver.arena.array(inner_ty);
+
+        solver.constrain(inner_arr, outer_ty, span);
+
+        // Every lower bound recorded on `outer_v` must have level <= 0.
+        for &lb in &solver.arena.var(outer_v).lower_bounds {
+            assert_eq!(solver.arena.type_level(lb), 0);
+        }
+    }
+}

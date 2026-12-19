@@ -1,5 +1,16 @@
 //! Core arena-indexed type representation, polar subtyping solver,
 //! type simplification, and deterministic pretty-printing.
+//!
+//! # Attribution
+//! Built on Simple-sub (Parreaux, ICFP 2020), MLsub (Dolan & Mycroft, POPL 2017),
+//! and coinductive recursive subtyping (Amadio & Cardelli, TOPLAS 1993).
+//! See `docs/REFERENCES.md`.
+
+mod arena;
+mod solver;
+
+pub use arena::{Prim, TypeArena, TypeData, TypeScheme, VarState};
+pub use solver::{ConflictReason, Polarity, Solver, TypeConflict};
 
 /// Source span (byte offsets into a source file), decoupled from parser lifetimes.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]

@@ -1,0 +1,306 @@
+//! Arena-indexed type graph representation.
+//!
+//! Uses flat `Vec` arenas indexed by `Copy` integer IDs (`TypeId`, `VarId`) so cyclic
+//! constraint graphs and recursive types require zero `Rc<RefCell<...>>` or lifetime plumbing.
+//! See `docs/REFERENCES.md` (Arena / Index-Based Compiler IRs).
+
+use std::collections::BTreeMap;
+
+use crate::{Span, TypeId, VarId};
+
+/// Primitive JavaScript value types.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
+pub enum Prim {
+    Number,
+    String,
+    Boolean,
+    Null,
+    Undefined,
+    Symbol,
+    BigInt,
+}
+
+impl Prim {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Number => "number",
+            Self::String => "string",
+            Self::Boolean => "boolean",
+            Self::Null => "null",
+            Self::Undefined => "undefined",
+            Self::Symbol => "symbol",
+            Self::BigInt => "bigint",
+        }
+    }
+}
+
+/// A structural type node stored in [`TypeArena`].
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum TypeData {
+    /// A primitive JavaScript type (`number`, `string`, `boolean`, etc.).
+    Prim(Prim),
+    /// A polymorphic / constraint-bearing type variable.
+    Var(VarId),
+    /// A JavaScript array type (`T[]`).
+    Array(TypeId),
+    /// A structural JavaScript object shape.
+    ///
+    /// - `open: false` represents a closed producer shape (e.g. an object literal `{ a: 1 }`).
+    /// - `open: true` represents an open consumer requirement (e.g. `u => u.name`) or open object.
+    Object {
+        fields: BTreeMap<String, TypeId>,
+        open: bool,
+    },
+    /// A callable function type.
+    Func { params: Vec<TypeId>, ret: TypeId },
+    /// Algebraic union (`A | B`).
+    Union(Vec<TypeId>),
+    /// Algebraic intersection (`A & B`).
+    Inter(Vec<TypeId>),
+    /// Unconstrained / not yet observed (open polymorphism, top-like in constraints).
+    Unknown,
+    /// Explicitly opaque runtime boundary (`eval`, `Proxy`, `JSON.parse`).
+    Dynamic,
+    /// Unreachable / bottom type (post-`throw`, empty branch).
+    Never,
+    /// Recovered syntax/parser error (suppresses cascading diagnostics).
+    Error,
+}
+
+/// Mutable constraint state for a single type variable in the arena.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct VarState {
+    /// Let-polymorphism generalization level (Simple-sub / Hindley–Milner).
+    pub level: u32,
+    /// Producer types flowing *into* this variable (`lower <: var`).
+    pub lower_bounds: Vec<TypeId>,
+    /// Consumer types expecting *from* this variable (`var <: upper`).
+    pub upper_bounds: Vec<TypeId>,
+    /// Source span where this variable originated for provenance/blame reporting.
+    pub origin: Span,
+}
+
+/// Polymorphic type scheme quantifying over all type variables with `var.level > level`.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct TypeScheme {
+    pub level: u32,
+    pub body: TypeId,
+}
+
+/// Arena owning all [`TypeData`] nodes and [`VarState`] entries for an analysis unit.
+#[derive(Clone, Debug)]
+pub struct TypeArena {
+    types: Vec<TypeData>,
+    vars: Vec<VarState>,
+    // Cached singleton IDs for common leaf types.
+    t_number: TypeId,
+    t_string: TypeId,
+    t_boolean: TypeId,
+    t_null: TypeId,
+    t_undefined: TypeId,
+    t_symbol: TypeId,
+    t_bigint: TypeId,
+    t_unknown: TypeId,
+    t_dynamic: TypeId,
+    t_never: TypeId,
+    t_error: TypeId,
+}
+
+impl Default for TypeArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TypeArena {
+    pub fn new() -> Self {
+        let mut types = Vec::with_capacity(64);
+        let mut push = |data: TypeData| {
+            let id = TypeId(types.len() as u32);
+            types.push(data);
+            id
+        };
+
+        let t_number = push(TypeData::Prim(Prim::Number));
+        let t_string = push(TypeData::Prim(Prim::String));
+        let t_boolean = push(TypeData::Prim(Prim::Boolean));
+        let t_null = push(TypeData::Prim(Prim::Null));
+        let t_undefined = push(TypeData::Prim(Prim::Undefined));
+        let t_symbol = push(TypeData::Prim(Prim::Symbol));
+        let t_bigint = push(TypeData::Prim(Prim::BigInt));
+        let t_unknown = push(TypeData::Unknown);
+        let t_dynamic = push(TypeData::Dynamic);
+        let t_never = push(TypeData::Never);
+        let t_error = push(TypeData::Error);
+
+        Self {
+            types,
+            vars: Vec::with_capacity(32),
+            t_number,
+            t_string,
+            t_boolean,
+            t_null,
+            t_undefined,
+            t_symbol,
+            t_bigint,
+            t_unknown,
+            t_dynamic,
+            t_never,
+            t_error,
+        }
+    }
+
+    pub const fn prim(&self, prim: Prim) -> TypeId {
+        match prim {
+            Prim::Number => self.t_number,
+            Prim::String => self.t_string,
+            Prim::Boolean => self.t_boolean,
+            Prim::Null => self.t_null,
+            Prim::Undefined => self.t_undefined,
+            Prim::Symbol => self.t_symbol,
+            Prim::BigInt => self.t_bigint,
+        }
+    }
+
+    pub const fn number(&self) -> TypeId {
+        self.t_number
+    }
+
+    pub const fn string(&self) -> TypeId {
+        self.t_string
+    }
+
+    pub const fn boolean(&self) -> TypeId {
+        self.t_boolean
+    }
+
+    pub const fn null(&self) -> TypeId {
+        self.t_null
+    }
+
+    pub const fn undefined(&self) -> TypeId {
+        self.t_undefined
+    }
+
+    pub const fn symbol(&self) -> TypeId {
+        self.t_symbol
+    }
+
+    pub const fn bigint(&self) -> TypeId {
+        self.t_bigint
+    }
+
+    pub const fn unknown(&self) -> TypeId {
+        self.t_unknown
+    }
+
+    pub const fn dynamic(&self) -> TypeId {
+        self.t_dynamic
+    }
+
+    pub const fn never(&self) -> TypeId {
+        self.t_never
+    }
+
+    pub const fn error(&self) -> TypeId {
+        self.t_error
+    }
+
+    pub fn alloc(&mut self, data: TypeData) -> TypeId {
+        let id = TypeId(u32::try_from(self.types.len()).expect("TypeArena overflow"));
+        self.types.push(data);
+        id
+    }
+
+    pub fn fresh_var(&mut self, level: u32, origin: Span) -> (VarId, TypeId) {
+        let var_id = VarId(u32::try_from(self.vars.len()).expect("VarArena overflow"));
+        self.vars.push(VarState {
+            level,
+            lower_bounds: Vec::new(),
+            upper_bounds: Vec::new(),
+            origin,
+        });
+        let ty_id = self.alloc(TypeData::Var(var_id));
+        (var_id, ty_id)
+    }
+
+    pub fn array(&mut self, elem: TypeId) -> TypeId {
+        self.alloc(TypeData::Array(elem))
+    }
+
+    pub fn object(&mut self, fields: BTreeMap<String, TypeId>, open: bool) -> TypeId {
+        self.alloc(TypeData::Object { fields, open })
+    }
+
+    pub fn func(&mut self, params: Vec<TypeId>, ret: TypeId) -> TypeId {
+        self.alloc(TypeData::Func { params, ret })
+    }
+
+    pub fn union(&mut self, members: Vec<TypeId>) -> TypeId {
+        match members.len() {
+            0 => self.t_never,
+            1 => members[0],
+            _ => self.alloc(TypeData::Union(members)),
+        }
+    }
+
+    pub fn inter(&mut self, members: Vec<TypeId>) -> TypeId {
+        match members.len() {
+            0 => self.t_unknown,
+            1 => members[0],
+            _ => self.alloc(TypeData::Inter(members)),
+        }
+    }
+
+    pub fn get(&self, id: TypeId) -> &TypeData {
+        &self.types[id.0 as usize]
+    }
+
+    pub fn var(&self, id: VarId) -> &VarState {
+        &self.vars[id.0 as usize]
+    }
+
+    pub fn var_mut(&mut self, id: VarId) -> &mut VarState {
+        &mut self.vars[id.0 as usize]
+    }
+
+    /// Compute the maximum generalization level referenced by a type node (cycle-safe).
+    pub fn type_level(&self, id: TypeId) -> u32 {
+        let mut visited = Vec::new();
+        self.type_level_rec(id, &mut visited)
+    }
+
+    fn type_level_rec(&self, id: TypeId, visited: &mut Vec<TypeId>) -> u32 {
+        if visited.contains(&id) {
+            return 0;
+        }
+        visited.push(id);
+        match self.get(id) {
+            TypeData::Var(v) => self.var(*v).level,
+            TypeData::Array(elem) => self.type_level_rec(*elem, visited),
+            TypeData::Object { fields, .. } => fields
+                .values()
+                .map(|t| self.type_level_rec(*t, visited))
+                .max()
+                .unwrap_or(0),
+            TypeData::Func { params, ret } => {
+                let p_max = params
+                    .iter()
+                    .map(|t| self.type_level_rec(*t, visited))
+                    .max()
+                    .unwrap_or(0);
+                p_max.max(self.type_level_rec(*ret, visited))
+            }
+            TypeData::Union(ms) | TypeData::Inter(ms) => ms
+                .iter()
+                .map(|t| self.type_level_rec(*t, visited))
+                .max()
+                .unwrap_or(0),
+            TypeData::Prim(_)
+            | TypeData::Unknown
+            | TypeData::Dynamic
+            | TypeData::Never
+            | TypeData::Error => 0,
+        }
+    }
+}
