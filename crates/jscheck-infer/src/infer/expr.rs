@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use jscheck_types::{Polarity, Span, TypeData, TypeId};
+use jscheck_types::{GraftMap, Polarity, Span, TypeData, TypeId};
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression,
     AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator,
@@ -261,6 +261,28 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         // Handle `super(...)` inside a subclass constructor.
         if matches!(call.callee, Expression::Super(_)) {
             return self.infer_super_call(call, span);
+        }
+
+        // Handle CommonJS `require("...")` calls.
+        if let Expression::Identifier(ident) = &call.callee
+            && ident.name.as_str() == "require"
+            && self
+                .scoping
+                .get_reference(ident.reference_id())
+                .symbol_id()
+                .is_none()
+        {
+            if let Some(arg) = call.arguments.first().and_then(|a| a.as_expression())
+                && let Expression::StringLiteral(lit) = arg
+                && let Some(spec) = lit.value.as_str()
+                && let Some(&summary) = self.module_imports.get(spec)
+            {
+                let mut map = GraftMap::new();
+                let (entry, _) = self.graft_cjs_module_entry(summary, &mut map);
+                self.solver.finish_graft(&summary.solver, &mut map, true);
+                return self.resolve_entry(entry);
+            }
+            return self.solver.arena.dynamic();
         }
 
         // Detect correlated union dispatch: `table[src.key](src.val)`.
@@ -718,6 +740,13 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         assign: &'a AssignmentExpression<'a>,
         span: Span,
     ) -> TypeId {
+        // CommonJS `module.exports = ...` and `exports.foo = ...` / `module.exports.foo = ...`.
+        if assign.operator == AssignmentOperator::Assign
+            && let Some(ty) = self.try_infer_cjs_export_assignment(assign)
+        {
+            return ty;
+        }
+
         let rhs_ty = self.infer_expression(&assign.right);
         let new_ty = match assign.operator {
             AssignmentOperator::Assign => rhs_ty,
@@ -945,5 +974,100 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         let req_obj = self.solver.arena.object(req_fields, true);
         self.solver.constrain(obj_ty, req_obj, span);
         prop_ty
+    }
+
+    fn try_infer_cjs_export_assignment(
+        &mut self,
+        assign: &'a AssignmentExpression<'a>,
+    ) -> Option<TypeId> {
+        let AssignmentTarget::StaticMemberExpression(member) = &assign.left else {
+            return None;
+        };
+        let prop_name = member.property.name.as_str();
+
+        // Check `module.exports = rhs`.
+        if prop_name == "exports"
+            && let Expression::Identifier(id) = &member.object
+            && id.name.as_str() == "module"
+            && self
+                .scoping
+                .get_reference(id.reference_id())
+                .symbol_id()
+                .is_none()
+        {
+            if let Expression::ObjectExpression(obj) = &assign.right {
+                let mut fields = BTreeMap::new();
+                for prop in &obj.properties {
+                    if let ObjectPropertyKind::ObjectProperty(p) = prop
+                        && let Some(key) = static_property_key(&p.key)
+                    {
+                        let (entry, cls) = self.infer_export_value_entry(&p.value);
+                        self.cjs_named.insert(key.clone(), entry);
+                        if let Some(cid) = cls {
+                            self.exported_classes.insert(key.clone(), cid);
+                        }
+                        let field_ty = match entry {
+                            BindingEntry::Mono(t) => t,
+                            BindingEntry::Poly(s) => s.body,
+                        };
+                        fields.insert(key, field_ty);
+                    }
+                }
+                let obj_ty = self.solver.arena.object(fields, false);
+                self.exported_default = Some(BindingEntry::Mono(obj_ty));
+                return Some(obj_ty);
+            }
+            let (entry, cls) = self.infer_export_value_entry(&assign.right);
+            self.exported_default = Some(entry);
+            if let Some(cid) = cls {
+                self.default_class = Some(cid);
+            }
+            let ty = match entry {
+                BindingEntry::Mono(t) => t,
+                BindingEntry::Poly(s) => s.body,
+            };
+            return Some(ty);
+        }
+
+        // Check `exports.foo = rhs` or `module.exports.foo = rhs`.
+        let is_exports_target = match &member.object {
+            Expression::Identifier(id) => {
+                id.name.as_str() == "exports"
+                    && self
+                        .scoping
+                        .get_reference(id.reference_id())
+                        .symbol_id()
+                        .is_none()
+            }
+            Expression::StaticMemberExpression(inner) => {
+                inner.property.name.as_str() == "exports"
+                    && matches!(
+                        &inner.object,
+                        Expression::Identifier(id)
+                            if id.name.as_str() == "module"
+                                && self
+                                    .scoping
+                                    .get_reference(id.reference_id())
+                                    .symbol_id()
+                                    .is_none()
+                    )
+            }
+            _ => false,
+        };
+
+        if is_exports_target {
+            let (entry, cls) = self.infer_export_value_entry(&assign.right);
+            self.cjs_named.insert(prop_name.to_string(), entry);
+            if let Some(cid) = cls {
+                self.exported_classes.insert(prop_name.to_string(), cid);
+            }
+            let ty = match entry {
+                BindingEntry::Mono(t) => t,
+                BindingEntry::Poly(s) => s.body,
+            };
+            return Some(ty);
+        }
+
+        None
     }
 }

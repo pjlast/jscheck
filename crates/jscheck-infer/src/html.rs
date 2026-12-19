@@ -1,13 +1,18 @@
 //! Fault-tolerant HTML `<script>` block extractor preserving exact host byte offsets.
 //!
 //! Follows the HTML Living Standard script element rules:
-//! - Classic inline `<script>` (no `type`, empty `type`, or JavaScript MIME types)
-//! - Module inline `<script type="module">`
-//! - Ignores non-JS `<script type="...">` blocks (e.g. `application/json`, `importmap`)
+//! - Classic inline `<script>` and external `<script src="...">` (no `type`, empty `type`, or JS MIME)
+//! - Module inline `<script type="module">` and external `<script type="module" src="...">`
+//! - Extracts `"imports"` specifier mappings from `<script type="importmap">`
+//! - Ignores non-JS `<script type="...">` blocks (e.g. `application/json`, `text/template`)
 //! - Ignores inline bodies of external `<script src="...">` elements
 //! - Ignores `<script>` tags inside HTML comments (`<!-- ... -->`)
 
-/// Execution mode of an extracted inline HTML `<script>` block.
+use std::collections::BTreeMap;
+
+use jscheck_types::Span;
+
+/// Execution mode of an extracted HTML `<script>` element.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum ScriptKind {
     /// Classic script sharing document global scope.
@@ -25,6 +30,29 @@ pub struct ExtractedScript<'a> {
     pub content: &'a str,
 }
 
+/// A JavaScript `<script>` element in HTML document order — either inline code or an
+/// external `<script src="...">` reference.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum ScriptEntry<'a> {
+    Inline(ExtractedScript<'a>),
+    External {
+        kind: ScriptKind,
+        src: String,
+        /// Exact span of the opening `<script ...>` tag in the host `.html` document.
+        span: Span,
+    },
+}
+
+/// Complete script structure extracted from an HTML document.
+#[derive(Clone, Eq, PartialEq, Debug, Default)]
+pub struct HtmlScripts<'a> {
+    /// All executable classic and module `<script>` tags (inline + external `src`) in
+    /// exact HTML document order.
+    pub entries: Vec<ScriptEntry<'a>>,
+    /// Specifier -> target mappings parsed from `<script type="importmap">` blocks.
+    pub import_map: BTreeMap<String, String>,
+}
+
 /// Returns `true` if `filename` should be treated as an HTML document.
 pub fn is_html_filename(filename: &str) -> bool {
     let lower = filename.to_ascii_lowercase();
@@ -34,10 +62,23 @@ pub fn is_html_filename(filename: &str) -> bool {
 /// Extract all executable inline JavaScript `<script>` blocks from `html`, preserving
 /// exact byte offsets into `html`.
 pub fn extract_scripts(html: &str) -> Vec<ExtractedScript<'_>> {
+    extract_html_scripts(html)
+        .entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            ScriptEntry::Inline(script) => Some(script),
+            ScriptEntry::External { .. } => None,
+        })
+        .collect()
+}
+
+/// Extract all executable inline and external `<script>` entries in exact HTML document order,
+/// along with any `<script type="importmap">` specifier mappings.
+pub fn extract_html_scripts(html: &str) -> HtmlScripts<'_> {
     let bytes = html.as_bytes();
     let len = bytes.len();
     let mut i = 0;
-    let mut scripts = Vec::new();
+    let mut out = HtmlScripts::default();
 
     while i < len {
         // Skip HTML comments (`<!-- ... -->`) so commented-out `<script>` tags are ignored.
@@ -51,27 +92,47 @@ pub fn extract_scripts(html: &str) -> Vec<ExtractedScript<'_>> {
         }
 
         if bytes[i] == b'<' && starts_with_script_open_tag(bytes, i) {
+            let tag_start = i;
             let tag_name_end = i + 7; // `<script`
             let Some((attrs_end, self_closing)) = find_tag_close(bytes, tag_name_end) else {
                 break;
             };
             let attrs_str = &html[tag_name_end..attrs_end];
             let content_start = attrs_end + 1;
+            let open_tag_span = Span::new(
+                u32::try_from(tag_start).unwrap_or(u32::MAX),
+                u32::try_from(content_start).unwrap_or(u32::MAX),
+            );
 
-            if self_closing {
-                i = content_start;
-                continue;
-            }
+            let (content_end, next_pos) = if self_closing {
+                (content_start, content_start)
+            } else {
+                find_script_close_tag(bytes, content_start)
+            };
 
-            let (content_end, next_pos) = find_script_close_tag(bytes, content_start);
-
-            if let Some(kind) = classify_script_attributes(attrs_str) {
-                let base_offset = u32::try_from(content_start).unwrap_or(u32::MAX);
-                scripts.push(ExtractedScript {
-                    kind,
-                    base_offset,
-                    content: &html[content_start..content_end],
-                });
+            match classify_script_tag(attrs_str) {
+                ScriptTagClass::Inline(kind) if !self_closing => {
+                    let base_offset = u32::try_from(content_start).unwrap_or(u32::MAX);
+                    out.entries.push(ScriptEntry::Inline(ExtractedScript {
+                        kind,
+                        base_offset,
+                        content: &html[content_start..content_end],
+                    }));
+                }
+                ScriptTagClass::External { kind, src } => {
+                    out.entries.push(ScriptEntry::External {
+                        kind,
+                        src,
+                        span: open_tag_span,
+                    });
+                }
+                ScriptTagClass::ImportMap if !self_closing => {
+                    parse_import_map_imports(
+                        &html[content_start..content_end],
+                        &mut out.import_map,
+                    );
+                }
+                _ => {}
             }
 
             i = next_pos;
@@ -81,7 +142,7 @@ pub fn extract_scripts(html: &str) -> Vec<ExtractedScript<'_>> {
         i += 1;
     }
 
-    scripts
+    out
 }
 
 fn starts_with_script_open_tag(bytes: &[u8], start: usize) -> bool {
@@ -148,25 +209,31 @@ fn find_script_close_tag(bytes: &[u8], mut i: usize) -> (usize, usize) {
     (len, len)
 }
 
-/// Inspect `<script ...>` attributes and decide whether its inline body should be analyzed.
-fn classify_script_attributes(attrs: &str) -> Option<ScriptKind> {
-    let parsed = parse_attributes(attrs);
+enum ScriptTagClass {
+    Inline(ScriptKind),
+    External { kind: ScriptKind, src: String },
+    ImportMap,
+    Ignored,
+}
 
-    // Per HTML spec, an element with a `src` attribute loads an external script and ignores inline code.
-    if parsed
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("src"))
-    {
-        return None;
-    }
+/// Inspect `<script ...>` attributes and classify the tag.
+fn classify_script_tag(attrs: &str) -> ScriptTagClass {
+    let parsed = parse_attributes(attrs);
 
     let type_attr = parsed
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("type"))
         .and_then(|(_, val)| val.as_deref());
 
-    match type_attr {
-        None => Some(ScriptKind::Classic),
+    let src_attr = parsed
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("src"))
+        .and_then(|(_, val)| val.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let kind = match type_attr {
+        None => ScriptKind::Classic,
         Some(raw) => {
             let mime = raw
                 .split(';')
@@ -175,12 +242,117 @@ fn classify_script_attributes(attrs: &str) -> Option<ScriptKind> {
                 .trim()
                 .to_ascii_lowercase();
             if mime.is_empty() || is_javascript_mime(&mime) {
-                Some(ScriptKind::Classic)
+                ScriptKind::Classic
             } else if mime == "module" {
-                Some(ScriptKind::Module)
+                ScriptKind::Module
+            } else if mime == "importmap" {
+                return if src_attr.is_none() {
+                    ScriptTagClass::ImportMap
+                } else {
+                    ScriptTagClass::Ignored
+                };
             } else {
-                None
+                return ScriptTagClass::Ignored;
             }
+        }
+    };
+
+    match src_attr {
+        Some(src) => ScriptTagClass::External {
+            kind,
+            src: src.to_string(),
+        },
+        None => ScriptTagClass::Inline(kind),
+    }
+}
+
+/// Fault-tolerant extractor for the top-level `"imports": { "spec": "target", ... }` object
+/// inside `<script type="importmap">` JSON without pulling in a full JSON parser dependency.
+fn parse_import_map_imports(json: &str, out: &mut BTreeMap<String, String>) {
+    let bytes = json.as_bytes();
+    let mut i = 0;
+
+    let skip_ws = |idx: &mut usize| {
+        while *idx < bytes.len() && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+
+    let parse_str = |idx: &mut usize| -> Option<String> {
+        skip_ws(idx);
+        if *idx >= bytes.len() || bytes[*idx] != b'"' {
+            return None;
+        }
+        *idx += 1;
+        let mut s = String::new();
+        while *idx < bytes.len() {
+            let b = bytes[*idx];
+            *idx += 1;
+            match b {
+                b'"' => return Some(s),
+                b'\\' if *idx < bytes.len() => {
+                    let esc = bytes[*idx];
+                    *idx += 1;
+                    match esc {
+                        b'"' => s.push('"'),
+                        b'\\' => s.push('\\'),
+                        b'/' => s.push('/'),
+                        b'n' => s.push('\n'),
+                        b'r' => s.push('\r'),
+                        b't' => s.push('\t'),
+                        other => s.push(other as char),
+                    }
+                }
+                other => s.push(other as char),
+            }
+        }
+        None
+    };
+
+    // Locate `"imports"` key followed by `:` and `{`.
+    while i < bytes.len() {
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' {
+            if let Some(key) = parse_str(&mut i) {
+                skip_ws(&mut i);
+                if key == "imports" && i < bytes.len() && bytes[i] == b':' {
+                    i += 1;
+                    skip_ws(&mut i);
+                    if i < bytes.len() && bytes[i] == b'{' {
+                        i += 1;
+                        while i < bytes.len() {
+                            skip_ws(&mut i);
+                            if i >= bytes.len() || bytes[i] == b'}' {
+                                break;
+                            }
+                            if bytes[i] == b',' {
+                                i += 1;
+                                continue;
+                            }
+                            let Some(spec) = parse_str(&mut i) else {
+                                break;
+                            };
+                            skip_ws(&mut i);
+                            if i >= bytes.len() || bytes[i] != b':' {
+                                break;
+                            }
+                            i += 1;
+                            let Some(target) = parse_str(&mut i) else {
+                                break;
+                            };
+                            out.insert(spec, target);
+                        }
+                        return;
+                    }
+                }
+            } else {
+                break;
+            }
+        } else {
+            i += 1;
         }
     }
 }
@@ -335,5 +507,65 @@ mod tests {
         assert_eq!(scripts.len(), 1);
         assert_eq!(scripts[0].kind, ScriptKind::Module);
         assert_eq!(scripts[0].content, "const x = 1;");
+    }
+
+    #[test]
+    fn extracts_external_scripts_and_importmap_in_document_order() {
+        let html = r#"<!doctype html>
+<html>
+  <head>
+    <script type="importmap">
+      {
+        "imports": {
+          "utils": "./src/utils.js",
+          "app/": "./src/app/"
+        }
+      }
+    </script>
+    <script src="./lib/utils.js"></script>
+  </head>
+  <body>
+    <script>const a = 1;</script>
+    <script type="module" src="./main.mjs"></script>
+    <script type="module">import { x } from "utils";</script>
+  </body>
+</html>"#;
+
+        let extracted = extract_html_scripts(html);
+        assert_eq!(extracted.import_map.len(), 2);
+        assert_eq!(
+            extracted.import_map.get("utils").map(String::as_str),
+            Some("./src/utils.js")
+        );
+        assert_eq!(
+            extracted.import_map.get("app/").map(String::as_str),
+            Some("./src/app/")
+        );
+
+        assert_eq!(extracted.entries.len(), 4);
+        assert!(matches!(
+            &extracted.entries[0],
+            ScriptEntry::External {
+                kind: ScriptKind::Classic,
+                src,
+                ..
+            } if src == "./lib/utils.js"
+        ));
+        assert!(matches!(
+            &extracted.entries[1],
+            ScriptEntry::Inline(s) if s.kind == ScriptKind::Classic && s.content == "const a = 1;"
+        ));
+        assert!(matches!(
+            &extracted.entries[2],
+            ScriptEntry::External {
+                kind: ScriptKind::Module,
+                src,
+                ..
+            } if src == "./main.mjs"
+        ));
+        assert!(matches!(
+            &extracted.entries[3],
+            ScriptEntry::Inline(s) if s.kind == ScriptKind::Module
+        ));
     }
 }

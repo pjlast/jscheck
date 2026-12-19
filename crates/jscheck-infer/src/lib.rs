@@ -5,12 +5,14 @@ mod builtins;
 mod frontend;
 pub mod html;
 mod infer;
+mod module;
 mod narrow;
 pub mod test_harness;
 
 use jscheck_types::{Span, TypeConflict};
 
-pub use frontend::analyze_source;
+pub use frontend::{analyze_html_with_deps, analyze_module_with_imports, analyze_source};
+pub use module::{ModuleSummary, extract_js_specifiers};
 
 /// Severity of a diagnostic emitted by the analyzer.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]

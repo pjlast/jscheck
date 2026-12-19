@@ -1,19 +1,24 @@
 //! Statement inference, demand-driven hoisting, branching, SSA phi merges, and loops.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use jscheck_types::{ClassId, Polarity, Span, TypeData, TypeId, TypeScheme};
+use jscheck_types::{ClassId, GraftMap, Polarity, Span, TypeData, TypeId, TypeScheme};
 use oxc_ast::ast::{
-    AssignmentTarget, Class, ClassElement, Declaration, DoWhileStatement, Expression,
-    ForInStatement, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft, Function,
-    IfStatement, MethodDefinitionKind, Statement, SwitchStatement, TryStatement,
+    AssignmentTarget, BindingPattern, Class, ClassElement, Declaration, DoWhileStatement,
+    ExportAllDeclaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind,
+    ExportFromDeclaration, ExportNamedDeclaration, Expression, ForInStatement, ForOfStatement,
+    ForStatement, ForStatementInit, ForStatementLeft, Function, IfStatement, ImportDeclaration,
+    ImportDeclarationSpecifier, MethodDefinitionKind, Statement, SwitchStatement, TryStatement,
     VariableDeclaration, WhileStatement,
 };
 use oxc_semantic::SymbolId;
 
 use crate::narrow::{NarrowFact, extract_facts, narrow_type};
 
-use super::{BindingEntry, ClassMeta, InferCtx, static_property_key};
+use super::{
+    BindingEntry, ClassMeta, InferCtx, graft_binding_entry, module_export_name_str,
+    static_property_key,
+};
 
 impl<'a, 'e> InferCtx<'a, 'e> {
     pub(super) fn infer_statements(&mut self, stmts: &'a [Statement<'a>]) {
@@ -46,7 +51,17 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 Statement::FunctionDeclaration(f) => self.infer_hoisted_function_decl(f.as_ref()),
                 Statement::ExportDeclaration(export) => match &export.declaration {
                     Declaration::FunctionDeclaration(f) => {
-                        self.infer_hoisted_function_decl(f.as_ref())
+                        self.infer_hoisted_function_decl(f.as_ref());
+                        if let Some(id) = &f.id
+                            && let Some(sym_id) = id.symbol_id.get()
+                            && let Some(&entry) = self
+                                .symbols
+                                .get(&sym_id)
+                                .or_else(|| self.hoisted_schemes.get(&sym_id))
+                        {
+                            self.exported_named
+                                .insert(id.name.as_str().to_string(), entry);
+                        }
                     }
                     _ => self.infer_statement(stmt),
                 },
@@ -135,13 +150,24 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 self.infer_expression(&throw_stmt.argument);
                 self.terminated = true;
             }
+            Statement::ImportDeclaration(import) => {
+                self.infer_import_declaration(import);
+            }
             Statement::ExportDeclaration(export) => {
                 self.infer_declaration(&export.declaration);
+                self.record_declaration_exports(&export.declaration);
+            }
+            Statement::ExportNamedDeclaration(export) => {
+                self.infer_export_named_declaration(export);
+            }
+            Statement::ExportFromDeclaration(export) => {
+                self.infer_export_from_declaration(export);
+            }
+            Statement::ExportAllDeclaration(export) => {
+                self.infer_export_all_declaration(export);
             }
             Statement::ExportDefaultDeclaration(export) => {
-                if let Some(expr) = export.declaration.as_expression() {
-                    self.infer_expression(expr);
-                }
+                self.infer_export_default_declaration(export);
             }
             _ => {}
         }
@@ -691,6 +717,10 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             && let Some(sym_id) = id.symbol_id.get()
         {
             self.record_symbol(sym_id, BindingEntry::Poly(ctor_scheme));
+            if self.scoping.symbol_scope_id(sym_id) == self.scoping.root_scope_id() {
+                self.user_classes
+                    .insert(id.name.as_str().to_string(), class_id);
+            }
             self.hover_types
                 .push((self.shift_raw_span(id.span), ctor_fn, Polarity::Positive));
         }
@@ -715,6 +745,13 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
     fn infer_variable_declaration(&mut self, decl: &'a VariableDeclaration<'a>) {
         for declarator in &decl.declarations {
+            // Preserve polymorphism directly when binding from CommonJS `require("...")`.
+            if let Some(init) = &declarator.init
+                && self.try_bind_cjs_require(&declarator.id, init)
+            {
+                continue;
+            }
+
             // Value Restriction (Wright, 1995): only generalize function values and combinator
             // call results into polymorphic schemes; keep mutable objects/arrays monomorphic
             // so strong/weak updates target the shared allocation cell.
@@ -753,4 +790,530 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             }
         }
     }
+
+    fn try_bind_cjs_require(
+        &mut self,
+        pattern: &'a BindingPattern<'a>,
+        init: &'a Expression<'a>,
+    ) -> bool {
+        let Some(spec) = static_require_specifier(init, self.scoping) else {
+            return false;
+        };
+        let Some(&summary) = self.module_imports.get(&spec) else {
+            return false;
+        };
+
+        match pattern {
+            BindingPattern::BindingIdentifier(ident) => {
+                let mut map = GraftMap::new();
+                let (entry, cls) = self.graft_cjs_module_entry(summary, &mut map);
+                self.solver.finish_graft(&summary.solver, &mut map, true);
+                if let Some(sym_id) = ident.symbol_id.get() {
+                    self.record_symbol(sym_id, entry);
+                    if let Some(cid) = cls {
+                        self.class_ids.insert(sym_id, cid);
+                    }
+                    let hover_ty = match entry {
+                        BindingEntry::Mono(t) => t,
+                        BindingEntry::Poly(s) => s.body,
+                    };
+                    self.hover_types.push((
+                        self.shift_raw_span(ident.span),
+                        hover_ty,
+                        Polarity::Positive,
+                    ));
+                }
+                true
+            }
+            BindingPattern::ObjectPattern(obj_pat) => {
+                if obj_pat.rest.is_some()
+                    || !obj_pat.properties.iter().all(|p| {
+                        static_property_key(&p.key).is_some()
+                            && matches!(p.value, BindingPattern::BindingIdentifier(_))
+                    })
+                {
+                    return false;
+                }
+                let mut map = GraftMap::new();
+                for prop in &obj_pat.properties {
+                    let Some(key_name) = static_property_key(&prop.key) else {
+                        continue;
+                    };
+                    let BindingPattern::BindingIdentifier(local) = &prop.value else {
+                        continue;
+                    };
+                    let exported = summary
+                        .cjs_named
+                        .get(&key_name)
+                        .or_else(|| summary.named.get(&key_name))
+                        .copied();
+                    let entry = match exported {
+                        Some(e) => graft_binding_entry(self.solver, &summary.solver, e, &mut map),
+                        None => BindingEntry::Mono(self.solver.arena.undefined()),
+                    };
+                    let cls = summary
+                        .classes
+                        .get(&key_name)
+                        .map(|&cid| self.graft_summary_class(summary, cid, &mut map));
+                    if let Some(sym_id) = local.symbol_id.get() {
+                        self.record_symbol(sym_id, entry);
+                        if let Some(cid) = cls {
+                            self.class_ids.insert(sym_id, cid);
+                        }
+                        let hover_ty = match entry {
+                            BindingEntry::Mono(t) => t,
+                            BindingEntry::Poly(s) => s.body,
+                        };
+                        self.hover_types.push((
+                            self.shift_raw_span(local.span),
+                            hover_ty,
+                            Polarity::Positive,
+                        ));
+                    }
+                }
+                self.solver.finish_graft(&summary.solver, &mut map, true);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn infer_import_declaration(&mut self, import: &'a ImportDeclaration<'a>) {
+        let Some(specifiers) = &import.specifiers else {
+            return;
+        };
+        let spec_str = import.source.value.as_str().unwrap_or("");
+        let summary_opt = self.module_imports.get(spec_str).copied();
+
+        let Some(summary) = summary_opt else {
+            // Unresolved external module (e.g. unmodeled npm package) -> explicit `Dynamic`.
+            let dyn_ty = self.solver.arena.dynamic();
+            for spec in specifiers {
+                let local = match spec {
+                    ImportDeclarationSpecifier::ImportSpecifier(s) => &s.local,
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => &s.local,
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => &s.local,
+                };
+                if let Some(sym_id) = local.symbol_id.get() {
+                    self.record_symbol(sym_id, BindingEntry::Mono(dyn_ty));
+                }
+            }
+            return;
+        };
+
+        let mut map = GraftMap::new();
+        for spec in specifiers {
+            match spec {
+                ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                    let Some(imported_name) = module_export_name_str(&s.imported) else {
+                        continue;
+                    };
+                    let src_entry = if imported_name == "default" {
+                        summary.default
+                    } else {
+                        summary
+                            .named
+                            .get(&imported_name)
+                            .or_else(|| summary.cjs_named.get(&imported_name))
+                            .copied()
+                    };
+                    let entry = match src_entry {
+                        Some(e) => graft_binding_entry(self.solver, &summary.solver, e, &mut map),
+                        None => BindingEntry::Mono(self.solver.arena.undefined()),
+                    };
+                    let cls = if imported_name == "default" {
+                        summary
+                            .default_class
+                            .map(|cid| self.graft_summary_class(summary, cid, &mut map))
+                    } else {
+                        summary
+                            .classes
+                            .get(&imported_name)
+                            .map(|&cid| self.graft_summary_class(summary, cid, &mut map))
+                    };
+                    if let Some(sym_id) = s.local.symbol_id.get() {
+                        self.record_symbol(sym_id, entry);
+                        if let Some(cid) = cls {
+                            self.class_ids.insert(sym_id, cid);
+                        }
+                        let hover_ty = match entry {
+                            BindingEntry::Mono(t) => t,
+                            BindingEntry::Poly(sc) => sc.body,
+                        };
+                        self.hover_types.push((
+                            self.shift_raw_span(s.local.span),
+                            hover_ty,
+                            Polarity::Positive,
+                        ));
+                    }
+                }
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                    let (entry, cls) = self.graft_cjs_module_entry(summary, &mut map);
+                    if let Some(sym_id) = s.local.symbol_id.get() {
+                        self.record_symbol(sym_id, entry);
+                        if let Some(cid) = cls {
+                            self.class_ids.insert(sym_id, cid);
+                        }
+                        let hover_ty = match entry {
+                            BindingEntry::Mono(t) => t,
+                            BindingEntry::Poly(sc) => sc.body,
+                        };
+                        self.hover_types.push((
+                            self.shift_raw_span(s.local.span),
+                            hover_ty,
+                            Polarity::Positive,
+                        ));
+                    }
+                }
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                    let mut fields = BTreeMap::new();
+                    let mut has_poly = false;
+                    for (k, &v) in &summary.named {
+                        let grafted =
+                            graft_binding_entry(self.solver, &summary.solver, v, &mut map);
+                        match grafted {
+                            BindingEntry::Mono(t) => {
+                                fields.insert(k.clone(), t);
+                            }
+                            BindingEntry::Poly(sc) => {
+                                has_poly = true;
+                                fields.insert(k.clone(), sc.body);
+                            }
+                        }
+                    }
+                    if let Some(def) = summary.default {
+                        let grafted =
+                            graft_binding_entry(self.solver, &summary.solver, def, &mut map);
+                        match grafted {
+                            BindingEntry::Mono(t) => {
+                                fields.insert("default".to_string(), t);
+                            }
+                            BindingEntry::Poly(sc) => {
+                                has_poly = true;
+                                fields.insert("default".to_string(), sc.body);
+                            }
+                        }
+                    }
+                    let ns_obj = self.solver.arena.object(fields, false);
+                    let entry = if has_poly {
+                        BindingEntry::Poly(TypeScheme {
+                            level: 0,
+                            body: ns_obj,
+                        })
+                    } else {
+                        BindingEntry::Mono(ns_obj)
+                    };
+                    if let Some(sym_id) = s.local.symbol_id.get() {
+                        self.record_symbol(sym_id, entry);
+                        self.hover_types.push((
+                            self.shift_raw_span(s.local.span),
+                            ns_obj,
+                            Polarity::Positive,
+                        ));
+                    }
+                }
+            }
+        }
+        self.solver.finish_graft(&summary.solver, &mut map, true);
+    }
+
+    fn record_declaration_exports(&mut self, decl: &'a Declaration<'a>) {
+        match decl {
+            Declaration::VariableDeclaration(v) => {
+                for declarator in &v.declarations {
+                    self.collect_exported_pattern_bindings(&declarator.id);
+                }
+            }
+            Declaration::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id
+                    && let Some(sym_id) = id.symbol_id.get()
+                    && let Some(&entry) = self
+                        .symbols
+                        .get(&sym_id)
+                        .or_else(|| self.hoisted_schemes.get(&sym_id))
+                {
+                    self.exported_named
+                        .insert(id.name.as_str().to_string(), entry);
+                }
+            }
+            Declaration::ClassDeclaration(c) => {
+                if let Some(id) = &c.id
+                    && let Some(sym_id) = id.symbol_id.get()
+                {
+                    let name = id.name.as_str().to_string();
+                    if let Some(&entry) = self.symbols.get(&sym_id) {
+                        self.exported_named.insert(name.clone(), entry);
+                    }
+                    if let Some(&cid) = self.class_ids.get(&sym_id) {
+                        self.exported_classes.insert(name, cid);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_exported_pattern_bindings(&mut self, pat: &BindingPattern<'_>) {
+        match pat {
+            BindingPattern::BindingIdentifier(ident) => {
+                if let Some(sym_id) = ident.symbol_id.get()
+                    && let Some(&entry) = self.symbols.get(&sym_id)
+                {
+                    let name = ident.name.as_str().to_string();
+                    self.exported_named.insert(name.clone(), entry);
+                    if let Some(&cid) = self.class_ids.get(&sym_id) {
+                        self.exported_classes.insert(name, cid);
+                    }
+                }
+            }
+            BindingPattern::ObjectPattern(obj) => {
+                for p in &obj.properties {
+                    self.collect_exported_pattern_bindings(&p.value);
+                }
+                if let Some(rest) = &obj.rest {
+                    self.collect_exported_pattern_bindings(&rest.argument);
+                }
+            }
+            BindingPattern::ArrayPattern(arr) => {
+                for elem in &arr.elements {
+                    if let Some(pat) = elem.as_binding_pattern() {
+                        self.collect_exported_pattern_bindings(pat);
+                    }
+                }
+                if let Some(rest) = &arr.rest {
+                    self.collect_exported_pattern_bindings(&rest.argument);
+                }
+            }
+            BindingPattern::AssignmentPattern(assign) => {
+                self.collect_exported_pattern_bindings(&assign.left);
+            }
+        }
+    }
+
+    fn infer_export_named_declaration(&mut self, export: &'a ExportNamedDeclaration<'a>) {
+        for spec in &export.specifiers {
+            let Some(exported_name) = module_export_name_str(&spec.exported) else {
+                continue;
+            };
+            let sym_id_opt = match &spec.local {
+                oxc_ast::ast::ModuleExportName::IdentifierReference(ident) => {
+                    self.scoping.get_reference(ident.reference_id()).symbol_id()
+                }
+                _ => None,
+            };
+            if let Some(sym_id) = sym_id_opt {
+                if let Some(&(func, _)) = self.pending_functions.get(&sym_id) {
+                    self.infer_hoisted_function_decl(func);
+                }
+                if let Some(&entry) = self
+                    .symbols
+                    .get(&sym_id)
+                    .or_else(|| self.hoisted_schemes.get(&sym_id))
+                {
+                    self.exported_named.insert(exported_name.clone(), entry);
+                }
+                if let Some(&cid) = self.class_ids.get(&sym_id) {
+                    self.exported_classes.insert(exported_name, cid);
+                }
+            } else if let Some(local_name) = module_export_name_str(&spec.local)
+                && let Some(&entry) = self.user_globals.get(&local_name)
+            {
+                self.exported_named.insert(exported_name, entry);
+            }
+        }
+    }
+
+    fn infer_export_from_declaration(&mut self, export: &'a ExportFromDeclaration<'a>) {
+        let Some(spec_str) = export.source.value.as_str() else {
+            return;
+        };
+        let Some(&summary) = self.module_imports.get(spec_str) else {
+            return;
+        };
+        let mut map = GraftMap::new();
+        for spec in &export.specifiers {
+            let Some(local_name) = module_export_name_str(&spec.local) else {
+                continue;
+            };
+            let Some(exported_name) = module_export_name_str(&spec.exported) else {
+                continue;
+            };
+            let src_entry = if local_name == "default" {
+                summary.default
+            } else {
+                summary
+                    .named
+                    .get(&local_name)
+                    .or_else(|| summary.cjs_named.get(&local_name))
+                    .copied()
+            };
+            if let Some(e) = src_entry {
+                let grafted = graft_binding_entry(self.solver, &summary.solver, e, &mut map);
+                self.exported_named.insert(exported_name.clone(), grafted);
+            }
+            if let Some(&cid) = summary.classes.get(&local_name) {
+                let mapped = self.graft_summary_class(summary, cid, &mut map);
+                self.exported_classes.insert(exported_name, mapped);
+            }
+        }
+        self.solver.finish_graft(&summary.solver, &mut map, true);
+    }
+
+    fn infer_export_all_declaration(&mut self, export: &'a ExportAllDeclaration<'a>) {
+        let Some(spec_str) = export.source.value.as_str() else {
+            return;
+        };
+        let Some(&summary) = self.module_imports.get(spec_str) else {
+            return;
+        };
+        let mut map = GraftMap::new();
+        if let Some(ns_name) = export.exported.as_ref().and_then(module_export_name_str) {
+            let mut fields = BTreeMap::new();
+            let mut has_poly = false;
+            for (k, &v) in &summary.named {
+                let grafted = graft_binding_entry(self.solver, &summary.solver, v, &mut map);
+                match grafted {
+                    BindingEntry::Mono(t) => {
+                        fields.insert(k.clone(), t);
+                    }
+                    BindingEntry::Poly(sc) => {
+                        has_poly = true;
+                        fields.insert(k.clone(), sc.body);
+                    }
+                }
+            }
+            let ns_obj = self.solver.arena.object(fields, false);
+            let entry = if has_poly {
+                BindingEntry::Poly(TypeScheme {
+                    level: 0,
+                    body: ns_obj,
+                })
+            } else {
+                BindingEntry::Mono(ns_obj)
+            };
+            self.exported_named.insert(ns_name, entry);
+        } else {
+            for (k, &v) in &summary.named {
+                let grafted = graft_binding_entry(self.solver, &summary.solver, v, &mut map);
+                self.exported_named.insert(k.clone(), grafted);
+            }
+            for (k, &cid) in &summary.classes {
+                let mapped = self.graft_summary_class(summary, cid, &mut map);
+                self.exported_classes.insert(k.clone(), mapped);
+            }
+        }
+        self.solver.finish_graft(&summary.solver, &mut map, true);
+    }
+
+    fn infer_export_default_declaration(&mut self, export: &'a ExportDefaultDeclaration<'a>) {
+        match &export.declaration {
+            ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                let outer_level = self.level;
+                self.level += 1;
+                let fn_ty = self.infer_function_parts(&f.params, f.body.as_deref(), f.r#async);
+                self.level = outer_level;
+                let entry = BindingEntry::Poly(TypeScheme {
+                    level: outer_level,
+                    body: fn_ty,
+                });
+                if let Some(id) = &f.id
+                    && let Some(sym_id) = id.symbol_id.get()
+                {
+                    self.record_symbol(sym_id, entry);
+                }
+                self.exported_default = Some(entry);
+            }
+            ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                let ctor_fn = self.infer_class(c.as_ref());
+                let entry = BindingEntry::Poly(TypeScheme {
+                    level: self.level,
+                    body: ctor_fn,
+                });
+                self.exported_default = Some(entry);
+                if let Some(id) = &c.id
+                    && let Some(sym_id) = id.symbol_id.get()
+                    && let Some(&cid) = self.class_ids.get(&sym_id)
+                {
+                    self.default_class = Some(cid);
+                }
+            }
+            _ => {
+                if let Some(expr) = export.declaration.as_expression() {
+                    let (entry, cls) = self.infer_export_value_entry(expr);
+                    self.exported_default = Some(entry);
+                    if let Some(cid) = cls {
+                        self.default_class = Some(cid);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Infer an exported expression while preserving polymorphism for functions, arrows,
+    /// and identifier references to polymorphic functions or classes.
+    pub(super) fn infer_export_value_entry(
+        &mut self,
+        expr: &'a Expression<'a>,
+    ) -> (BindingEntry, Option<ClassId>) {
+        match expr {
+            Expression::Identifier(ident) => {
+                if let Some(sym_id) = self.scoping.get_reference(ident.reference_id()).symbol_id() {
+                    if let Some(&(func, _)) = self.pending_functions.get(&sym_id) {
+                        self.infer_hoisted_function_decl(func);
+                    }
+                    let cls = self.class_ids.get(&sym_id).copied();
+                    if let Some(&entry) = self
+                        .symbols
+                        .get(&sym_id)
+                        .or_else(|| self.hoisted_schemes.get(&sym_id))
+                    {
+                        return (entry, cls);
+                    }
+                }
+                (BindingEntry::Mono(self.infer_expression(expr)), None)
+            }
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+                let outer_level = self.level;
+                self.level += 1;
+                let fn_ty = self.infer_expression(expr);
+                self.level = outer_level;
+                (
+                    BindingEntry::Poly(TypeScheme {
+                        level: outer_level,
+                        body: fn_ty,
+                    }),
+                    None,
+                )
+            }
+            _ => (BindingEntry::Mono(self.infer_expression(expr)), None),
+        }
+    }
+}
+
+pub(super) fn static_require_specifier(
+    expr: &Expression<'_>,
+    scoping: &oxc_semantic::Scoping,
+) -> Option<String> {
+    let Expression::CallExpression(call) = expr else {
+        return None;
+    };
+    let Expression::Identifier(ident) = &call.callee else {
+        return None;
+    };
+    if ident.name.as_str() != "require" {
+        return None;
+    }
+    // Only treat `require` as CommonJS if it isn't shadowed by a local binding.
+    if scoping
+        .get_reference(ident.reference_id())
+        .symbol_id()
+        .is_some()
+    {
+        return None;
+    }
+    let arg = call.arguments.first()?.as_expression()?;
+    let Expression::StringLiteral(lit) = arg else {
+        return None;
+    };
+    lit.value.as_str().map(str::to_string)
 }

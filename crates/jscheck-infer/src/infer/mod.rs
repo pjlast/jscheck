@@ -17,13 +17,14 @@ mod tests;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use jscheck_types::{
-    ClassId, ConflictReason, Polarity, Solver, Span, TypeConflict, TypeId, TypeScheme, format_type,
-    format_type_with_polarity,
+    ClassId, ConflictReason, GraftMap, Polarity, Solver, Span, TypeConflict, TypeId, TypeScheme,
+    format_type, format_type_with_polarity,
 };
-use oxc_ast::ast::{Expression, Function, Program, PropertyKey};
+use oxc_ast::ast::{Expression, Function, ModuleExportName, Program, PropertyKey};
 use oxc_semantic::{Scoping, SymbolId};
 use oxc_span::GetSpan;
 
+use crate::module::ModuleSummary;
 use crate::{BindingInfo, Diagnostic};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -66,6 +67,7 @@ pub struct InferredSlice {
     pub hover_entries: Vec<(Span, String)>,
     pub diagnostics: Vec<Diagnostic>,
     pub type_conflicts: Vec<TypeConflict>,
+    pub summary: ModuleSummary,
 }
 
 impl ScriptEnv {
@@ -79,33 +81,77 @@ impl ScriptEnv {
         );
         env
     }
+
+    /// Inject top-level globals and classes from an external classic `<script src="...">`
+    /// summary into this shared document environment.
+    pub(crate) fn inject_classic_script_summary(&mut self, summary: &ModuleSummary) {
+        let mut map = GraftMap::new();
+        for (name, &entry) in &summary.globals {
+            let grafted = graft_binding_entry(&mut self.solver, &summary.solver, entry, &mut map);
+            self.globals.insert(name.clone(), grafted);
+        }
+        for (name, &cid) in &summary.classes {
+            let mapped_cid = self.solver.graft_class(&summary.solver, cid, &mut map);
+            self.global_classes.insert(name.clone(), mapped_cid);
+            if let Some(meta) = summary.class_meta.get(&cid) {
+                let ctor_body =
+                    self.solver
+                        .graft_type(&summary.solver, meta.ctor_scheme.body, &mut map, true);
+                let mut proto_fields = BTreeMap::new();
+                for (fk, &fv) in &meta.proto_fields {
+                    proto_fields.insert(
+                        fk.clone(),
+                        self.solver.graft_type(&summary.solver, fv, &mut map, true),
+                    );
+                }
+                self.class_meta.insert(
+                    mapped_cid,
+                    ClassMeta {
+                        ctor_scheme: TypeScheme {
+                            level: meta.ctor_scheme.level,
+                            body: ctor_body,
+                        },
+                        proto_fields,
+                    },
+                );
+            }
+        }
+        self.solver.finish_graft(&summary.solver, &mut map, true);
+    }
 }
 
-/// Infer types for all statements and bindings in a standalone `program`, shifting spans by `base_offset`.
-pub fn infer_program<'a>(
-    program: &'a Program<'a>,
-    scoping: &'a Scoping,
-    base_offset: u32,
-) -> InferredSlice {
-    let mut env = ScriptEnv::with_builtins(false);
-    infer_program_with_env(program, scoping, base_offset, &mut env, true, false)
+pub(crate) fn graft_binding_entry(
+    dst: &mut Solver,
+    src: &Solver,
+    entry: BindingEntry,
+    map: &mut GraftMap,
+) -> BindingEntry {
+    match entry {
+        BindingEntry::Mono(ty) => BindingEntry::Mono(dst.graft_type(src, ty, map, true)),
+        BindingEntry::Poly(scheme) => BindingEntry::Poly(TypeScheme {
+            level: scheme.level,
+            body: dst.graft_type(src, scheme.body, map, true),
+        }),
+    }
 }
 
 /// Infer types for `program` using a shared [`ScriptEnv`] (used to chain classic HTML `<script>` tags
-/// while keeping `<script type="module">` bindings isolated).
-pub(crate) fn infer_program_with_env<'a>(
+/// while keeping `<script type="module">` bindings isolated) and resolved module summaries.
+pub(crate) fn infer_program_with_env<'a, 'm>(
     program: &'a Program<'a>,
     scoping: &'a Scoping,
     base_offset: u32,
     env: &mut ScriptEnv,
     read_globals: bool,
     write_globals: bool,
+    module_imports: &'m HashMap<String, &'m ModuleSummary>,
 ) -> InferredSlice {
     let mut ctx = InferCtx {
         solver: &mut env.solver,
         globals: &mut env.globals,
         global_classes: &mut env.global_classes,
         class_meta: &mut env.class_meta,
+        module_imports,
         read_globals,
         write_globals,
         scoping,
@@ -126,6 +172,13 @@ pub(crate) fn infer_program_with_env<'a>(
         super_ctor_scheme: None,
         terminated: false,
         hover_types: Vec::new(),
+        exported_named: BTreeMap::new(),
+        exported_default: None,
+        cjs_named: BTreeMap::new(),
+        exported_classes: BTreeMap::new(),
+        default_class: None,
+        user_globals: BTreeMap::new(),
+        user_classes: BTreeMap::new(),
     };
 
     ctx.infer_statements(&program.body);
@@ -137,6 +190,7 @@ pub(super) struct InferCtx<'a, 'e> {
     pub(super) globals: &'e mut HashMap<String, BindingEntry>,
     pub(super) global_classes: &'e mut HashMap<String, ClassId>,
     pub(super) class_meta: &'e mut HashMap<ClassId, ClassMeta>,
+    pub(super) module_imports: &'e HashMap<String, &'e ModuleSummary>,
     pub(super) read_globals: bool,
     pub(super) write_globals: bool,
     pub(super) scoping: &'a Scoping,
@@ -168,6 +222,20 @@ pub(super) struct InferCtx<'a, 'e> {
     /// True once control flow in the current path has unconditionally returned or thrown.
     pub(super) terminated: bool,
     pub(super) hover_types: Vec<(Span, TypeId, Polarity)>,
+    /// ESM named exports collected during inference.
+    pub(super) exported_named: BTreeMap<String, BindingEntry>,
+    /// ESM `export default` or CJS `module.exports = ...` collected during inference.
+    pub(super) exported_default: Option<BindingEntry>,
+    /// CJS `exports.foo = ...` / `module.exports.foo = ...` collected during inference.
+    pub(super) cjs_named: BTreeMap<String, BindingEntry>,
+    /// Exported nominal classes (ESM named exports).
+    pub(super) exported_classes: BTreeMap<String, ClassId>,
+    /// Optional nominal class ID for default export.
+    pub(super) default_class: Option<ClassId>,
+    /// Top-level bindings declared by THIS file (for classic `<script src="...">` summaries).
+    pub(super) user_globals: BTreeMap<String, BindingEntry>,
+    /// Top-level classes declared by THIS file.
+    pub(super) user_classes: BTreeMap<String, ClassId>,
 }
 
 impl<'a, 'e> InferCtx<'a, 'e> {
@@ -175,12 +243,99 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.symbols.insert(sym_id, entry);
         self.declared_symbols.insert(sym_id, entry);
         self.symbol_levels.entry(sym_id).or_insert(self.level);
-        if self.write_globals
-            && self.scoping.symbol_scope_id(sym_id) == self.scoping.root_scope_id()
-        {
+        if self.scoping.symbol_scope_id(sym_id) == self.scoping.root_scope_id() {
             let name = self.scoping.symbol_name(sym_id).to_string();
-            self.globals.insert(name, entry);
+            self.user_globals.insert(name.clone(), entry);
+            if self.write_globals {
+                self.globals.insert(name, entry);
+            }
         }
+    }
+
+    /// Graft a nominal class and its constructor/prototype metadata from `summary` into `self`.
+    pub(super) fn graft_summary_class(
+        &mut self,
+        summary: &ModuleSummary,
+        src_cid: ClassId,
+        map: &mut GraftMap,
+    ) -> ClassId {
+        let mapped_cid = self.solver.graft_class(&summary.solver, src_cid, map);
+        if !self.class_meta.contains_key(&mapped_cid)
+            && let Some(meta) = summary.class_meta.get(&src_cid)
+        {
+            let ctor_body =
+                self.solver
+                    .graft_type(&summary.solver, meta.ctor_scheme.body, map, true);
+            let mut proto_fields = BTreeMap::new();
+            for (fk, &fv) in &meta.proto_fields {
+                proto_fields.insert(
+                    fk.clone(),
+                    self.solver.graft_type(&summary.solver, fv, map, true),
+                );
+            }
+            self.class_meta.insert(
+                mapped_cid,
+                ClassMeta {
+                    ctor_scheme: TypeScheme {
+                        level: meta.ctor_scheme.level,
+                        body: ctor_body,
+                    },
+                    proto_fields,
+                },
+            );
+        }
+        mapped_cid
+    }
+
+    /// Build a polymorphic or monomorphic `BindingEntry` representing a CommonJS `require(spec)`
+    /// module object from `summary`.
+    pub(super) fn graft_cjs_module_entry(
+        &mut self,
+        summary: &ModuleSummary,
+        map: &mut GraftMap,
+    ) -> (BindingEntry, Option<ClassId>) {
+        if let Some(def) = summary.default {
+            let grafted = graft_binding_entry(self.solver, &summary.solver, def, map);
+            let cls = summary
+                .default_class
+                .map(|cid| self.graft_summary_class(summary, cid, map));
+            return (grafted, cls);
+        }
+
+        let source_map = if !summary.cjs_named.is_empty() {
+            &summary.cjs_named
+        } else {
+            &summary.named
+        };
+
+        if source_map.is_empty() {
+            return (BindingEntry::Mono(self.solver.arena.dynamic()), None);
+        }
+
+        let mut fields = BTreeMap::new();
+        let mut has_poly = false;
+        for (k, &entry) in source_map {
+            let grafted = graft_binding_entry(self.solver, &summary.solver, entry, map);
+            match grafted {
+                BindingEntry::Mono(ty) => {
+                    fields.insert(k.clone(), ty);
+                }
+                BindingEntry::Poly(scheme) => {
+                    has_poly = true;
+                    fields.insert(k.clone(), scheme.body);
+                }
+            }
+        }
+        let obj = self.solver.arena.object(fields, false);
+        let entry = if has_poly {
+            BindingEntry::Poly(TypeScheme {
+                level: 0,
+                body: obj,
+            })
+        } else {
+            BindingEntry::Mono(obj)
+        };
+        (entry, None)
     }
 
     /// Mark an identifier expression's binding as escaped/aliased so subsequent property
@@ -290,11 +445,28 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         let type_conflicts = self.solver.conflicts().to_vec();
         let diagnostics = conflicts_to_diagnostics(&self.solver.arena, &type_conflicts);
 
+        let mut all_classes = self.user_classes;
+        for (k, v) in self.exported_classes {
+            all_classes.insert(k, v);
+        }
+
+        let summary = ModuleSummary::compact_from(
+            self.solver,
+            &self.exported_named,
+            self.exported_default,
+            &self.cjs_named,
+            &self.user_globals,
+            &all_classes,
+            self.default_class,
+            self.class_meta,
+        );
+
         InferredSlice {
             bindings,
             hover_entries,
             diagnostics,
             type_conflicts,
+            summary,
         }
     }
 }
@@ -354,5 +526,13 @@ pub(super) fn static_string_key(expr: &Expression<'_>) -> Option<String> {
     match expr {
         Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
         _ => None,
+    }
+}
+
+pub(super) fn module_export_name_str(name: &ModuleExportName<'_>) -> Option<String> {
+    match name {
+        ModuleExportName::IdentifierName(id) => Some(id.name.as_str().to_string()),
+        ModuleExportName::IdentifierReference(id) => Some(id.name.as_str().to_string()),
+        ModuleExportName::StringLiteral(s) => s.value.as_str().map(str::to_string),
     }
 }

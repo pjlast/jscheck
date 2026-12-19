@@ -12,7 +12,25 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::{Span, TypeArena, TypeData, TypeId, TypeScheme, VarId};
+use crate::{ClassId, Span, TypeArena, TypeData, TypeId, TypeScheme, VarId};
+
+/// Mapping state used when grafting a reachable type/constraint subgraph from one [`Solver`]
+/// into another (for compact cross-module export summaries and importing summaries).
+#[derive(Default, Debug)]
+pub struct GraftMap {
+    types: HashMap<TypeId, TypeId>,
+    vars: HashMap<VarId, VarId>,
+    var_tys: HashMap<VarId, TypeId>,
+    classes: HashMap<ClassId, ClassId>,
+    pending_deferred: Vec<usize>,
+    deferred_copied: HashSet<usize>,
+}
+
+impl GraftMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
 
 /// Polarity of a type position (positive = producer/output, negative = consumer/input).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
@@ -148,6 +166,285 @@ impl Solver {
 
     pub fn conflicts(&self) -> &[TypeConflict] {
         &self.conflicts
+    }
+
+    /// Graft a nominal [`ClassId`] (and its superclass chain) from `src` into `self`.
+    pub fn graft_class(&mut self, src: &Solver, class_id: ClassId, map: &mut GraftMap) -> ClassId {
+        if let Some(&existing) = map.classes.get(&class_id) {
+            return existing;
+        }
+        let def = src.arena.class_def(class_id).clone();
+        let mapped_parent = def.parent.map(|p| self.graft_class(src, p, map));
+        let new_id = self.arena.alloc_class(def.name, mapped_parent);
+        map.classes.insert(class_id, new_id);
+        new_id
+    }
+
+    /// Cycle-safely graft `ty` (and all reachable type variables, bounds, classes, and queued
+    /// deferred constraints) from `src` into `self`.
+    ///
+    /// Call [`Self::finish_graft`] after grafting all roots to attach reachable deferred
+    /// constraints without re-triggering source-file conflicts.
+    pub fn graft_type(
+        &mut self,
+        src: &Solver,
+        ty: TypeId,
+        map: &mut GraftMap,
+        clear_origins: bool,
+    ) -> TypeId {
+        if let Some(&existing) = map.types.get(&ty) {
+            return existing;
+        }
+
+        let mapped = match src.arena.get(ty) {
+            TypeData::Prim(p) => self.arena.prim(*p),
+            TypeData::Unknown => self.arena.unknown(),
+            TypeData::Dynamic => self.arena.dynamic(),
+            TypeData::Never => self.arena.never(),
+            TypeData::Error => self.arena.error(),
+            TypeData::LiteralStr(s) => self.arena.literal_str(s.clone()),
+            TypeData::Var(v) => {
+                if let Some(&existing_ty) = map.var_tys.get(v) {
+                    map.types.insert(ty, existing_ty);
+                    return existing_ty;
+                }
+                let src_var = src.arena.var(*v);
+                let origin = if clear_origins {
+                    Span::default()
+                } else {
+                    src_var.origin
+                };
+                let (new_var, new_ty) = self.arena.fresh_var(src_var.level, origin);
+                // Insert BEFORE recursing into bounds so cyclic type graphs always terminate.
+                map.vars.insert(*v, new_var);
+                map.var_tys.insert(*v, new_ty);
+                map.types.insert(ty, new_ty);
+
+                if let Some(watchers) = src.var_watchers.get(v) {
+                    for &idx in watchers {
+                        if !map.deferred_copied.contains(&idx) {
+                            map.pending_deferred.push(idx);
+                        }
+                    }
+                }
+
+                let src_lowers = src_var.lower_bounds.clone();
+                let src_origins = src_var.lower_origins.clone();
+                let src_uppers = src_var.upper_bounds.clone();
+
+                let mapped_lowers: Vec<TypeId> = src_lowers
+                    .into_iter()
+                    .map(|lb| self.graft_type(src, lb, map, clear_origins))
+                    .collect();
+                let mapped_origins: Vec<Span> = if clear_origins {
+                    vec![Span::default(); mapped_lowers.len()]
+                } else {
+                    src_origins
+                };
+                let mapped_uppers: Vec<TypeId> = src_uppers
+                    .into_iter()
+                    .map(|ub| self.graft_type(src, ub, map, clear_origins))
+                    .collect();
+
+                let dst_var = self.arena.var_mut(new_var);
+                dst_var.lower_bounds = mapped_lowers;
+                dst_var.lower_origins = mapped_origins;
+                dst_var.upper_bounds = mapped_uppers;
+                return new_ty;
+            }
+            TypeData::Array(elem) => {
+                let ne = self.graft_type(src, *elem, map, clear_origins);
+                self.arena.array(ne)
+            }
+            TypeData::Promise(inner) => {
+                let ni = self.graft_type(src, *inner, map, clear_origins);
+                self.arena.promise(ni)
+            }
+            TypeData::Object {
+                fields,
+                open,
+                class_id,
+            } => {
+                let mut new_fields = BTreeMap::new();
+                for (k, &v) in fields {
+                    let nv = self.graft_type(src, v, map, clear_origins);
+                    new_fields.insert(k.clone(), nv);
+                }
+                let mapped_class = class_id.map(|cid| self.graft_class(src, cid, map));
+                self.arena.alloc(TypeData::Object {
+                    fields: new_fields,
+                    open: *open,
+                    class_id: mapped_class,
+                })
+            }
+            TypeData::Func {
+                this_ty,
+                params,
+                rest,
+                ret,
+            } => {
+                let new_this = this_ty.map(|t| self.graft_type(src, t, map, clear_origins));
+                let new_params: Vec<TypeId> = params
+                    .iter()
+                    .map(|&p| self.graft_type(src, p, map, clear_origins))
+                    .collect();
+                let new_rest = rest.map(|r| self.graft_type(src, r, map, clear_origins));
+                let new_ret = self.graft_type(src, *ret, map, clear_origins);
+                self.arena.alloc(TypeData::Func {
+                    this_ty: new_this,
+                    params: new_params,
+                    rest: new_rest,
+                    ret: new_ret,
+                })
+            }
+            TypeData::Union(members) => {
+                let new_members: Vec<TypeId> = members
+                    .iter()
+                    .map(|&m| self.graft_type(src, m, map, clear_origins))
+                    .collect();
+                self.arena.union(new_members)
+            }
+            TypeData::Inter(members) => {
+                let new_members: Vec<TypeId> = members
+                    .iter()
+                    .map(|&m| self.graft_type(src, m, map, clear_origins))
+                    .collect();
+                self.arena.inter(new_members)
+            }
+        };
+
+        map.types.insert(ty, mapped);
+        mapped
+    }
+
+    /// Finish grafting by copying and registering all deferred constraints reachable from
+    /// grafted type variables (without firing them prematurely on already-solved source bounds).
+    pub fn finish_graft(&mut self, src: &Solver, map: &mut GraftMap, clear_origins: bool) {
+        while let Some(src_idx) = map.pending_deferred.pop() {
+            if !map.deferred_copied.insert(src_idx) {
+                continue;
+            }
+            let Some(c) = src.deferred.get(src_idx) else {
+                continue;
+            };
+            let map_span = |s: Span| if clear_origins { Span::default() } else { s };
+            let (mapped, watched): (DeferredConstraint, Vec<TypeId>) = match c {
+                DeferredConstraint::Add {
+                    lhs,
+                    rhs,
+                    out,
+                    span,
+                } => {
+                    let nl = self.graft_type(src, *lhs, map, clear_origins);
+                    let nr = self.graft_type(src, *rhs, map, clear_origins);
+                    let no = self.graft_type(src, *out, map, clear_origins);
+                    (
+                        DeferredConstraint::Add {
+                            lhs: nl,
+                            rhs: nr,
+                            out: no,
+                            span: map_span(*span),
+                        },
+                        vec![nl, nr],
+                    )
+                }
+                DeferredConstraint::GetProp {
+                    base,
+                    key,
+                    out,
+                    span,
+                } => {
+                    let nb = self.graft_type(src, *base, map, clear_origins);
+                    let nk = self.graft_type(src, *key, map, clear_origins);
+                    let no = self.graft_type(src, *out, map, clear_origins);
+                    (
+                        DeferredConstraint::GetProp {
+                            base: nb,
+                            key: nk,
+                            out: no,
+                            span: map_span(*span),
+                        },
+                        vec![nb, nk],
+                    )
+                }
+                DeferredConstraint::CorrelatedCall {
+                    table,
+                    source,
+                    key_prop,
+                    val_prop,
+                    out,
+                    span,
+                } => {
+                    let nt = self.graft_type(src, *table, map, clear_origins);
+                    let ns = self.graft_type(src, *source, map, clear_origins);
+                    let no = self.graft_type(src, *out, map, clear_origins);
+                    (
+                        DeferredConstraint::CorrelatedCall {
+                            table: nt,
+                            source: ns,
+                            key_prop: key_prop.clone(),
+                            val_prop: val_prop.clone(),
+                            out: no,
+                            span: map_span(*span),
+                        },
+                        vec![nt, ns],
+                    )
+                }
+                DeferredConstraint::WriteProp {
+                    base,
+                    prop,
+                    value,
+                    span,
+                } => {
+                    let nb = self.graft_type(src, *base, map, clear_origins);
+                    let nv = self.graft_type(src, *value, map, clear_origins);
+                    (
+                        DeferredConstraint::WriteProp {
+                            base: nb,
+                            prop: prop.clone(),
+                            value: nv,
+                            span: map_span(*span),
+                        },
+                        vec![nb],
+                    )
+                }
+                DeferredConstraint::ArrayPush { array, elem, span } => {
+                    let na = self.graft_type(src, *array, map, clear_origins);
+                    let ne = self.graft_type(src, *elem, map, clear_origins);
+                    (
+                        DeferredConstraint::ArrayPush {
+                            array: na,
+                            elem: ne,
+                            span: map_span(*span),
+                        },
+                        vec![na],
+                    )
+                }
+                DeferredConstraint::GuardFilter {
+                    src: gsrc,
+                    guard,
+                    out,
+                    span,
+                } => {
+                    let ns = self.graft_type(src, *gsrc, map, clear_origins);
+                    let no = self.graft_type(src, *out, map, clear_origins);
+                    (
+                        DeferredConstraint::GuardFilter {
+                            src: ns,
+                            guard: guard.clone(),
+                            out: no,
+                            span: map_span(*span),
+                        },
+                        vec![ns],
+                    )
+                }
+            };
+            let new_idx = self.deferred.len();
+            self.deferred.push(mapped);
+            for w in watched {
+                self.watch_vars_in(w, new_idx);
+            }
+        }
     }
 
     /// Register a deferred JavaScript `+` constraint `lhs + rhs -> out` and immediately
@@ -1840,5 +2137,55 @@ mod tests {
         for &lb in &solver.arena.var(outer_v).lower_bounds {
             assert_eq!(solver.arena.type_level(lb), 0);
         }
+    }
+
+    #[test]
+    fn grafts_polymorphic_and_deferred_subgraph_losslessly_into_fresh_solver() {
+        let mut src = Solver::new();
+        let span = Span::new(5, 10);
+
+        // Polymorphic `add(a, b) = a + b` with deferred `Add` constraint.
+        let (_, a) = src.arena.fresh_var(1, span);
+        let (_, b) = src.arena.fresh_var(1, span);
+        let (_, out) = src.arena.fresh_var(1, span);
+        src.add_deferred_add(a, b, out, span);
+        let add_fn = src.arena.func(vec![a, b], out);
+
+        // Cyclic self-referential variable to verify cycle safety during grafting.
+        let (_, cyc) = src.arena.fresh_var(1, span);
+        let cyc_arr = src.arena.array(cyc);
+        src.constrain(cyc_arr, cyc, span);
+
+        // Graft both into a clean destination solver (clearing cross-file origins).
+        let mut dst = Solver::new();
+        let mut map = GraftMap::new();
+        let dst_add = dst.graft_type(&src, add_fn, &mut map, true);
+        let dst_cyc = dst.graft_type(&src, cyc, &mut map, true);
+        dst.finish_graft(&src, &mut map, true);
+
+        // Verify `dst_add` instantiates independently for numbers and strings!
+        let scheme = TypeScheme {
+            level: 0,
+            body: dst_add,
+        };
+        let inst1 = dst.instantiate(scheme, 0);
+        let (_, r1) = dst.arena.fresh_var(0, Span::default());
+        let call1 = dst
+            .arena
+            .func(vec![dst.arena.number(), dst.arena.number()], r1);
+        dst.constrain(inst1, call1, Span::default());
+        assert_eq!(crate::format_type(&dst.arena, r1), "number");
+
+        let inst2 = dst.instantiate(scheme, 0);
+        let (_, r2) = dst.arena.fresh_var(0, Span::default());
+        let call2 = dst
+            .arena
+            .func(vec![dst.arena.string(), dst.arena.number()], r2);
+        dst.constrain(inst2, call2, Span::default());
+        assert_eq!(crate::format_type(&dst.arena, r2), "string");
+
+        // Cyclic type renders cleanly without hanging.
+        let rendered_cyc = crate::format_type(&dst.arena, dst_cyc);
+        assert!(!rendered_cyc.is_empty());
     }
 }

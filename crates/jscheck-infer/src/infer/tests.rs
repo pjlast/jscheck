@@ -1139,3 +1139,230 @@ fn infers_polymorphic_functions_inside_html_script_tags() {
 "#,
     );
 }
+
+#[test]
+fn preserves_polymorphism_classes_and_reexports_across_esm_and_cjs_summaries() {
+    use std::collections::HashMap;
+
+    // 1. Analyze `utils.js` (ESM exports: polymorphic `wrap`, `mapValues`, class `Box`, default fn)
+    let utils_src = r#"
+export function wrap(x) {
+  return [x];
+}
+
+export function mapValues(list, fn) {
+  return list.map(fn);
+}
+
+export class Box {
+  constructor(v) {
+    this.value = v;
+  }
+  get() {
+    return this.value;
+  }
+}
+
+export default function add(a, b) {
+  return a + b;
+}
+"#;
+    let empty = HashMap::new();
+    let (utils_res, utils_summary) =
+        crate::analyze_module_with_imports(utils_src, "utils.js", &empty, false);
+    assert!(utils_res.diagnostics.is_empty());
+    assert!(utils_summary.has_default_export());
+    assert_eq!(
+        utils_summary.named_export_names(),
+        vec!["Box", "mapValues", "wrap"]
+    );
+
+    // 2. Analyze `main.js` importing from `./utils.js` — polymorphism MUST stay isolated!
+    let main_src = r#"
+import add, { wrap, mapValues, Box } from "./utils.js";
+import * as utils from "./utils.js";
+
+const strs = wrap("hi");
+const nums = wrap(42);
+const lengths = mapValues(["a", "bb"], (s) => s.length);
+const sumNum = add(1, 2);
+const sumStr = add("a", 2);
+const nsWrap = utils.wrap(true);
+const b = new Box(99);
+const bv = b.get();
+const isBox = b instanceof Box;
+"#;
+    assert_eq!(
+        crate::extract_js_specifiers(main_src, "main.js"),
+        vec!["./utils.js"]
+    );
+    let mut imports = HashMap::new();
+    imports.insert("./utils.js".to_string(), &utils_summary);
+    let (main_res, _) = crate::analyze_module_with_imports(main_src, "main.js", &imports, false);
+    assert!(
+        main_res.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        main_res.diagnostics
+    );
+
+    let ty_of = |name: &str| {
+        main_res
+            .bindings
+            .iter()
+            .find(|b| b.name == name)
+            .map(|b| b.inferred_type.as_str())
+            .unwrap_or("<missing>")
+    };
+    assert_eq!(ty_of("strs"), "string[]");
+    assert_eq!(ty_of("nums"), "number[]");
+    assert_eq!(ty_of("lengths"), "number[]");
+    assert_eq!(ty_of("sumNum"), "number");
+    assert_eq!(ty_of("sumStr"), "string");
+    assert_eq!(ty_of("nsWrap"), "boolean[]");
+    assert_eq!(ty_of("bv"), "number");
+    assert_eq!(ty_of("isBox"), "boolean");
+
+    // 3. CommonJS `exports.wrap` / `module.exports` + `require`
+    let cjs_lib = r#"
+function wrap(x) {
+  return [x];
+}
+exports.wrap = wrap;
+exports.answer = 42;
+"#;
+    let (cjs_lib_res, cjs_summary) =
+        crate::analyze_module_with_imports(cjs_lib, "lib.cjs", &empty, false);
+    assert!(cjs_lib_res.diagnostics.is_empty());
+
+    let cjs_consumer = r#"
+const { wrap, answer } = require("./lib.cjs");
+const s = wrap("ok");
+const n = wrap(1);
+const a = answer;
+const ext = require("unmodeled-pkg");
+"#;
+    assert_eq!(
+        crate::extract_js_specifiers(cjs_consumer, "app.cjs"),
+        vec!["./lib.cjs", "unmodeled-pkg"]
+    );
+    let mut cjs_imports = HashMap::new();
+    cjs_imports.insert("./lib.cjs".to_string(), &cjs_summary);
+    let (cjs_res, _) =
+        crate::analyze_module_with_imports(cjs_consumer, "app.cjs", &cjs_imports, false);
+    assert!(cjs_res.diagnostics.is_empty());
+    let cjs_ty = |name: &str| {
+        cjs_res
+            .bindings
+            .iter()
+            .find(|b| b.name == name)
+            .map(|b| b.inferred_type.as_str())
+            .unwrap_or("<missing>")
+    };
+    assert_eq!(cjs_ty("s"), "string[]");
+    assert_eq!(cjs_ty("n"), "number[]");
+    assert_eq!(cjs_ty("a"), "number");
+    assert_eq!(cjs_ty("ext"), "Dynamic");
+
+    // 4. Summary fingerprint stability: internal refactor preserves fingerprint; export change mutates it.
+    let utils_refactored = r#"
+export function wrap(x) {
+  const internalTmp = x;
+  return [internalTmp];
+}
+
+export function mapValues(list, fn) {
+  return list.map(fn);
+}
+
+export class Box {
+  constructor(v) {
+    this.value = v;
+  }
+  get() {
+    return this.value;
+  }
+}
+
+export default function add(a, b) {
+  return a + b;
+}
+"#;
+    let (_, refactored_summary) =
+        crate::analyze_module_with_imports(utils_refactored, "utils.js", &empty, false);
+    assert_eq!(utils_summary.fingerprint, refactored_summary.fingerprint);
+
+    let utils_changed = format!("{utils_refactored}\nexport const version = \"2.0\";\n");
+    let (_, changed_summary) =
+        crate::analyze_module_with_imports(&utils_changed, "utils.js", &empty, false);
+    assert_ne!(utils_summary.fingerprint, changed_summary.fingerprint);
+}
+
+#[test]
+fn injects_external_html_classic_scripts_in_document_order_and_supports_module_imports() {
+    use std::collections::HashMap;
+
+    let empty = HashMap::new();
+    let (_, helper_summary) = crate::analyze_module_with_imports(
+        r#"
+function wrap(x) {
+  return [x];
+}
+const APP_NAME = "demo";
+"#,
+        "helpers.js",
+        &empty,
+        true,
+    );
+    let (_, mod_summary) = crate::analyze_module_with_imports(
+        r#"
+export function double(n) {
+  return n + n;
+}
+"#,
+        "math.mjs",
+        &empty,
+        true,
+    );
+
+    let html = r#"<!doctype html>
+<html>
+  <head>
+    <script src="https://cdn.example.com/lib.js"></script>
+    <script src="./helpers.js"></script>
+  </head>
+  <body>
+    <script>
+      const items = wrap("hello");
+      const title = APP_NAME;
+    </script>
+    <script type="module">
+      import { double } from "./math.mjs";
+      const doubled = double(21);
+      const fromClassic = wrap(10);
+    </script>
+  </body>
+</html>"#;
+
+    let mut ext = HashMap::new();
+    ext.insert("./helpers.js".to_string(), &helper_summary);
+    let mut mods = HashMap::new();
+    mods.insert("./math.mjs".to_string(), &mod_summary);
+
+    let res = crate::analyze_html_with_deps(html, &ext, &mods);
+    assert!(
+        res.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        res.diagnostics
+    );
+    let ty_of = |name: &str| {
+        res.bindings
+            .iter()
+            .find(|b| b.name == name)
+            .map(|b| b.inferred_type.as_str())
+            .unwrap_or("<missing>")
+    };
+    assert_eq!(ty_of("items"), "string[]");
+    assert_eq!(ty_of("title"), "string");
+    assert_eq!(ty_of("doubled"), "number");
+    assert_eq!(ty_of("fromClassic"), "number[]");
+}
