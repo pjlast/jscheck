@@ -10,7 +10,7 @@ mod arena;
 mod pretty;
 mod solver;
 
-pub use arena::{Prim, TypeArena, TypeData, TypeScheme, VarState};
+pub use arena::{ClassDef, ClassId, Prim, TypeArena, TypeData, TypeScheme, VarState};
 pub use pretty::{format_type, format_type_with_polarity};
 pub use solver::{ConflictReason, DeferredConstraint, Polarity, Solver, TypeConflict};
 

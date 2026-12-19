@@ -611,6 +611,7 @@ impl Solver {
                 TypeData::Object {
                     fields: lhs_fields,
                     open: lhs_open,
+                    ..
                 },
                 TypeData::Object {
                     fields: rhs_fields, ..
@@ -847,7 +848,11 @@ impl Solver {
                     self.arena.array(new_elem)
                 }
             }
-            TypeData::Object { fields, open } => {
+            TypeData::Object {
+                fields,
+                open,
+                class_id,
+            } => {
                 let mut changed = false;
                 let mut new_fields = BTreeMap::new();
                 for (k, v) in fields {
@@ -858,7 +863,11 @@ impl Solver {
                     new_fields.insert(k, nv);
                 }
                 if changed {
-                    self.arena.object(new_fields, open)
+                    self.arena.alloc(TypeData::Object {
+                        fields: new_fields,
+                        open,
+                        class_id,
+                    })
                 } else {
                     ty
                 }
@@ -996,12 +1005,20 @@ impl Solver {
                 let new_elem = self.extrude(elem, pol, target_level, cache);
                 self.arena.array(new_elem)
             }
-            TypeData::Object { fields, open } => {
+            TypeData::Object {
+                fields,
+                open,
+                class_id,
+            } => {
                 let new_fields = fields
                     .into_iter()
                     .map(|(k, v)| (k, self.extrude(v, pol, target_level, cache)))
                     .collect();
-                self.arena.object(new_fields, open)
+                self.arena.alloc(TypeData::Object {
+                    fields: new_fields,
+                    open,
+                    class_id,
+                })
             }
             TypeData::Func {
                 this_ty,

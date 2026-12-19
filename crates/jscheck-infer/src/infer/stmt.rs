@@ -2,17 +2,18 @@
 
 use std::collections::HashMap;
 
-use jscheck_types::{Polarity, Span, TypeData, TypeId, TypeScheme};
+use jscheck_types::{ClassId, Polarity, Span, TypeData, TypeId, TypeScheme};
 use oxc_ast::ast::{
-    AssignmentTarget, Declaration, DoWhileStatement, ForInStatement, ForOfStatement, ForStatement,
-    ForStatementInit, ForStatementLeft, Function, IfStatement, Statement, SwitchStatement,
-    TryStatement, VariableDeclaration, WhileStatement,
+    AssignmentTarget, Class, ClassElement, Declaration, DoWhileStatement, Expression,
+    ForInStatement, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft, Function,
+    IfStatement, MethodDefinitionKind, Statement, SwitchStatement, TryStatement,
+    VariableDeclaration, WhileStatement,
 };
 use oxc_semantic::SymbolId;
 
 use crate::narrow::{NarrowFact, extract_facts, narrow_type};
 
-use super::{BindingEntry, InferCtx};
+use super::{BindingEntry, ClassMeta, InferCtx, static_property_key};
 
 impl<'a, 'e> InferCtx<'a, 'e> {
     pub(super) fn infer_statements(&mut self, stmts: &'a [Statement<'a>]) {
@@ -97,6 +98,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
     pub(super) fn infer_statement(&mut self, stmt: &'a Statement<'a>) {
         match stmt {
             Statement::VariableDeclaration(decl) => self.infer_variable_declaration(decl),
+            Statement::ClassDeclaration(class) => {
+                self.infer_class(class.as_ref());
+            }
             Statement::ExpressionStatement(expr_stmt) => {
                 self.infer_expression(&expr_stmt.expression);
             }
@@ -181,7 +185,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             let sym = fact.symbol();
             if let Some(&entry) = self.symbols.get(&sym) {
                 let current_ty = self.resolve_entry(entry);
-                let narrowed = narrow_type(self.solver, current_ty, fact);
+                let narrowed = narrow_type(self.solver, current_ty, fact, &self.class_ids);
                 if narrowed != current_ty {
                     self.symbols.insert(sym, BindingEntry::Mono(narrowed));
                 }
@@ -396,7 +400,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.solver.arena.union(elem_types)
     }
 
-    fn collect_iterable_leaves(
+    pub(super) fn collect_iterable_leaves(
         &self,
         ty: TypeId,
         out: &mut Vec<TypeId>,
@@ -528,9 +532,177 @@ impl<'a, 'e> InferCtx<'a, 'e> {
     }
 
     fn infer_declaration(&mut self, decl: &'a Declaration<'a>) {
-        if let Declaration::VariableDeclaration(var_decl) = decl {
-            self.infer_variable_declaration(var_decl);
+        match decl {
+            Declaration::VariableDeclaration(var_decl) => self.infer_variable_declaration(var_decl),
+            Declaration::ClassDeclaration(class) => {
+                self.infer_class(class.as_ref());
+            }
+            _ => {}
         }
+    }
+
+    pub(super) fn infer_class(&mut self, class: &'a Class<'a>) -> TypeId {
+        let class_name = class
+            .id
+            .as_ref()
+            .map(|id| id.name.as_str().to_string())
+            .unwrap_or_else(|| "<anonymous class>".to_string());
+
+        let parent_cid =
+            self.resolve_super_class_id(class.heritage.as_ref().map(|h| &h.expression));
+        let class_id = self
+            .solver
+            .arena
+            .alloc_class(class_name.clone(), parent_cid);
+
+        if let Some(id) = &class.id
+            && let Some(sym_id) = id.symbol_id.get()
+        {
+            self.class_ids.insert(sym_id, class_id);
+            if self.write_globals
+                && self.scoping.symbol_scope_id(sym_id) == self.scoping.root_scope_id()
+            {
+                self.global_classes.insert(class_name, class_id);
+            }
+        }
+
+        let parent_meta = parent_cid.and_then(|cid| self.class_meta.get(&cid).cloned());
+        let mut proto_fields = parent_meta
+            .as_ref()
+            .map(|m| m.proto_fields.clone())
+            .unwrap_or_default();
+
+        let outer_level = self.level;
+        self.level += 1;
+
+        let mut ctor_method = None;
+        for elem in &class.body.body {
+            match elem {
+                ClassElement::PropertyDefinition(prop) if !prop.r#static => {
+                    if let Some(key_name) = static_property_key(&prop.key) {
+                        let prop_span = self.shift_raw_span(prop.span);
+                        let val_ty = prop
+                            .value
+                            .as_ref()
+                            .map(|v| self.infer_expression(v))
+                            .unwrap_or_else(|| self.solver.arena.undefined());
+                        let (_, cell_ty) = self.solver.arena.fresh_var(self.level, prop_span);
+                        self.solver.constrain(val_ty, cell_ty, prop_span);
+                        proto_fields.insert(key_name, cell_ty);
+                    }
+                }
+                ClassElement::MethodDefinition(method) if !method.r#static => match method.kind {
+                    MethodDefinitionKind::Constructor => {
+                        ctor_method = Some(method.as_ref());
+                    }
+                    MethodDefinitionKind::Method
+                    | MethodDefinitionKind::Get
+                    | MethodDefinitionKind::Set => {
+                        if let Some(key_name) = static_property_key(&method.key) {
+                            let fn_ty = self.infer_function_parts(
+                                &method.value.params,
+                                method.value.body.as_deref(),
+                            );
+                            proto_fields.insert(key_name, fn_ty);
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+
+        // Infer constructor body (if present) collecting `this.prop = ...` and `super(...)`.
+        let prev_ctor_fields = self.ctor_this_fields.replace(proto_fields.clone());
+        let prev_super_ctor = std::mem::replace(
+            &mut self.super_ctor_scheme,
+            parent_meta.as_ref().map(|m| m.ctor_scheme),
+        );
+
+        let (ctor_params, ctor_rest) = if let Some(ctor) = ctor_method {
+            let (params, rest) = self.bind_parameters(&ctor.value.params);
+            let ctor_span = self.shift_raw_span(ctor.span);
+            let (_, this_var) = self.solver.arena.fresh_var(self.level, ctor_span);
+            self.this_stack.push(this_var);
+            let prev_terminated = self.terminated;
+            self.terminated = false;
+            if let Some(body) = ctor.value.body.as_deref() {
+                self.infer_statements(&body.statements);
+            }
+            self.terminated = prev_terminated;
+            self.this_stack.pop();
+            (params, rest)
+        } else if let Some(parent) = &parent_meta {
+            // Default subclass constructor forwards to parent constructor.
+            let parent_inst = self.solver.instantiate(parent.ctor_scheme, self.level);
+            if let TypeData::Func {
+                params, rest, ret, ..
+            } = self.solver.arena.get(parent_inst).clone()
+            {
+                if let TypeData::Object { fields, .. } = self.solver.arena.get(ret).clone()
+                    && let Some(ctor_fields) = self.ctor_this_fields.as_mut()
+                {
+                    for (k, v) in fields {
+                        ctor_fields.entry(k).or_insert(v);
+                    }
+                }
+                (params, rest)
+            } else {
+                (Vec::new(), None)
+            }
+        } else {
+            (Vec::new(), None)
+        };
+
+        let instance_fields = self.ctor_this_fields.take().unwrap_or_default();
+        self.ctor_this_fields = prev_ctor_fields;
+        self.super_ctor_scheme = prev_super_ctor;
+
+        let instance_ty = self
+            .solver
+            .arena
+            .class_instance(instance_fields.clone(), class_id);
+        let ctor_fn = self
+            .solver
+            .arena
+            .func_full(None, ctor_params, ctor_rest, instance_ty);
+        self.level = outer_level;
+
+        let ctor_scheme = TypeScheme {
+            level: outer_level,
+            body: ctor_fn,
+        };
+        self.class_meta.insert(
+            class_id,
+            ClassMeta {
+                ctor_scheme,
+                proto_fields,
+            },
+        );
+
+        if let Some(id) = &class.id
+            && let Some(sym_id) = id.symbol_id.get()
+        {
+            self.record_symbol(sym_id, BindingEntry::Poly(ctor_scheme));
+            self.hover_types
+                .push((self.shift_raw_span(id.span), ctor_fn, Polarity::Positive));
+        }
+
+        ctor_fn
+    }
+
+    fn resolve_super_class_id(&self, super_class: Option<&Expression<'_>>) -> Option<ClassId> {
+        let Expression::Identifier(ident) = super_class? else {
+            return None;
+        };
+        if let Some(sym_id) = self.scoping.get_reference(ident.reference_id()).symbol_id()
+            && let Some(&cid) = self.class_ids.get(&sym_id)
+        {
+            return Some(cid);
+        }
+        if self.read_globals {
+            return self.global_classes.get(ident.name.as_str()).copied();
+        }
+        None
     }
 
     fn infer_variable_declaration(&mut self, decl: &'a VariableDeclaration<'a>) {

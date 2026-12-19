@@ -91,7 +91,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 }
                 if let Some(rest) = &obj_pat.rest {
                     let rest_ty = match self.solver.arena.get(val_ty).clone() {
-                        TypeData::Object { mut fields, open } => {
+                        TypeData::Object {
+                            mut fields, open, ..
+                        } => {
                             for k in &seen_keys {
                                 fields.remove(k);
                             }

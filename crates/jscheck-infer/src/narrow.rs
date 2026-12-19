@@ -4,9 +4,9 @@
 //! truthiness (`if (x)` / `if (!x)`), compound `&&`/`||` guards (via De Morgan's law),
 //! `"prop" in obj`, and `Array.isArray(x)`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use jscheck_types::{Prim, Solver, TypeData, TypeId};
+use jscheck_types::{ClassId, Prim, Solver, TypeData, TypeId};
 use oxc_ast::ast::{BinaryOperator, Expression, LogicalOperator, UnaryOperator};
 use oxc_semantic::{Scoping, SymbolId};
 
@@ -46,6 +46,11 @@ pub(crate) enum NarrowFact {
         value: String,
         positive: bool,
     },
+    InstanceOf {
+        sym: SymbolId,
+        class_sym: SymbolId,
+        positive: bool,
+    },
 }
 
 impl NarrowFact {
@@ -57,7 +62,8 @@ impl NarrowFact {
             | Self::Truthy { sym, .. }
             | Self::HasProp { sym, .. }
             | Self::IsArray { sym, .. }
-            | Self::PropEqualsStr { sym, .. } => *sym,
+            | Self::PropEqualsStr { sym, .. }
+            | Self::InstanceOf { sym, .. } => *sym,
         }
     }
 }
@@ -162,6 +168,18 @@ fn extract_facts_into(
                         out.push(NarrowFact::HasProp {
                             sym,
                             prop,
+                            positive: truthy,
+                        });
+                    }
+                }
+                BinaryOperator::Instanceof => {
+                    if let (Some(sym), Some(class_sym)) = (
+                        ident_symbol(&bin.left, scoping),
+                        ident_symbol(&bin.right, scoping),
+                    ) {
+                        out.push(NarrowFact::InstanceOf {
+                            sym,
+                            class_sym,
                             positive: truthy,
                         });
                     }
@@ -275,7 +293,12 @@ fn string_literal_value(expr: &Expression<'_>) -> Option<String> {
 }
 
 /// Refine `ty` according to a single [`NarrowFact`], returning the narrowed [`TypeId`].
-pub(crate) fn narrow_type(solver: &mut Solver, ty: TypeId, fact: &NarrowFact) -> TypeId {
+pub(crate) fn narrow_type(
+    solver: &mut Solver,
+    ty: TypeId,
+    fact: &NarrowFact,
+    class_ids: &HashMap<SymbolId, ClassId>,
+) -> TypeId {
     let mut leaves = Vec::new();
     let mut visited = Vec::new();
     let has_unconstrained = collect_narrowable_leaves(solver, ty, &mut leaves, &mut visited);
@@ -292,7 +315,7 @@ pub(crate) fn narrow_type(solver: &mut Solver, ty: TypeId, fact: &NarrowFact) ->
 
     let kept: Vec<TypeId> = leaves
         .into_iter()
-        .filter(|&leaf| leaf_matches_fact(solver, leaf, fact))
+        .filter(|&leaf| leaf_matches_fact(solver, leaf, fact, class_ids))
         .collect();
 
     if kept.is_empty() && has_unconstrained {
@@ -391,7 +414,12 @@ fn narrow_unconstrained(solver: &mut Solver, orig: TypeId, fact: &NarrowFact) ->
     }
 }
 
-fn leaf_matches_fact(solver: &Solver, leaf: TypeId, fact: &NarrowFact) -> bool {
+fn leaf_matches_fact(
+    solver: &Solver,
+    leaf: TypeId,
+    fact: &NarrowFact,
+    class_ids: &HashMap<SymbolId, ClassId>,
+) -> bool {
     let data = solver.arena.get(leaf);
     match fact {
         NarrowFact::Typeof { tag, positive, .. } => {
@@ -440,7 +468,7 @@ fn leaf_matches_fact(solver: &Solver, leaf: TypeId, fact: &NarrowFact) -> bool {
             }
         }
         NarrowFact::HasProp { prop, positive, .. } => match data {
-            TypeData::Object { fields, open } => {
+            TypeData::Object { fields, open, .. } => {
                 if fields.contains_key(prop) {
                     *positive
                 } else if *open {
@@ -461,7 +489,7 @@ fn leaf_matches_fact(solver: &Solver, leaf: TypeId, fact: &NarrowFact) -> bool {
             positive,
             ..
         } => match data {
-            TypeData::Object { fields, open } => match fields.get(prop) {
+            TypeData::Object { fields, open, .. } => match fields.get(prop) {
                 Some(&field_ty) => {
                     let mut leaves = Vec::new();
                     let mut visited = Vec::new();
@@ -498,5 +526,22 @@ fn leaf_matches_fact(solver: &Solver, leaf: TypeId, fact: &NarrowFact) -> bool {
             },
             _ => !*positive,
         },
+        NarrowFact::InstanceOf {
+            class_sym,
+            positive,
+            ..
+        } => {
+            let Some(&target_cid) = class_ids.get(class_sym) else {
+                return true;
+            };
+            let is_inst = match data {
+                TypeData::Object {
+                    class_id: Some(cid),
+                    ..
+                } => solver.arena.is_subclass(*cid, target_cid),
+                _ => false,
+            };
+            if *positive { is_inst } else { !is_inst }
+        }
     }
 }

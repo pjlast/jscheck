@@ -7,8 +7,8 @@ use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression,
     AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator,
     CallExpression, ConditionalExpression, Expression, FormalParameters, FunctionBody,
-    LogicalExpression, LogicalOperator, ObjectExpression, ObjectPropertyKind, UnaryExpression,
-    UnaryOperator,
+    LogicalExpression, LogicalOperator, NewExpression, ObjectExpression, ObjectPropertyKind,
+    UnaryExpression, UnaryOperator,
 };
 
 use crate::narrow::extract_facts;
@@ -59,13 +59,24 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             Expression::ArrayExpression(arr) => self.infer_array_expression(arr, span),
             Expression::ObjectExpression(obj) => self.infer_object_expression(obj),
             Expression::StaticMemberExpression(member) => {
-                let obj_ty = self.infer_expression(&member.object);
-                let prop_name = member.property.name.as_str().to_string();
-                let prop_span = self.shift_raw_span(member.property.span);
-                let prop_ty = self.constrain_property_read(obj_ty, prop_name, span);
-                self.hover_types
-                    .push((prop_span, prop_ty, Polarity::Positive));
-                prop_ty
+                // Inside a class constructor, reading `this.prop` reads directly from `ctor_this_fields`.
+                if matches!(member.object, Expression::ThisExpression(_))
+                    && let Some(ctor_fields) = &self.ctor_this_fields
+                    && let Some(&field_ty) = ctor_fields.get(member.property.name.as_str())
+                {
+                    let prop_span = self.shift_raw_span(member.property.span);
+                    self.hover_types
+                        .push((prop_span, field_ty, Polarity::Positive));
+                    field_ty
+                } else {
+                    let obj_ty = self.infer_expression(&member.object);
+                    let prop_name = member.property.name.as_str().to_string();
+                    let prop_span = self.shift_raw_span(member.property.span);
+                    let prop_ty = self.constrain_property_read(obj_ty, prop_name, span);
+                    self.hover_types
+                        .push((prop_span, prop_ty, Polarity::Positive));
+                    prop_ty
+                }
             }
             Expression::ComputedMemberExpression(member) => {
                 let obj_ty = self.infer_expression(&member.object);
@@ -111,7 +122,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 fn_ty
             }
             Expression::ArrowFunctionExpression(arrow) => self.infer_arrow_function(arrow),
+            Expression::ClassExpression(class) => self.infer_class(class.as_ref()),
             Expression::CallExpression(call) => self.infer_call_expression(call, span),
+            Expression::NewExpression(new_expr) => self.infer_new_expression(new_expr, span),
             Expression::BinaryExpression(bin) => self.infer_binary_expression(bin, span),
             Expression::UnaryExpression(unary) => self.infer_unary_expression(unary),
             Expression::LogicalExpression(logical) => self.infer_logical_expression(logical, span),
@@ -213,6 +226,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
     }
 
     fn infer_call_expression(&mut self, call: &'a CallExpression<'a>, span: Span) -> TypeId {
+        // Handle `super(...)` inside a subclass constructor.
+        if matches!(call.callee, Expression::Super(_)) {
+            return self.infer_super_call(call, span);
+        }
+
         // Detect correlated union dispatch: `table[src.key](src.val)`.
         if let Some(ret_ty) = self.try_infer_correlated_dispatch(call, span) {
             return ret_ty;
@@ -344,6 +362,83 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             .func_full(Some(this_arg), arg_tys, None, ret_ty);
         self.solver.constrain(fn_ty, call_expect, span);
         Some(ret_ty)
+    }
+
+    fn infer_new_expression(&mut self, new_expr: &'a NewExpression<'a>, span: Span) -> TypeId {
+        let callee_ty = self.infer_expression(&new_expr.callee);
+        let mut arg_tys = Vec::with_capacity(new_expr.arguments.len());
+        let mut spread_elem: Option<TypeId> = None;
+        for arg in &new_expr.arguments {
+            match arg {
+                Argument::SpreadElement(spread) => {
+                    let spread_span = self.shift_raw_span(spread.span);
+                    self.mark_expr_escaped(&spread.argument);
+                    let spread_ty = self.infer_expression(&spread.argument);
+                    let elem_ty = match spread_elem {
+                        Some(existing) => existing,
+                        None => {
+                            let (_, fresh) = self.solver.arena.fresh_var(self.level, spread_span);
+                            spread_elem = Some(fresh);
+                            fresh
+                        }
+                    };
+                    let req_arr = self.solver.arena.array(elem_ty);
+                    self.solver.constrain(spread_ty, req_arr, spread_span);
+                }
+                _ => {
+                    if let Some(expr) = arg.as_expression() {
+                        self.mark_expr_escaped(expr);
+                        let expr_ty = self.infer_expression(expr);
+                        if let Some(elem_ty) = spread_elem {
+                            self.solver.constrain(expr_ty, elem_ty, self.span_of(expr));
+                        } else {
+                            arg_tys.push(expr_ty);
+                        }
+                    } else if spread_elem.is_none() {
+                        arg_tys.push(self.solver.arena.unknown());
+                    }
+                }
+            }
+        }
+
+        let (_, ret_ty) = self.solver.arena.fresh_var(self.level, span);
+        let call_expect = self
+            .solver
+            .arena
+            .func_full(None, arg_tys, spread_elem, ret_ty);
+        self.solver.constrain(callee_ty, call_expect, span);
+        ret_ty
+    }
+
+    fn infer_super_call(&mut self, call: &'a CallExpression<'a>, span: Span) -> TypeId {
+        let mut arg_tys = Vec::with_capacity(call.arguments.len());
+        for arg in &call.arguments {
+            if let Some(expr) = arg.as_expression() {
+                arg_tys.push(self.infer_expression(expr));
+            }
+        }
+        let Some(super_scheme) = self.super_ctor_scheme else {
+            return self.solver.arena.unknown();
+        };
+        let parent_ctor = self.solver.instantiate(super_scheme, self.level);
+        let (_, ret_ty) = self.solver.arena.fresh_var(self.level, span);
+        let call_expect = self.solver.arena.func_full(None, arg_tys, None, ret_ty);
+        self.solver.constrain(parent_ctor, call_expect, span);
+
+        // Merge fields initialized by parent constructor into current subclass `ctor_this_fields`.
+        let mut parent_objs = Vec::new();
+        let mut visited = Vec::new();
+        self.collect_iterable_leaves(ret_ty, &mut parent_objs, &mut visited);
+        for obj in parent_objs {
+            if let TypeData::Object { fields, .. } = self.solver.arena.get(obj).clone()
+                && let Some(ctor_fields) = self.ctor_this_fields.as_mut()
+            {
+                for (k, v) in fields {
+                    ctor_fields.insert(k, v);
+                }
+            }
+        }
+        ret_ty
     }
 
     fn try_infer_array_push(&mut self, call: &'a CallExpression<'a>, span: Span) -> Option<TypeId> {
@@ -642,6 +737,18 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 self.hover_types
                     .push((prop_span, new_ty, Polarity::Positive));
 
+                // Inside a class constructor, `this.prop = val` defines an instance field directly.
+                if matches!(member.object, Expression::ThisExpression(_))
+                    && self.ctor_this_fields.is_some()
+                {
+                    let (_, cell_ty) = self.solver.arena.fresh_var(self.level, prop_span);
+                    self.solver.constrain(new_ty, cell_ty, prop_span);
+                    if let Some(ctor_fields) = self.ctor_this_fields.as_mut() {
+                        ctor_fields.insert(prop_name, cell_ty);
+                    }
+                    return new_ty;
+                }
+
                 // Local strong update if mutating an unescaped local closed object literal.
                 if let Expression::Identifier(obj_ident) = &member.object
                     && let Some(sym_id) = self
@@ -650,13 +757,20 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                         .symbol_id()
                     && !self.escaped_symbols.contains(&sym_id)
                     && let Some(BindingEntry::Mono(obj_ty)) = self.symbols.get(&sym_id).copied()
-                    && let TypeData::Object { mut fields, open } =
-                        self.solver.arena.get(obj_ty).clone()
+                    && let TypeData::Object {
+                        mut fields,
+                        open,
+                        class_id,
+                    } = self.solver.arena.get(obj_ty).clone()
                 {
                     let (_, cell_ty) = self.solver.arena.fresh_var(self.level, prop_span);
                     self.solver.constrain(new_ty, cell_ty, prop_span);
                     fields.insert(prop_name, cell_ty);
-                    let updated_obj = self.solver.arena.object(fields, open);
+                    let updated_obj = self.solver.arena.alloc(TypeData::Object {
+                        fields,
+                        open,
+                        class_id,
+                    });
                     self.record_symbol(sym_id, BindingEntry::Mono(updated_obj));
                     return new_ty;
                 }
@@ -758,6 +872,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     if let TypeData::Object {
                         fields: spread_fields,
                         open: spread_open,
+                        ..
                     } = self.solver.arena.get(spread_ty).clone()
                     {
                         for (k, v) in spread_fields {

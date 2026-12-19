@@ -16,6 +16,7 @@ enum DisplayType {
     Prim(Prim),
     Var(u32),
     Array(Box<DisplayType>),
+    Class(String),
     Object(BTreeMap<String, DisplayType>),
     Func {
         this_ty: Option<Box<DisplayType>>,
@@ -93,9 +94,13 @@ fn collect_polarities(
         TypeData::Array(elem) => {
             collect_polarities(arena, *elem, pol, polarities, visited);
         }
-        TypeData::Object { fields, .. } => {
-            for &field_ty in fields.values() {
-                collect_polarities(arena, field_ty, pol, polarities, visited);
+        TypeData::Object {
+            fields, class_id, ..
+        } => {
+            if class_id.is_none() {
+                for &field_ty in fields.values() {
+                    collect_polarities(arena, field_ty, pol, polarities, visited);
+                }
             }
         }
         TypeData::Func {
@@ -157,12 +162,18 @@ impl<'a> Coalescer<'a> {
             TypeData::Never => DisplayType::Never,
             TypeData::Error => DisplayType::Error,
             TypeData::Array(elem) => DisplayType::Array(Box::new(self.coalesce(*elem, pol))),
-            TypeData::Object { fields, .. } => {
-                let mut out = BTreeMap::new();
-                for (name, &field_ty) in fields {
-                    out.insert(name.clone(), self.coalesce(field_ty, pol));
+            TypeData::Object {
+                fields, class_id, ..
+            } => {
+                if let Some(cid) = class_id {
+                    DisplayType::Class(self.arena.class_def(*cid).name.clone())
+                } else {
+                    let mut out = BTreeMap::new();
+                    for (name, &field_ty) in fields {
+                        out.insert(name.clone(), self.coalesce(field_ty, pol));
+                    }
+                    DisplayType::Object(out)
                 }
-                DisplayType::Object(out)
             }
             TypeData::Func {
                 this_ty,
@@ -403,6 +414,7 @@ fn contains_var(ty: &DisplayType, target: u32) -> bool {
         }
         DisplayType::Rec { var, body } => *var != target && contains_var(body, target),
         DisplayType::Prim(_)
+        | DisplayType::Class(_)
         | DisplayType::Unknown
         | DisplayType::Dynamic
         | DisplayType::Never
@@ -484,6 +496,7 @@ fn assign_names(
             }
         }
         DisplayType::Prim(_)
+        | DisplayType::Class(_)
         | DisplayType::Unknown
         | DisplayType::Dynamic
         | DisplayType::Never
@@ -509,6 +522,7 @@ fn canonical_type_var_name(index: usize) -> String {
 fn render(ty: &DisplayType, names: &HashMap<u32, String>, min_prec: u8) -> String {
     match ty {
         DisplayType::Prim(p) => p.as_str().to_string(),
+        DisplayType::Class(name) => name.clone(),
         DisplayType::Unknown => "unknown".to_string(),
         DisplayType::Dynamic => "Dynamic".to_string(),
         DisplayType::Never => "never".to_string(),

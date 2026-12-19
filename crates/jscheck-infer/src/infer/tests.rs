@@ -704,6 +704,86 @@ detached();
 }
 
 #[test]
+fn supports_classes_constructors_inheritance_generics_and_instanceof_narrowing() {
+    assert_inline(
+        r#"
+class Animal {
+  legs = 4;
+  constructor(name) {
+    this.name = name;
+  }
+  getName() {
+    return this.name;
+  }
+}
+
+class Dog extends Animal {
+  constructor(name, loud) {
+    super(name);
+    this.loud = loud;
+  }
+  bark() {
+    return "woof";
+  }
+}
+
+class Cat extends Animal {
+  meow() {
+    return "meow";
+  }
+}
+
+const rex = new Dog("Rex", true);
+//    ^? Dog
+const rexName = rex.getName();
+//    ^? string
+const rexLegs = rex.legs;
+//    ^? number
+const rexLoud = rex.loud;
+//    ^? boolean
+const sound = rex.bark();
+//    ^? string
+
+// Polymorphic class without any generic syntax!
+class Box {
+  constructor(value) {
+    this.value = value;
+  }
+  unwrap() {
+    return this.value;
+  }
+}
+const strBox = new Box("hello");
+//    ^? Box
+const unwrappedStr = strBox.unwrap();
+//    ^? string
+const numBox = new Box(42);
+const unwrappedNum = numBox.unwrap();
+//    ^? number
+
+// `instanceof` narrowing across class hierarchy
+const pet = true ? new Dog("Spot", false) : new Cat("Mittens");
+if (pet instanceof Dog) {
+  const b = pet.bark();
+  //    ^? string
+  const narrowDog = pet;
+  //    ^? Dog
+} else {
+  const m = pet.meow();
+  //    ^? string
+  const narrowCat = pet;
+  //    ^? Cat
+}
+
+if (pet instanceof Animal) {
+  const anyName = pet.getName();
+  //    ^? string
+}
+"#,
+    );
+}
+
+#[test]
 fn terminates_cleanly_on_y_combinator_self_application() {
     assert_inline(
         r#"

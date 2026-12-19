@@ -14,10 +14,10 @@ mod stmt;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use jscheck_types::{
-    Polarity, Solver, Span, TypeConflict, TypeId, TypeScheme, format_type_with_polarity,
+    ClassId, Polarity, Solver, Span, TypeConflict, TypeId, TypeScheme, format_type_with_polarity,
 };
 use oxc_ast::ast::{Expression, Function, Program, PropertyKey};
 use oxc_semantic::{Scoping, SymbolId};
@@ -31,11 +31,20 @@ pub(crate) enum BindingEntry {
     Poly(TypeScheme),
 }
 
+/// Metadata recorded for a class declaration to support `extends`, `super()`, and `instanceof`.
+#[derive(Clone, Debug)]
+pub(crate) struct ClassMeta {
+    pub(crate) ctor_scheme: TypeScheme,
+    pub(crate) proto_fields: BTreeMap<String, TypeId>,
+}
+
 /// Shared solver and document-level global bindings across sequential classic `<script>` blocks.
 #[derive(Default)]
 pub(crate) struct ScriptEnv {
     pub(crate) solver: Solver,
     pub(crate) globals: HashMap<String, BindingEntry>,
+    pub(crate) global_classes: HashMap<String, ClassId>,
+    pub(crate) class_meta: HashMap<ClassId, ClassMeta>,
 }
 
 pub(super) struct ReturnFrame {
@@ -80,6 +89,8 @@ pub(crate) fn infer_program_with_env<'a>(
     let mut ctx = InferCtx {
         solver: &mut env.solver,
         globals: &mut env.globals,
+        global_classes: &mut env.global_classes,
+        class_meta: &mut env.class_meta,
         read_globals,
         write_globals,
         scoping,
@@ -91,10 +102,13 @@ pub(crate) fn infer_program_with_env<'a>(
         param_symbols: HashMap::new(),
         symbol_levels: HashMap::new(),
         escaped_symbols: HashSet::new(),
+        class_ids: HashMap::new(),
         pending_functions: HashMap::new(),
         in_progress_functions: HashMap::new(),
         return_stack: Vec::new(),
         this_stack: Vec::new(),
+        ctor_this_fields: None,
+        super_ctor_scheme: None,
         terminated: false,
         hover_types: Vec::new(),
     };
@@ -106,6 +120,8 @@ pub(crate) fn infer_program_with_env<'a>(
 pub(super) struct InferCtx<'a, 'e> {
     pub(super) solver: &'e mut Solver,
     pub(super) globals: &'e mut HashMap<String, BindingEntry>,
+    pub(super) global_classes: &'e mut HashMap<String, ClassId>,
+    pub(super) class_meta: &'e mut HashMap<ClassId, ClassMeta>,
     pub(super) read_globals: bool,
     pub(super) write_globals: bool,
     pub(super) scoping: &'a Scoping,
@@ -121,6 +137,8 @@ pub(super) struct InferCtx<'a, 'e> {
     pub(super) symbol_levels: HashMap<SymbolId, u32>,
     /// Bindings whose underlying object/array has escaped or been aliased (requires weak updates).
     pub(super) escaped_symbols: HashSet<SymbolId>,
+    /// Maps local class declaration symbols to their arena [`ClassId`].
+    pub(super) class_ids: HashMap<SymbolId, ClassId>,
     /// Hoisted function declarations in enclosing blocks not yet inferred (demand-driven hoisting).
     pub(super) pending_functions: HashMap<SymbolId, (&'a Function<'a>, u32)>,
     /// Hoisted functions currently being inferred (mapped to their recursion placeholder `TypeId`).
@@ -128,6 +146,10 @@ pub(super) struct InferCtx<'a, 'e> {
     pub(super) return_stack: Vec<ReturnFrame>,
     /// Stack of `this` type variables for enclosing non-arrow functions/methods.
     pub(super) this_stack: Vec<TypeId>,
+    /// Instance fields accumulated by `this.prop = val` and `super(...)` inside a class constructor.
+    pub(super) ctor_this_fields: Option<BTreeMap<String, TypeId>>,
+    /// Superclass constructor scheme when currently inferring a subclass constructor.
+    pub(super) super_ctor_scheme: Option<TypeScheme>,
     /// True once control flow in the current path has unconditionally returned or thrown.
     pub(super) terminated: bool,
     pub(super) hover_types: Vec<(Span, TypeId, Polarity)>,

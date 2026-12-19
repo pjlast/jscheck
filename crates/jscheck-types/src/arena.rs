@@ -8,6 +8,17 @@ use std::collections::BTreeMap;
 
 use crate::{Span, TypeId, VarId};
 
+/// Arena index for a nominal JS class definition (used for `instanceof` and display).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
+pub struct ClassId(pub u32);
+
+/// Nominal class metadata stored in [`TypeArena`].
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct ClassDef {
+    pub name: String,
+    pub parent: Option<ClassId>,
+}
+
 /// Primitive JavaScript value types.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug)]
 pub enum Prim {
@@ -53,6 +64,7 @@ pub enum TypeData {
     Object {
         fields: BTreeMap<String, TypeId>,
         open: bool,
+        class_id: Option<ClassId>,
     },
     /// A callable function type.
     Func {
@@ -102,6 +114,7 @@ pub struct TypeScheme {
 pub struct TypeArena {
     types: Vec<TypeData>,
     vars: Vec<VarState>,
+    classes: Vec<ClassDef>,
     // Cached singleton IDs for common leaf types.
     t_number: TypeId,
     t_string: TypeId,
@@ -146,6 +159,7 @@ impl TypeArena {
         Self {
             types,
             vars: Vec::with_capacity(32),
+            classes: Vec::new(),
             t_number,
             t_string,
             t_boolean,
@@ -242,8 +256,54 @@ impl TypeArena {
         self.alloc(TypeData::Array(elem))
     }
 
+    pub fn alloc_class(&mut self, name: impl Into<String>, parent: Option<ClassId>) -> ClassId {
+        let id = ClassId(u32::try_from(self.classes.len()).expect("ClassArena overflow"));
+        self.classes.push(ClassDef {
+            name: name.into(),
+            parent,
+        });
+        id
+    }
+
+    pub fn class_def(&self, id: ClassId) -> &ClassDef {
+        &self.classes[id.0 as usize]
+    }
+
+    /// Returns `true` if `sub` is equal to `sup` or inherits from `sup` (cycle-safe).
+    pub fn is_subclass(&self, sub: ClassId, sup: ClassId) -> bool {
+        let mut cur = Some(sub);
+        let mut steps = 0;
+        while let Some(cid) = cur {
+            if cid == sup {
+                return true;
+            }
+            steps += 1;
+            if steps > self.classes.len() {
+                break;
+            }
+            cur = self.class_def(cid).parent;
+        }
+        false
+    }
+
     pub fn object(&mut self, fields: BTreeMap<String, TypeId>, open: bool) -> TypeId {
-        self.alloc(TypeData::Object { fields, open })
+        self.alloc(TypeData::Object {
+            fields,
+            open,
+            class_id: None,
+        })
+    }
+
+    pub fn class_instance(
+        &mut self,
+        fields: BTreeMap<String, TypeId>,
+        class_id: ClassId,
+    ) -> TypeId {
+        self.alloc(TypeData::Object {
+            fields,
+            open: false,
+            class_id: Some(class_id),
+        })
     }
 
     pub fn func(&mut self, params: Vec<TypeId>, ret: TypeId) -> TypeId {
