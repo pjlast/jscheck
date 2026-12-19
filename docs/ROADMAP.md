@@ -43,8 +43,8 @@ Goal: Handle real dynamic JS expressions, branching, narrowing, and guarantee te
 - [x] Support `if`/`else`, ternary (`?:`), `switch`, and early `return` / `throw` (`Never` propagation).
 - [x] Implement control-flow narrowing: `typeof x === "..."`, `x === null` / `x != null`, truthiness checks, `"prop" in obj`, and `Array.isArray(x)`.
 - [x] Support literal types for discriminants (`kind: "num"`) and correlated union dispatch (`handlers[msg.kind](msg.val)`).
-- [ ] Support loops (`for`, `while`, `for..of`) with fixed-point iteration and widening.
-- [ ] Handle direct and mutual recursion with depth caps and recursive type widening (`μT`), backed by termination stress tests.
+- [x] Support loops (`for`, `while`, `for..of`) with fixed-point iteration and widening.
+- [x] Handle direct and mutual recursion with depth caps and recursive type widening (`μT`), backed by termination stress tests.
 
 **Phase 2 Exit Criteria:** `add(1, 2)` → `number`, `add("a", "b")` → `string`, `typeof` narrowing eliminates impossible branches, and recursive `nest(n)` terminates cleanly without stack overflow.
 

@@ -16,10 +16,11 @@ use jscheck_types::{
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression,
     AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator,
-    BindingPattern, CallExpression, ConditionalExpression, Declaration, Expression,
+    BindingPattern, CallExpression, ConditionalExpression, Declaration, DoWhileStatement,
+    Expression, ForInStatement, ForOfStatement, ForStatement, ForStatementInit, ForStatementLeft,
     FormalParameters, Function, FunctionBody, IfStatement, LogicalExpression, LogicalOperator,
     ObjectExpression, ObjectPropertyKind, Program, PropertyKey, Statement, SwitchStatement,
-    TryStatement, UnaryExpression, UnaryOperator, VariableDeclaration,
+    TryStatement, UnaryExpression, UnaryOperator, VariableDeclaration, WhileStatement,
 };
 use oxc_semantic::{Scoping, SymbolId};
 use oxc_span::GetSpan;
@@ -88,6 +89,7 @@ pub(crate) fn infer_program_with_env<'a>(
         level: 0,
         symbols: HashMap::new(),
         declared_symbols: HashMap::new(),
+        hoisted_schemes: HashMap::new(),
         param_symbols: HashMap::new(),
         pending_functions: HashMap::new(),
         in_progress_functions: HashMap::new(),
@@ -111,6 +113,8 @@ struct InferCtx<'a, 'e> {
     symbols: HashMap<SymbolId, BindingEntry>,
     /// Preserves inferred types for bindings declared inside branch-local blocks (`then`/`else`/`case`).
     declared_symbols: HashMap<SymbolId, BindingEntry>,
+    /// Finalized hoisted function schemes (persists across branch snapshots when inferred on demand).
+    hoisted_schemes: HashMap<SymbolId, BindingEntry>,
     param_symbols: HashMap<SymbolId, bool>,
     /// Hoisted function declarations in enclosing blocks not yet inferred (demand-driven hoisting).
     pending_functions: HashMap<SymbolId, (&'a Function<'a>, u32)>,
@@ -218,13 +222,12 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
         self.in_progress_functions.remove(&sym_id);
         self.solver.constrain(fn_ty, placeholder, span);
-        self.record_symbol(
-            sym_id,
-            BindingEntry::Poly(TypeScheme {
-                level: outer_level,
-                body: fn_ty,
-            }),
-        );
+        let scheme_entry = BindingEntry::Poly(TypeScheme {
+            level: outer_level,
+            body: fn_ty,
+        });
+        self.hoisted_schemes.insert(sym_id, scheme_entry);
+        self.record_symbol(sym_id, scheme_entry);
         self.hover_types.push((span, fn_ty, Polarity::Positive));
     }
 
@@ -240,6 +243,14 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             Statement::IfStatement(if_stmt) => self.infer_if_statement(if_stmt),
             Statement::SwitchStatement(switch_stmt) => self.infer_switch_statement(switch_stmt),
             Statement::TryStatement(try_stmt) => self.infer_try_statement(try_stmt),
+            Statement::WhileStatement(while_stmt) => self.infer_while_statement(while_stmt),
+            Statement::DoWhileStatement(do_stmt) => self.infer_do_while_statement(do_stmt),
+            Statement::ForStatement(for_stmt) => self.infer_for_statement(for_stmt),
+            Statement::ForOfStatement(for_of) => self.infer_for_of_statement(for_of),
+            Statement::ForInStatement(for_in) => self.infer_for_in_statement(for_in),
+            Statement::BreakStatement(_) | Statement::ContinueStatement(_) => {
+                self.terminated = true;
+            }
             Statement::ReturnStatement(ret) => {
                 let val_ty = match &ret.argument {
                     Some(expr) => self.infer_expression(expr),
@@ -398,6 +409,196 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             self.infer_statements(&finalizer.body);
             self.terminated |= prev_terminated;
         }
+    }
+
+    fn infer_while_statement(&mut self, while_stmt: &'a WhileStatement<'a>) {
+        let span = self.shift_raw_span(while_stmt.span);
+        self.infer_expression(&while_stmt.test);
+        let body_facts = extract_facts(&while_stmt.test, self.scoping, true);
+        let exit_facts = extract_facts(&while_stmt.test, self.scoping, false);
+        self.infer_loop_fixed_point(span, &body_facts, &exit_facts, |ctx| {
+            ctx.infer_statement(&while_stmt.body);
+        });
+    }
+
+    fn infer_do_while_statement(&mut self, do_stmt: &'a DoWhileStatement<'a>) {
+        let span = self.shift_raw_span(do_stmt.span);
+        // `do..while` executes at least once before testing.
+        self.infer_statement(&do_stmt.body);
+        self.terminated = false;
+        self.infer_expression(&do_stmt.test);
+        let body_facts = extract_facts(&do_stmt.test, self.scoping, true);
+        let exit_facts = extract_facts(&do_stmt.test, self.scoping, false);
+        self.infer_loop_fixed_point(span, &body_facts, &exit_facts, |ctx| {
+            ctx.infer_statement(&do_stmt.body);
+        });
+    }
+
+    fn infer_for_statement(&mut self, for_stmt: &'a ForStatement<'a>) {
+        let span = self.shift_raw_span(for_stmt.span);
+        if let Some(init) = &for_stmt.init {
+            match init {
+                ForStatementInit::VariableDeclaration(decl) => {
+                    self.infer_variable_declaration(decl);
+                }
+                _ => {
+                    if let Some(expr) = init.as_expression() {
+                        self.infer_expression(expr);
+                    }
+                }
+            }
+        }
+        let (body_facts, exit_facts) = if let Some(test) = &for_stmt.test {
+            self.infer_expression(test);
+            (
+                extract_facts(test, self.scoping, true),
+                extract_facts(test, self.scoping, false),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        self.infer_loop_fixed_point(span, &body_facts, &exit_facts, |ctx| {
+            ctx.infer_statement(&for_stmt.body);
+            if let Some(update) = &for_stmt.update {
+                ctx.infer_expression(update);
+            }
+        });
+    }
+
+    fn infer_for_of_statement(&mut self, for_of: &'a ForOfStatement<'a>) {
+        let span = self.shift_raw_span(for_of.span);
+        let right_ty = self.infer_expression(&for_of.right);
+        let elem_ty = self.iterable_element_type(right_ty, span);
+        self.infer_loop_fixed_point(span, &[], &[], |ctx| {
+            ctx.bind_for_left(&for_of.left, elem_ty);
+            ctx.infer_statement(&for_of.body);
+        });
+    }
+
+    fn infer_for_in_statement(&mut self, for_in: &'a ForInStatement<'a>) {
+        let span = self.shift_raw_span(for_in.span);
+        self.infer_expression(&for_in.right);
+        let key_ty = self.solver.arena.string();
+        self.infer_loop_fixed_point(span, &[], &[], |ctx| {
+            ctx.bind_for_left(&for_in.left, key_ty);
+            ctx.infer_statement(&for_in.body);
+        });
+    }
+
+    fn bind_for_left(&mut self, left: &'a ForStatementLeft<'a>, elem_ty: TypeId) {
+        match left {
+            ForStatementLeft::VariableDeclaration(decl) => {
+                for declarator in &decl.declarations {
+                    self.bind_pattern(&declarator.id, elem_ty, false, self.level);
+                }
+            }
+            _ => {
+                if let Some(AssignmentTarget::AssignmentTargetIdentifier(ident)) =
+                    left.as_assignment_target()
+                {
+                    let ref_id = ident.reference_id();
+                    if let Some(sym_id) = self.scoping.get_reference(ref_id).symbol_id() {
+                        self.record_symbol(sym_id, BindingEntry::Mono(elem_ty));
+                        self.hover_types.push((
+                            self.shift_raw_span(ident.span),
+                            elem_ty,
+                            Polarity::Positive,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn iterable_element_type(&mut self, iterable_ty: TypeId, span: Span) -> TypeId {
+        let mut leaves = Vec::new();
+        let mut visited = Vec::new();
+        self.collect_iterable_leaves(iterable_ty, &mut leaves, &mut visited);
+        if leaves.is_empty() {
+            let (_, elem_ty) = self.solver.arena.fresh_var(self.level, span);
+            let arr_req = self.solver.arena.array(elem_ty);
+            self.solver.constrain(iterable_ty, arr_req, span);
+            return elem_ty;
+        }
+        let mut elem_types = Vec::new();
+        for leaf in leaves {
+            match self.solver.arena.get(leaf).clone() {
+                TypeData::Array(e) => elem_types.push(e),
+                TypeData::Prim(jscheck_types::Prim::String) | TypeData::LiteralStr(_) => {
+                    elem_types.push(self.solver.arena.string());
+                }
+                _ => elem_types.push(self.solver.arena.unknown()),
+            }
+        }
+        self.solver.arena.union(elem_types)
+    }
+
+    fn collect_iterable_leaves(
+        &self,
+        ty: TypeId,
+        out: &mut Vec<TypeId>,
+        visited: &mut Vec<TypeId>,
+    ) {
+        if visited.contains(&ty) {
+            return;
+        }
+        visited.push(ty);
+        match self.solver.arena.get(ty) {
+            TypeData::Var(v) => {
+                for &lb in &self.solver.arena.var(*v).lower_bounds {
+                    self.collect_iterable_leaves(lb, out, visited);
+                }
+            }
+            TypeData::Union(ms) => {
+                for &m in ms {
+                    self.collect_iterable_leaves(m, out, visited);
+                }
+            }
+            TypeData::Never | TypeData::Unknown => {}
+            _ => {
+                if !out.contains(&ty) {
+                    out.push(ty);
+                }
+            }
+        }
+    }
+
+    /// Bounded two-pass abstract interpretation over a loop body with union widening
+    /// (Cousot & Cousot, POPL 1977) so loop-carried reassignments converge in O(1) passes.
+    fn infer_loop_fixed_point(
+        &mut self,
+        span: Span,
+        body_facts: &[NarrowFact],
+        exit_facts: &[NarrowFact],
+        mut run_body: impl FnMut(&mut Self),
+    ) {
+        let entry_symbols = self.symbols.clone();
+
+        // Pass 1: run loop body once from entry state.
+        self.terminated = false;
+        self.apply_narrow_facts(body_facts);
+        run_body(self);
+        let pass1_symbols = std::mem::take(&mut self.symbols);
+
+        // Widen loop-carried bindings by merging entry and pass-1 end states.
+        let widened = self.merge_env_list(vec![entry_symbols.clone(), pass1_symbols], span);
+
+        // Pass 2: if any binding changed, re-run body on widened state so loop-internal
+        // reads observe loop-carried types cleanly.
+        let final_symbols = if widened != entry_symbols {
+            self.symbols = widened.clone();
+            self.terminated = false;
+            self.apply_narrow_facts(body_facts);
+            run_body(self);
+            let pass2_symbols = std::mem::take(&mut self.symbols);
+            self.merge_env_list(vec![widened, pass2_symbols], span)
+        } else {
+            widened
+        };
+
+        self.symbols = final_symbols;
+        self.terminated = false;
+        self.apply_narrow_facts(exit_facts);
     }
 
     fn merge_branches(
@@ -1279,7 +1480,12 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         if let Some(&(func, _)) = self.pending_functions.get(&sym_id) {
             self.infer_hoisted_function_decl(func);
         }
-        match self.symbols.get(&sym_id).copied() {
+        match self
+            .symbols
+            .get(&sym_id)
+            .or_else(|| self.hoisted_schemes.get(&sym_id))
+            .copied()
+        {
             Some(entry) => self.resolve_entry(entry),
             None => self.solver.arena.unknown(),
         }
@@ -1850,6 +2056,88 @@ function lookup(obj, key) {
 }
 const looked = lookup({ a: 1, b: "two" }, "b");
 //    ^? string
+"#,
+        );
+    }
+
+    #[test]
+    fn infers_loops_fixed_point_widening_and_for_of_for_in() {
+        assert_inline(
+            r#"
+// for..of over typed array and string
+const nums = [1, 2, 3];
+for (const n of nums) {
+  const doubled = n * 2;
+  //    ^? number
+  const item = n;
+  //    ^? number
+}
+
+for (const ch of "abc") {
+  const letter = ch;
+  //    ^? string
+}
+
+// for..in keys are always strings
+const obj = { a: 1, b: 2 };
+for (const k in obj) {
+  const key = k;
+  //    ^? string
+}
+
+// Loop-carried reassignment widens across iterations via fixed-point merge
+function loopWiden(limit) {
+  let val = 0;
+  for (let i = 0; i < limit; i++) {
+    val = "changed";
+  }
+  return val;
+}
+const widened = loopWiden(5);
+//    ^? number | string
+
+// while loop narrowing on exit (`while (x != null)` leaves `x` narrowed to nullish)
+const maybeNum = true ? 10 : null;
+let cur = maybeNum;
+while (cur != null) {
+  const active = cur;
+  //    ^? number
+  cur = null;
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn infers_direct_mutual_and_structurally_growing_recursion_safely() {
+        assert_inline(
+            r#"
+// Direct numeric recursion
+function fact(n) {
+  return n <= 1 ? 1 : n * fact(n - 1);
+}
+const f = fact(5);
+//    ^? number
+
+// Mutual recursion (TEST_CORPUS §5)
+function isEven(n) {
+  return n === 0 ? true : isOdd(n - 1);
+}
+function isOdd(n) {
+  return n === 0 ? false : isEven(n - 1);
+}
+const even = isEven(4);
+//    ^? boolean
+const odd = isOdd(3);
+//    ^? boolean
+
+// Structurally growing recursion — MUST terminate via recursive type μT!
+function nest(n) {
+  return n <= 0 ? 0 : [nest(n - 1)];
+}
+const nested = nest(10);
+//    ^? number | (μT. number | T[])[]
+// @no-error
 "#,
         );
     }

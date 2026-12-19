@@ -83,6 +83,10 @@ pub enum DeferredConstraint {
     },
 }
 
+/// Maximum structural subtyping recursion depth before widening/stopping to guarantee
+/// termination on pathological cyclic or infinitely expanding inputs.
+const MAX_CONSTRAIN_DEPTH: u32 = 64;
+
 /// Simple-sub constraint solver operating over a [`TypeArena`].
 #[derive(Clone, Debug, Default)]
 pub struct Solver {
@@ -95,6 +99,8 @@ pub struct Solver {
     deferred: Vec<DeferredConstraint>,
     /// Index from `VarId` to indices in `self.deferred` watching that variable.
     var_watchers: HashMap<VarId, Vec<usize>>,
+    /// Current recursive call depth inside `constrain` (stack-overflow guard).
+    constrain_depth: u32,
 }
 
 impl Solver {
@@ -380,12 +386,21 @@ impl Solver {
 
     /// Constrain `lhs <: rhs` ("values of `lhs` may flow into consumers expecting `rhs`").
     ///
-    /// Guaranteed to terminate on cyclic graphs via the coinductive `(lhs, rhs)` cache.
+    /// Guaranteed to terminate on cyclic graphs via both the coinductive `(lhs, rhs)` cache
+    /// and a bounded structural recursion depth cap (`MAX_CONSTRAIN_DEPTH`).
     pub fn constrain(&mut self, lhs: TypeId, rhs: TypeId, span: Span) {
+        if self.constrain_depth >= MAX_CONSTRAIN_DEPTH {
+            return;
+        }
         if lhs == rhs || !self.cache.insert((lhs, rhs)) {
             return;
         }
+        self.constrain_depth += 1;
+        self.constrain_inner(lhs, rhs, span);
+        self.constrain_depth -= 1;
+    }
 
+    fn constrain_inner(&mut self, lhs: TypeId, rhs: TypeId, span: Span) {
         let lhs_data = self.arena.get(lhs).clone();
         let rhs_data = self.arena.get(rhs).clone();
 
