@@ -42,7 +42,7 @@ Goal: Handle real dynamic JS expressions, branching, narrowing, and guarantee te
 - [x] Implement deferred operator constraints: `+` (`add(1, 2) -> number`, `add("a", "b") -> string`), arithmetic (`-`, `*`, `/`, `%`), comparisons, logical operators (`&&`, `||`, `??`), and template literals.
 - [x] Support `if`/`else`, ternary (`?:`), `switch`, and early `return` / `throw` (`Never` propagation).
 - [x] Implement control-flow narrowing: `typeof x === "..."`, `x === null` / `x != null`, truthiness checks, `"prop" in obj`, and `Array.isArray(x)`.
-- [ ] Support literal types for discriminants (`kind: "num"`) and correlated union dispatch (`handlers[msg.kind](msg.val)`).
+- [x] Support literal types for discriminants (`kind: "num"`) and correlated union dispatch (`handlers[msg.kind](msg.val)`).
 - [ ] Support loops (`for`, `while`, `for..of`) with fixed-point iteration and widening.
 - [ ] Handle direct and mutual recursion with depth caps and recursive type widening (`μT`), backed by termination stress tests.
 

@@ -59,16 +59,20 @@ pub struct InferredSlice {
 }
 
 /// Infer types for all statements and bindings in a standalone `program`, shifting spans by `base_offset`.
-pub fn infer_program(program: &Program<'_>, scoping: &Scoping, base_offset: u32) -> InferredSlice {
+pub fn infer_program<'a>(
+    program: &'a Program<'a>,
+    scoping: &'a Scoping,
+    base_offset: u32,
+) -> InferredSlice {
     let mut env = ScriptEnv::default();
     infer_program_with_env(program, scoping, base_offset, &mut env, false, false)
 }
 
 /// Infer types for `program` using a shared [`ScriptEnv`] (used to chain classic HTML `<script>` tags
 /// while keeping `<script type="module">` bindings isolated).
-pub(crate) fn infer_program_with_env(
-    program: &Program<'_>,
-    scoping: &Scoping,
+pub(crate) fn infer_program_with_env<'a>(
+    program: &'a Program<'a>,
+    scoping: &'a Scoping,
     base_offset: u32,
     env: &mut ScriptEnv,
     read_globals: bool,
@@ -85,6 +89,8 @@ pub(crate) fn infer_program_with_env(
         symbols: HashMap::new(),
         declared_symbols: HashMap::new(),
         param_symbols: HashMap::new(),
+        pending_functions: HashMap::new(),
+        in_progress_functions: HashMap::new(),
         return_stack: Vec::new(),
         terminated: false,
         hover_types: Vec::new(),
@@ -106,6 +112,10 @@ struct InferCtx<'a, 'e> {
     /// Preserves inferred types for bindings declared inside branch-local blocks (`then`/`else`/`case`).
     declared_symbols: HashMap<SymbolId, BindingEntry>,
     param_symbols: HashMap<SymbolId, bool>,
+    /// Hoisted function declarations in enclosing blocks not yet inferred (demand-driven hoisting).
+    pending_functions: HashMap<SymbolId, (&'a Function<'a>, u32)>,
+    /// Hoisted functions currently being inferred (mapped to their recursion placeholder `TypeId`).
+    in_progress_functions: HashMap<SymbolId, TypeId>,
     return_stack: Vec<ReturnFrame>,
     /// True once control flow in the current path has unconditionally returned or thrown.
     terminated: bool,
@@ -138,12 +148,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         )
     }
 
-    fn infer_statements(&mut self, stmts: &[Statement<'_>]) {
-        // Pass 1a: Pre-bind hoisted function declarations at the generalized inner level so
-        // direct and mutual recursion resolve cleanly without extruding inner vars into outer level.
-        let outer_level = self.level;
-        let inner_level = outer_level + 1;
-        let mut hoisted: Vec<(&Function<'_>, Option<(SymbolId, TypeId)>)> = Vec::new();
+    fn infer_statements(&mut self, stmts: &'a [Statement<'a>]) {
+        // Register hoisted function declarations in this block for demand-driven inference:
+        // functions infer in source order (seeing earlier `const`/`let` bindings) unless
+        // referenced earlier, in which case they are inferred on demand at first reference.
+        let block_level = self.level;
         for stmt in stmts {
             let func = match stmt {
                 Statement::FunctionDeclaration(f) => Some(f.as_ref()),
@@ -153,64 +162,73 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 },
                 _ => None,
             };
-            if let Some(f) = func {
-                let pre = f.id.as_ref().and_then(|id| {
-                    let sym_id = id.symbol_id.get()?;
-                    let (_, placeholder) = self
-                        .solver
-                        .arena
-                        .fresh_var(inner_level, self.shift_raw_span(id.span));
-                    self.symbols.insert(sym_id, BindingEntry::Mono(placeholder));
-                    Some((sym_id, placeholder))
-                });
-                hoisted.push((f, pre));
+            if let Some(f) = func
+                && let Some(sym_id) = f.id.as_ref().and_then(|id| id.symbol_id.get())
+            {
+                self.pending_functions.insert(sym_id, (f, block_level));
             }
         }
 
-        // Pass 1b: Infer hoisted function bodies at `inner_level`, then generalize at `outer_level`.
-        if !hoisted.is_empty() {
-            let mut inferred_funcs = Vec::with_capacity(hoisted.len());
-            self.level = inner_level;
-            for (func, pre) in hoisted {
-                let fn_ty = self.infer_function_parts(&func.params, func.body.as_deref());
-                if let Some((sym_id, placeholder)) = pre {
-                    let span = func
-                        .id
-                        .as_ref()
-                        .map(|id| self.shift_raw_span(id.span))
-                        .unwrap_or_else(|| self.shift_raw_span(func.span));
-                    self.solver.constrain(fn_ty, placeholder, span);
-                    inferred_funcs.push((sym_id, span, fn_ty));
-                }
-            }
-            self.level = outer_level;
-            for (sym_id, span, fn_ty) in inferred_funcs {
-                self.record_symbol(
-                    sym_id,
-                    BindingEntry::Poly(TypeScheme {
-                        level: outer_level,
-                        body: fn_ty,
-                    }),
-                );
-                self.hover_types.push((span, fn_ty, Polarity::Positive));
-            }
-        }
-
-        // Pass 2: Infer all remaining statements in source order, stopping live flow once terminated.
+        // Infer statements in source order, stopping live flow once terminated.
         for stmt in stmts {
             if self.terminated {
                 break;
             }
             match stmt {
-                Statement::FunctionDeclaration(_) => {}
-                Statement::ExportDeclaration(export)
-                    if matches!(export.declaration, Declaration::FunctionDeclaration(_)) => {}
+                Statement::FunctionDeclaration(f) => self.infer_hoisted_function_decl(f.as_ref()),
+                Statement::ExportDeclaration(export) => match &export.declaration {
+                    Declaration::FunctionDeclaration(f) => {
+                        self.infer_hoisted_function_decl(f.as_ref())
+                    }
+                    _ => self.infer_statement(stmt),
+                },
                 _ => self.infer_statement(stmt),
             }
         }
     }
 
-    fn infer_statement(&mut self, stmt: &Statement<'_>) {
+    fn infer_hoisted_function_decl(&mut self, func: &'a Function<'a>) {
+        let Some(sym_id) = func.id.as_ref().and_then(|id| id.symbol_id.get()) else {
+            let outer_level = self.level;
+            self.level += 1;
+            self.infer_function_parts(&func.params, func.body.as_deref());
+            self.level = outer_level;
+            return;
+        };
+
+        // Already inferred on demand or currently in progress.
+        let Some((_, outer_level)) = self.pending_functions.remove(&sym_id) else {
+            return;
+        };
+
+        let inner_level = outer_level + 1;
+        let span = func
+            .id
+            .as_ref()
+            .map(|id| self.shift_raw_span(id.span))
+            .unwrap_or_else(|| self.shift_raw_span(func.span));
+        let (_, placeholder) = self.solver.arena.fresh_var(inner_level, span);
+        self.in_progress_functions.insert(sym_id, placeholder);
+        self.symbols.insert(sym_id, BindingEntry::Mono(placeholder));
+
+        let saved_level = self.level;
+        self.level = inner_level;
+        let fn_ty = self.infer_function_parts(&func.params, func.body.as_deref());
+        self.level = saved_level;
+
+        self.in_progress_functions.remove(&sym_id);
+        self.solver.constrain(fn_ty, placeholder, span);
+        self.record_symbol(
+            sym_id,
+            BindingEntry::Poly(TypeScheme {
+                level: outer_level,
+                body: fn_ty,
+            }),
+        );
+        self.hover_types.push((span, fn_ty, Polarity::Positive));
+    }
+
+    fn infer_statement(&mut self, stmt: &'a Statement<'a>) {
         match stmt {
             Statement::VariableDeclaration(decl) => self.infer_variable_declaration(decl),
             Statement::ExpressionStatement(expr_stmt) => {
@@ -251,7 +269,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
     }
 
-    fn infer_if_statement(&mut self, if_stmt: &IfStatement<'_>) {
+    fn infer_if_statement(&mut self, if_stmt: &'a IfStatement<'a>) {
         self.infer_expression(&if_stmt.test);
         let span = self.shift_raw_span(if_stmt.span);
         let base_symbols = self.symbols.clone();
@@ -297,7 +315,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
     }
 
-    fn infer_switch_statement(&mut self, switch_stmt: &SwitchStatement<'_>) {
+    fn infer_switch_statement(&mut self, switch_stmt: &'a SwitchStatement<'a>) {
         self.infer_expression(&switch_stmt.discriminant);
         let span = self.shift_raw_span(switch_stmt.span);
         let entry_symbols = self.symbols.clone();
@@ -346,7 +364,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
     }
 
-    fn infer_try_statement(&mut self, try_stmt: &TryStatement<'_>) {
+    fn infer_try_statement(&mut self, try_stmt: &'a TryStatement<'a>) {
         let span = self.shift_raw_span(try_stmt.span);
         let pre_try = self.symbols.clone();
 
@@ -445,13 +463,13 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         merged
     }
 
-    fn infer_declaration(&mut self, decl: &Declaration<'_>) {
+    fn infer_declaration(&mut self, decl: &'a Declaration<'a>) {
         if let Declaration::VariableDeclaration(var_decl) = decl {
             self.infer_variable_declaration(var_decl);
         }
     }
 
-    fn infer_variable_declaration(&mut self, decl: &VariableDeclaration<'_>) {
+    fn infer_variable_declaration(&mut self, decl: &'a VariableDeclaration<'a>) {
         for declarator in &decl.declarations {
             let outer_level = self.level;
             self.level += 1;
@@ -465,10 +483,14 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
     }
 
-    fn infer_expression(&mut self, expr: &Expression<'_>) -> TypeId {
+    fn infer_expression(&mut self, expr: &'a Expression<'a>) -> TypeId {
         let span = self.span_of(expr);
         let ty = match expr {
-            Expression::StringLiteral(_) => self.solver.arena.string(),
+            Expression::StringLiteral(s) => s
+                .value
+                .as_str()
+                .map(|val| self.solver.arena.literal_str(val))
+                .unwrap_or_else(|| self.solver.arena.string()),
             Expression::TemplateLiteral(tpl) => {
                 for sub_expr in &tpl.expressions {
                     self.infer_expression(sub_expr);
@@ -523,7 +545,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                         self.solver.arena.unknown()
                     }
                 } else {
-                    self.solver.arena.unknown()
+                    let (_, out) = self.solver.arena.fresh_var(self.level, span);
+                    self.solver.add_deferred_get_prop(obj_ty, key_ty, out, span);
+                    out
                 }
             }
             Expression::FunctionExpression(func) => {
@@ -565,7 +589,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         ty
     }
 
-    fn infer_arrow_function(&mut self, arrow: &ArrowFunctionExpression<'_>) -> TypeId {
+    fn infer_arrow_function(&mut self, arrow: &'a ArrowFunctionExpression<'a>) -> TypeId {
         let outer_level = self.level;
         self.level += 1;
         let (param_tys, rest_ty) = self.bind_parameters(&arrow.params);
@@ -602,8 +626,8 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
     fn infer_function_parts(
         &mut self,
-        params: &FormalParameters<'_>,
-        body: Option<&FunctionBody<'_>>,
+        params: &'a FormalParameters<'a>,
+        body: Option<&'a FunctionBody<'a>>,
     ) -> TypeId {
         let (param_tys, rest_ty) = self.bind_parameters(params);
         let body_span = body
@@ -642,7 +666,10 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
     }
 
-    fn bind_parameters(&mut self, params: &FormalParameters<'_>) -> (Vec<TypeId>, Option<TypeId>) {
+    fn bind_parameters(
+        &mut self,
+        params: &'a FormalParameters<'a>,
+    ) -> (Vec<TypeId>, Option<TypeId>) {
         let mut param_tys = Vec::with_capacity(params.items.len());
         let level = self.level;
         for param in &params.items {
@@ -671,7 +698,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
     fn bind_pattern(
         &mut self,
-        pattern: &BindingPattern<'_>,
+        pattern: &'a BindingPattern<'a>,
         val_ty: TypeId,
         is_param: bool,
         generalize_level: u32,
@@ -773,6 +800,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         match self.solver.arena.get(ty) {
             TypeData::Prim(jscheck_types::Prim::Undefined) => Undefinedness::Always,
             TypeData::Prim(_)
+            | TypeData::LiteralStr(_)
             | TypeData::Array(_)
             | TypeData::Object { .. }
             | TypeData::Func { .. } => Undefinedness::Never,
@@ -800,7 +828,12 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
     }
 
-    fn infer_call_expression(&mut self, call: &CallExpression<'_>, span: Span) -> TypeId {
+    fn infer_call_expression(&mut self, call: &'a CallExpression<'a>, span: Span) -> TypeId {
+        // Detect correlated union dispatch: `table[src.key](src.val)`.
+        if let Some(ret_ty) = self.try_infer_correlated_dispatch(call, span) {
+            return ret_ty;
+        }
+
         let callee_ty = self.infer_expression(&call.callee);
         let mut arg_tys = Vec::with_capacity(call.arguments.len());
         let mut spread_elem: Option<TypeId> = None;
@@ -844,7 +877,58 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         ret_ty
     }
 
-    fn infer_binary_expression(&mut self, bin: &BinaryExpression<'_>, span: Span) -> TypeId {
+    fn try_infer_correlated_dispatch(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        span: Span,
+    ) -> Option<TypeId> {
+        let Expression::ComputedMemberExpression(callee_member) = &call.callee else {
+            return None;
+        };
+        let Expression::StaticMemberExpression(key_member) = &callee_member.expression else {
+            return None;
+        };
+        let Expression::Identifier(src_key_ident) = &key_member.object else {
+            return None;
+        };
+        if call.arguments.len() != 1 {
+            return None;
+        }
+        let arg_expr = call.arguments[0].as_expression()?;
+        let Expression::StaticMemberExpression(val_member) = arg_expr else {
+            return None;
+        };
+        let Expression::Identifier(src_val_ident) = &val_member.object else {
+            return None;
+        };
+
+        let key_sym = self
+            .scoping
+            .get_reference(src_key_ident.reference_id())
+            .symbol_id()?;
+        let val_sym = self
+            .scoping
+            .get_reference(src_val_ident.reference_id())
+            .symbol_id()?;
+        if key_sym != val_sym {
+            return None;
+        }
+
+        let table_ty = self.infer_expression(&callee_member.object);
+        let src_ty = self.lookup_symbol(key_sym);
+        let (_, ret_ty) = self.solver.arena.fresh_var(self.level, span);
+        self.solver.add_deferred_correlated_call(
+            table_ty,
+            src_ty,
+            key_member.property.name.as_str().to_string(),
+            val_member.property.name.as_str().to_string(),
+            ret_ty,
+            span,
+        );
+        Some(ret_ty)
+    }
+
+    fn infer_binary_expression(&mut self, bin: &'a BinaryExpression<'a>, span: Span) -> TypeId {
         let lhs = self.infer_expression(&bin.left);
         let rhs = self.infer_expression(&bin.right);
         match bin.operator {
@@ -889,7 +973,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
     }
 
-    fn infer_unary_expression(&mut self, unary: &UnaryExpression<'_>) -> TypeId {
+    fn infer_unary_expression(&mut self, unary: &'a UnaryExpression<'a>) -> TypeId {
         let _arg = self.infer_expression(&unary.argument);
         match unary.operator {
             UnaryOperator::LogicalNot | UnaryOperator::Delete => self.solver.arena.boolean(),
@@ -901,7 +985,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
     }
 
-    fn infer_logical_expression(&mut self, logical: &LogicalExpression<'_>, span: Span) -> TypeId {
+    fn infer_logical_expression(
+        &mut self,
+        logical: &'a LogicalExpression<'a>,
+        span: Span,
+    ) -> TypeId {
         let lhs = self.infer_expression(&logical.left);
         let rhs = self.infer_expression(&logical.right);
         match logical.operator {
@@ -957,6 +1045,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 Undefinedness::Always
             }
             TypeData::Prim(_)
+            | TypeData::LiteralStr(_)
             | TypeData::Array(_)
             | TypeData::Object { .. }
             | TypeData::Func { .. } => Undefinedness::Never,
@@ -1015,7 +1104,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
     fn infer_conditional_expression(
         &mut self,
-        cond: &ConditionalExpression<'_>,
+        cond: &'a ConditionalExpression<'a>,
         span: Span,
     ) -> TypeId {
         self.infer_expression(&cond.test);
@@ -1043,7 +1132,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
     fn infer_assignment_expression(
         &mut self,
-        assign: &AssignmentExpression<'_>,
+        assign: &'a AssignmentExpression<'a>,
         span: Span,
     ) -> TypeId {
         let rhs_ty = self.infer_expression(&assign.right);
@@ -1101,7 +1190,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.solver.arena.unknown()
     }
 
-    fn infer_array_expression(&mut self, arr: &ArrayExpression<'_>, span: Span) -> TypeId {
+    fn infer_array_expression(&mut self, arr: &'a ArrayExpression<'a>, span: Span) -> TypeId {
         let (_, elem_var) = self.solver.arena.fresh_var(self.level, span);
         for elem in &arr.elements {
             match elem {
@@ -1127,7 +1216,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.solver.arena.array(elem_var)
     }
 
-    fn infer_object_expression(&mut self, obj: &ObjectExpression<'_>) -> TypeId {
+    fn infer_object_expression(&mut self, obj: &'a ObjectExpression<'a>) -> TypeId {
         let mut fields = BTreeMap::new();
         let mut open = false;
 
@@ -1184,6 +1273,12 @@ impl<'a, 'e> InferCtx<'a, 'e> {
     }
 
     fn lookup_symbol(&mut self, sym_id: SymbolId) -> TypeId {
+        if let Some(&placeholder) = self.in_progress_functions.get(&sym_id) {
+            return placeholder;
+        }
+        if let Some(&(func, _)) = self.pending_functions.get(&sym_id) {
+            self.infer_hoisted_function_decl(func);
+        }
         match self.symbols.get(&sym_id).copied() {
             Some(entry) => self.resolve_entry(entry),
             None => self.solver.arena.unknown(),
@@ -1709,6 +1804,52 @@ if (Array.isArray(arrOrStr)) {
 // Ternary narrowing
 const ternNarrow = typeof mixed === "number" ? mixed : 0;
 //    ^? number
+"#,
+        );
+    }
+
+    #[test]
+    fn supports_discriminated_unions_and_correlated_union_dispatch() {
+        assert_inline(
+            r#"
+// Discriminated union narrowing (`msg.kind === "num"`)
+const msg = true ? { kind: "num", val: 3.14 } : { kind: "str", val: "ok" };
+if (msg.kind === "num") {
+  const numVal = msg.val;
+  //    ^? number
+} else {
+  const strVal = msg.val;
+  //    ^? string
+}
+
+// Correlated union dispatch (strict TypeScript rejects this, jscheck handles it!)
+const handlers = {
+  num: (x) => x + 1,
+  str: (x) => x + "!",
+};
+
+function dispatch(m) {
+  return handlers[m.kind](m.val);
+  // @no-error
+}
+
+const r1 = dispatch({ kind: "num", val: 3.14 });
+//    ^? number
+
+const r2 = dispatch({ kind: "str", val: "ok" });
+//    ^? string
+
+// Direct dispatch on a discriminated union without losing correlation!
+const direct = handlers[msg.kind](msg.val);
+//    ^? number | string
+// @no-error
+
+// Dynamic computed key lookup on an object table
+function lookup(obj, key) {
+  return obj[key];
+}
+const looked = lookup({ a: 1, b: "two" }, "b");
+//    ^? string
 "#,
         );
     }

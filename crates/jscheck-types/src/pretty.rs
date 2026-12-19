@@ -112,6 +112,7 @@ fn collect_polarities(
             }
         }
         TypeData::Prim(_)
+        | TypeData::LiteralStr(_)
         | TypeData::Unknown
         | TypeData::Dynamic
         | TypeData::Never
@@ -138,6 +139,8 @@ impl<'a> Coalescer<'a> {
     fn coalesce(&mut self, ty: TypeId, pol: Polarity) -> DisplayType {
         match self.arena.get(ty) {
             TypeData::Prim(p) => DisplayType::Prim(*p),
+            // Widen string literal refinements to `string` in user-facing hover output.
+            TypeData::LiteralStr(_) => DisplayType::Prim(Prim::String),
             TypeData::Unknown => DisplayType::Unknown,
             TypeData::Dynamic => DisplayType::Dynamic,
             TypeData::Never => DisplayType::Never,

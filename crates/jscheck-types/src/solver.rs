@@ -64,6 +64,23 @@ pub enum DeferredConstraint {
         out: TypeId,
         span: Span,
     },
+    /// Dynamic computed property read `base[key] -> out` resolved when `key` receives literal keys.
+    GetProp {
+        base: TypeId,
+        key: TypeId,
+        out: TypeId,
+        span: Span,
+    },
+    /// Correlated union dispatch `table[source.key_prop](source.val_prop) -> out`,
+    /// evaluated per object variant of `source` so each handler only sees its paired payload.
+    CorrelatedCall {
+        table: TypeId,
+        source: TypeId,
+        key_prop: String,
+        val_prop: String,
+        out: TypeId,
+        span: Span,
+    },
 }
 
 /// Simple-sub constraint solver operating over a [`TypeArena`].
@@ -102,6 +119,46 @@ impl Solver {
         self.deferred.push(constraint.clone());
         self.watch_vars_in(lhs, idx);
         self.watch_vars_in(rhs, idx);
+        self.fire_deferred(&constraint);
+    }
+
+    /// Register a deferred computed property read `base[key] -> out`.
+    pub fn add_deferred_get_prop(&mut self, base: TypeId, key: TypeId, out: TypeId, span: Span) {
+        let constraint = DeferredConstraint::GetProp {
+            base,
+            key,
+            out,
+            span,
+        };
+        let idx = self.deferred.len();
+        self.deferred.push(constraint.clone());
+        self.watch_vars_in(base, idx);
+        self.watch_vars_in(key, idx);
+        self.fire_deferred(&constraint);
+    }
+
+    /// Register a correlated union dispatch `table[source.key_prop](source.val_prop) -> out`.
+    pub fn add_deferred_correlated_call(
+        &mut self,
+        table: TypeId,
+        source: TypeId,
+        key_prop: String,
+        val_prop: String,
+        out: TypeId,
+        span: Span,
+    ) {
+        let constraint = DeferredConstraint::CorrelatedCall {
+            table,
+            source,
+            key_prop,
+            val_prop,
+            out,
+            span,
+        };
+        let idx = self.deferred.len();
+        self.deferred.push(constraint.clone());
+        self.watch_vars_in(table, idx);
+        self.watch_vars_in(source, idx);
         self.fire_deferred(&constraint);
     }
 
@@ -147,6 +204,14 @@ impl Solver {
                         self.watch_vars_in(*lhs, idx);
                         self.watch_vars_in(*rhs, idx);
                     }
+                    DeferredConstraint::GetProp { base, key, .. } => {
+                        self.watch_vars_in(*base, idx);
+                        self.watch_vars_in(*key, idx);
+                    }
+                    DeferredConstraint::CorrelatedCall { table, source, .. } => {
+                        self.watch_vars_in(*table, idx);
+                        self.watch_vars_in(*source, idx);
+                    }
                 }
                 self.fire_deferred(&c);
             }
@@ -174,12 +239,18 @@ impl Solver {
 
                 // In JavaScript `+`: if EITHER operand is known `string`, result is `string`
                 // even before the other operand is fully resolved.
-                let lhs_has_string = lhs_prims
-                    .iter()
-                    .any(|t| matches!(self.arena.get(*t), TypeData::Prim(crate::Prim::String)));
-                let rhs_has_string = rhs_prims
-                    .iter()
-                    .any(|t| matches!(self.arena.get(*t), TypeData::Prim(crate::Prim::String)));
+                let lhs_has_string = lhs_prims.iter().any(|t| {
+                    matches!(
+                        self.arena.get(*t),
+                        TypeData::Prim(crate::Prim::String) | TypeData::LiteralStr(_)
+                    )
+                });
+                let rhs_has_string = rhs_prims.iter().any(|t| {
+                    matches!(
+                        self.arena.get(*t),
+                        TypeData::Prim(crate::Prim::String) | TypeData::LiteralStr(_)
+                    )
+                });
                 if lhs_has_string || rhs_has_string {
                     let s = self.arena.string();
                     self.constrain(s, out, span);
@@ -190,6 +261,61 @@ impl Solver {
                     for &r in &rhs_prims {
                         if let Some(res) = self.eval_add_pair(l, r) {
                             self.constrain(res, out, span);
+                        }
+                    }
+                }
+            }
+            DeferredConstraint::GetProp {
+                base,
+                key,
+                out,
+                span,
+            } => {
+                let mut key_leaves = Vec::new();
+                let mut visited = Vec::new();
+                self.collect_concrete_leaves(key, &mut key_leaves, &mut visited);
+                for k in key_leaves {
+                    if let TypeData::LiteralStr(prop_name) = self.arena.get(k).clone() {
+                        let mut req = BTreeMap::new();
+                        req.insert(prop_name, out);
+                        let req_obj = self.arena.object(req, true);
+                        self.constrain(base, req_obj, span);
+                    }
+                }
+            }
+            DeferredConstraint::CorrelatedCall {
+                table,
+                source,
+                ref key_prop,
+                ref val_prop,
+                out,
+                span,
+            } => {
+                let mut source_variants = Vec::new();
+                let mut visited = Vec::new();
+                self.collect_concrete_leaves(source, &mut source_variants, &mut visited);
+                for variant in source_variants {
+                    let TypeData::Object { fields, .. } = self.arena.get(variant).clone() else {
+                        continue;
+                    };
+                    let Some(&key_ty) = fields.get(key_prop) else {
+                        continue;
+                    };
+                    let val_ty = fields
+                        .get(val_prop)
+                        .copied()
+                        .unwrap_or_else(|| self.arena.undefined());
+
+                    let mut key_leaves = Vec::new();
+                    let mut k_visited = Vec::new();
+                    self.collect_concrete_leaves(key_ty, &mut key_leaves, &mut k_visited);
+                    for k in key_leaves {
+                        if let TypeData::LiteralStr(prop_name) = self.arena.get(k).clone() {
+                            let call_expect = self.arena.func(vec![val_ty], out);
+                            let mut req = BTreeMap::new();
+                            req.insert(prop_name, call_expect);
+                            let req_obj = self.arena.object(req, true);
+                            self.constrain(table, req_obj, span);
                         }
                     }
                 }
@@ -232,7 +358,8 @@ impl Solver {
         match (self.arena.get(lhs), self.arena.get(rhs)) {
             (TypeData::Dynamic, _) | (_, TypeData::Dynamic) => Some(self.arena.dynamic()),
             (TypeData::Error, _) | (_, TypeData::Error) => Some(self.arena.error()),
-            (TypeData::Prim(Prim::String), _) | (_, TypeData::Prim(Prim::String)) => {
+            (TypeData::Prim(Prim::String) | TypeData::LiteralStr(_), _)
+            | (_, TypeData::Prim(Prim::String) | TypeData::LiteralStr(_)) => {
                 Some(self.arena.string())
             }
             (TypeData::Prim(Prim::BigInt), TypeData::Prim(Prim::BigInt)) => {
@@ -282,8 +409,10 @@ impl Solver {
             // Unconstrained `Unknown` flowing into a consumer is treated as open (no error).
             (TypeData::Unknown, _) => {}
 
-            // Identical primitives.
+            // Identical primitives and string literal refinements.
             (TypeData::Prim(p1), TypeData::Prim(p2)) if p1 == p2 => {}
+            (TypeData::LiteralStr(a), TypeData::LiteralStr(b)) if a == b => {}
+            (TypeData::LiteralStr(_), TypeData::Prim(crate::Prim::String)) => {}
 
             // Unions on the left decompose: `(A | B) <: C` iff `A <: C` and `B <: C`.
             (TypeData::Union(members), _) => {
@@ -517,6 +646,38 @@ impl Solver {
                                 self.instantiate_rec(out, scheme.level, at_level, &mut copies);
                             self.add_deferred_add(new_lhs, new_rhs, new_out, span);
                         }
+                        DeferredConstraint::GetProp {
+                            base,
+                            key,
+                            out,
+                            span,
+                        } => {
+                            let new_base =
+                                self.instantiate_rec(base, scheme.level, at_level, &mut copies);
+                            let new_key =
+                                self.instantiate_rec(key, scheme.level, at_level, &mut copies);
+                            let new_out =
+                                self.instantiate_rec(out, scheme.level, at_level, &mut copies);
+                            self.add_deferred_get_prop(new_base, new_key, new_out, span);
+                        }
+                        DeferredConstraint::CorrelatedCall {
+                            table,
+                            source,
+                            key_prop,
+                            val_prop,
+                            out,
+                            span,
+                        } => {
+                            let new_table =
+                                self.instantiate_rec(table, scheme.level, at_level, &mut copies);
+                            let new_source =
+                                self.instantiate_rec(source, scheme.level, at_level, &mut copies);
+                            let new_out =
+                                self.instantiate_rec(out, scheme.level, at_level, &mut copies);
+                            self.add_deferred_correlated_call(
+                                new_table, new_source, key_prop, val_prop, new_out, span,
+                            );
+                        }
                     }
                 }
             }
@@ -648,6 +809,7 @@ impl Solver {
                 }
             }
             TypeData::Prim(_)
+            | TypeData::LiteralStr(_)
             | TypeData::Unknown
             | TypeData::Dynamic
             | TypeData::Never
@@ -734,6 +896,7 @@ impl Solver {
                 self.arena.inter(new_ms)
             }
             TypeData::Prim(_)
+            | TypeData::LiteralStr(_)
             | TypeData::Unknown
             | TypeData::Dynamic
             | TypeData::Never
@@ -756,6 +919,8 @@ impl Solver {
             | (_, TypeData::Error)
             | (TypeData::Unknown, _) => true,
             (TypeData::Prim(a), TypeData::Prim(b)) => a == b,
+            (TypeData::LiteralStr(a), TypeData::LiteralStr(b)) => a == b,
+            (TypeData::LiteralStr(_), TypeData::Prim(crate::Prim::String)) => true,
             (TypeData::Array(_), TypeData::Array(_)) => true,
             (TypeData::Object { .. }, TypeData::Object { .. }) => true,
             (TypeData::Func { .. }, TypeData::Func { .. }) => true,

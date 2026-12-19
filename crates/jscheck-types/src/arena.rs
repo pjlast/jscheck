@@ -39,6 +39,9 @@ impl Prim {
 pub enum TypeData {
     /// A primitive JavaScript type (`number`, `string`, `boolean`, etc.).
     Prim(Prim),
+    /// A string literal refinement (`"num"`, `"str"`), subtype of `Prim(Prim::String)`,
+    /// used internally for discriminated union narrowing and dynamic property dispatch.
+    LiteralStr(String),
     /// A polymorphic / constraint-bearing type variable.
     Var(VarId),
     /// A JavaScript array type (`T[]`).
@@ -229,6 +232,10 @@ impl TypeArena {
         (var_id, ty_id)
     }
 
+    pub fn literal_str(&mut self, value: impl Into<String>) -> TypeId {
+        self.alloc(TypeData::LiteralStr(value.into()))
+    }
+
     pub fn array(&mut self, elem: TypeId) -> TypeId {
         self.alloc(TypeData::Array(elem))
     }
@@ -316,6 +323,7 @@ impl TypeArena {
                 .max()
                 .unwrap_or(0),
             TypeData::Prim(_)
+            | TypeData::LiteralStr(_)
             | TypeData::Unknown
             | TypeData::Dynamic
             | TypeData::Never

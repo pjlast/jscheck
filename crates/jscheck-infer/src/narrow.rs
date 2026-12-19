@@ -40,6 +40,12 @@ pub(crate) enum NarrowFact {
         sym: SymbolId,
         positive: bool,
     },
+    PropEqualsStr {
+        sym: SymbolId,
+        prop: String,
+        value: String,
+        positive: bool,
+    },
 }
 
 impl NarrowFact {
@@ -50,7 +56,8 @@ impl NarrowFact {
             | Self::UndefinedCheck { sym, .. }
             | Self::Truthy { sym, .. }
             | Self::HasProp { sym, .. }
-            | Self::IsArray { sym, .. } => *sym,
+            | Self::IsArray { sym, .. }
+            | Self::PropEqualsStr { sym, .. } => *sym,
         }
     }
 }
@@ -133,6 +140,16 @@ fn extract_facts_into(
                                     &bin.right, &bin.left, scoping, is_loose, positive,
                                 )
                             })
+                    {
+                        out.push(fact);
+                        return;
+                    }
+
+                    // Check discriminated property equality `obj.kind === "num"` (both sides).
+                    if let Some(fact) = extract_prop_eq_str(
+                        &bin.left, &bin.right, scoping, positive,
+                    )
+                    .or_else(|| extract_prop_eq_str(&bin.right, &bin.left, scoping, positive))
                     {
                         out.push(fact);
                     }
@@ -220,6 +237,25 @@ fn extract_nullish_pair(
         }
         _ => None,
     }
+}
+
+fn extract_prop_eq_str(
+    member_side: &Expression<'_>,
+    lit_side: &Expression<'_>,
+    scoping: &Scoping,
+    positive: bool,
+) -> Option<NarrowFact> {
+    let Expression::StaticMemberExpression(member) = member_side else {
+        return None;
+    };
+    let sym = ident_symbol(&member.object, scoping)?;
+    let value = string_literal_value(lit_side)?;
+    Some(NarrowFact::PropEqualsStr {
+        sym,
+        prop: member.property.name.as_str().to_string(),
+        value,
+        positive,
+    })
 }
 
 fn ident_symbol(expr: &Expression<'_>, scoping: &Scoping) -> Option<SymbolId> {
@@ -361,8 +397,10 @@ fn leaf_matches_fact(solver: &Solver, leaf: TypeId, fact: &NarrowFact) -> bool {
         NarrowFact::Typeof { tag, positive, .. } => {
             let matches = matches!(
                 (data, tag.as_str()),
-                (TypeData::Prim(Prim::String), "string")
-                    | (TypeData::Prim(Prim::Number), "number")
+                (
+                    TypeData::Prim(Prim::String) | TypeData::LiteralStr(_),
+                    "string"
+                ) | (TypeData::Prim(Prim::Number), "number")
                     | (TypeData::Prim(Prim::Boolean), "boolean")
                     | (TypeData::Prim(Prim::Undefined), "undefined")
                     | (TypeData::Prim(Prim::BigInt), "bigint")
@@ -417,5 +455,25 @@ fn leaf_matches_fact(solver: &Solver, leaf: TypeId, fact: &NarrowFact) -> bool {
             let is_arr = matches!(data, TypeData::Array(_));
             if *positive { is_arr } else { !is_arr }
         }
+        NarrowFact::PropEqualsStr {
+            prop,
+            value,
+            positive,
+            ..
+        } => match data {
+            TypeData::Object { fields, open } => match fields.get(prop) {
+                Some(&field_ty) => match solver.arena.get(field_ty) {
+                    TypeData::LiteralStr(lit) => {
+                        let eq = lit == value;
+                        if *positive { eq } else { !eq }
+                    }
+                    // General `string` or variable could match either branch.
+                    TypeData::Prim(Prim::String) | TypeData::Var(_) | TypeData::Unknown => true,
+                    _ => !*positive,
+                },
+                None => *open || !*positive,
+            },
+            _ => !*positive,
+        },
     }
 }
