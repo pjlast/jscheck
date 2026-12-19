@@ -10,7 +10,7 @@ Goal: A compiling Rust workspace that parses JS with `oxc_parser`, runs inline `
 
 - [x] Initialize Cargo workspace (`jscheck-types`, `jscheck-infer`, `jscheck-cli`) + CI checks (`fmt`, `clippy`, `test`).
 - [x] Integrate `oxc_parser` + `oxc_semantic` to parse `.js` files with syntax-error recovery.
-- [ ] Build the inline test runner supporting `// ^? <expected type>` hover assertions and `// @error: <substring>` diagnostic assertions.
+- [x] Build the inline test runner supporting `// ^? <expected type>` hover assertions and `// @error: <substring>` diagnostic assertions.
 - [ ] Implement `jscheck inspect <file>` CLI subcommand printing inferred types for top-level bindings.
 
 ---
