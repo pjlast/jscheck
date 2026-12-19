@@ -2,6 +2,7 @@
 //! and Success-Typing diagnostics.
 
 mod frontend;
+pub mod html;
 pub mod test_harness;
 
 use jscheck_types::Span;

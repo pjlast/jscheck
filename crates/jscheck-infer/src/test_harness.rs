@@ -33,12 +33,23 @@ struct LineInfo<'a> {
     byte_end: usize,
 }
 
-/// Run the analyzer on `source` and verify every inline assertion (`^?`, `@error`, `@no-error`),
-/// panicking with a readable report if any check fails.
+/// Run the analyzer on `source` as a `.js` file and verify every inline assertion
+/// (`^?`, `@error`, `@no-error`), panicking with a readable report if any check fails.
 pub fn assert_inline(source: &str) {
-    if let Err(failures) = check_inline(source, "test.js") {
+    assert_inline_file(source, "test.js");
+}
+
+/// Run the analyzer on `source` as an `.html` file and verify every inline assertion inside
+/// embedded `<script>` blocks, panicking with a readable report if any check fails.
+pub fn assert_inline_html(source: &str) {
+    assert_inline_file(source, "index.html");
+}
+
+/// Run the analyzer on `source` with an explicit virtual `filename` and verify every inline assertion.
+pub fn assert_inline_file(source: &str, filename: &str) {
+    if let Err(failures) = check_inline(source, filename) {
         panic!(
-            "Inline fixture failed with {} error(s):\n\n{}\n",
+            "Inline fixture `{filename}` failed with {} error(s):\n\n{}\n",
             failures.len(),
             failures.join("\n\n")
         );
@@ -425,5 +436,45 @@ const ok = 1;
         .expect_err("expected missing error failure");
         assert_eq!(err.len(), 1);
         assert!(err[0].contains("expected error containing `cannot call`"));
+    }
+
+    #[test]
+    fn supports_inline_assertions_inside_html_script_tags() {
+        assert_inline_html(
+            r#"<!doctype html>
+<html>
+  <body>
+    <script type="application/json">
+      { "not": "js" }
+    </script>
+    <script>
+      const count = 1;
+      //    ^? unknown
+      // @no-error
+    </script>
+    <script type="module">
+      export const title = "hi";
+      //           ^? unknown
+    </script>
+  </body>
+</html>
+"#,
+        );
+    }
+
+    #[test]
+    fn maps_html_script_syntax_errors_to_exact_host_line_and_column() {
+        assert_inline_html(
+            r#"<!doctype html>
+<html>
+  <body>
+    <script>
+      const broken = ;
+      //             ^ @error: Unexpected token
+    </script>
+  </body>
+</html>
+"#,
+        );
     }
 }

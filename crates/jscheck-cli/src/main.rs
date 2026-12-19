@@ -172,4 +172,19 @@ mod tests {
         let args2 = vec!["inspect".to_string(), "does_not_exist_12345.js".to_string()];
         assert_eq!(run_cli(&args2, &mut out2, &mut err2), 2);
     }
+
+    #[test]
+    fn renders_html_script_bindings_with_exact_host_line_and_column() {
+        let html = "<!doctype html>\n<html>\n<body>\n  <script>\n    const msg = 'hi';\n  </script>\n</body>\n</html>\n";
+        let result = analyze_source(html, "index.html");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        let code = render_inspect(html, "index.html", &result, &mut out, &mut err);
+        assert_eq!(code, 0);
+        assert!(err.is_empty());
+
+        let stdout = String::from_utf8(out).unwrap();
+        assert_eq!(stdout, "index.html:5:11  msg: unknown\n");
+    }
 }
