@@ -101,9 +101,9 @@ Goal: Analyze real multi-file JavaScript projects and common built-in APIs witho
 
 Goal: Deliver a snappy, modern JS IDE experience directly from the same binary.
 
-- [ ] Add `jscheck-lsp` crate (`tower-lsp` or `lsp-server`) wired to `jscheck --lsp`, registered for both `javascript` and `html` documents.
-- [ ] Support `textDocument/didOpen`, `didChange`, `didSave`, `didClose` with live diagnostic publishing.
-- [ ] Implement `textDocument/hover` showing simplified inferred types and function signatures.
-- [ ] Implement `textDocument/definition` and `textDocument/references` using `oxc_semantic` + workspace symbols.
-- [ ] Implement `textDocument/completion` using inferred structural shapes (including inferred upper bounds on uncalled function parameters!).
+- [x] Add `jscheck-lsp` crate (`tower-lsp` or `lsp-server`) wired to `jscheck --lsp`, registered for both `javascript` and `html` documents.
+- [x] Support `textDocument/didOpen`, `didChange`, `didSave`, `didClose` with live diagnostic publishing.
+- [x] Implement `textDocument/hover` showing simplified inferred types and function signatures.
+- [x] Implement `textDocument/definition` and `textDocument/references` using `oxc_semantic` + workspace symbols.
+- [x] Implement `textDocument/completion` using inferred structural shapes (including inferred upper bounds on uncalled function parameters!).
 - [ ] Benchmark latency on medium-to-large JS repositories; introduce `salsa` memoization if profiling shows cross-file invalidation bottlenecks.

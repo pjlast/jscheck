@@ -313,6 +313,7 @@ name = "jscheck-cli"
 version = "0.1.0"
 dependencies = [
  "jscheck-infer",
+ "jscheck-lsp",
  "jscheck-types",
  "jscheck-workspace",
 ]

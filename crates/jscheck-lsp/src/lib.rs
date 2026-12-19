@@ -36,6 +36,8 @@ use crate::position::{LineMap, apply_content_change, path_to_uri, uri_to_path};
 pub fn run_stdio() -> Result<(), Box<dyn Error + Send + Sync>> {
     let (connection, io_threads) = Connection::stdio();
     run_connection(&connection)?;
+    // Drop `connection` before joining so the stdio writer thread observes channel closure and exits.
+    drop(connection);
     io_threads.join()?;
     Ok(())
 }

@@ -15,6 +15,16 @@ use crate::report::{
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("--lsp" | "lsp")) {
+        return match jscheck_lsp::run_stdio() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: LSP server failed: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     match run_cli(&args, &mut stdout, &mut stderr) {
@@ -36,6 +46,13 @@ fn run_cli(args: &[String], stdout: &mut impl Write, stderr: &mut impl Write) ->
             };
             run_inspect_file(Path::new(path), stdout, stderr)
         }
+        Some("--lsp" | "lsp") => match jscheck_lsp::run_stdio() {
+            Ok(()) => 0,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: LSP server failed: {err}");
+                1
+            }
+        },
         Some("--version" | "-V") => {
             let _ = writeln!(stdout, "jscheck {}", env!("CARGO_PKG_VERSION"));
             0
@@ -56,10 +73,11 @@ fn run_cli(args: &[String], stdout: &mut impl Write, stderr: &mut impl Write) ->
 }
 
 fn help_text() -> &'static str {
-    "jscheck - dynamic-first JavaScript type inferencer & checker\n\n\
+    "jscheck - dynamic-first JavaScript type inferencer, checker, & LSP\n\n\
      USAGE:\n    \
        jscheck check [--format pretty|json] <path>...   Check JS/HTML files for guaranteed errors\n    \
        jscheck inspect <file>                           Print inferred types for bindings in a file\n    \
+       jscheck --lsp                                    Start the Language Server over stdio\n    \
        jscheck --help                                   Show this help message\n    \
        jscheck --version                                Show version\n"
 }
@@ -511,5 +529,16 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn help_documents_check_inspect_and_lsp_flags() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run_cli(&["--help".to_string()], &mut out, &mut err), 0);
+        let help = String::from_utf8(out).unwrap();
+        assert!(help.contains("jscheck check"));
+        assert!(help.contains("jscheck inspect"));
+        assert!(help.contains("jscheck --lsp"));
     }
 }
