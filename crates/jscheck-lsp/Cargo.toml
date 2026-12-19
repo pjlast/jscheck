@@ -1,0 +1,16 @@
+[package]
+name = "jscheck-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jscheck-infer = { path = "../jscheck-infer" }
+jscheck-types = { path = "../jscheck-types" }
+jscheck-workspace = { path = "../jscheck-workspace" }
+lsp-server.workspace = true
+lsp-types.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

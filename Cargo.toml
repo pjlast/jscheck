@@ -4,6 +4,7 @@ members = [
     "crates/jscheck-types",
     "crates/jscheck-infer",
     "crates/jscheck-workspace",
+    "crates/jscheck-lsp",
     "crates/jscheck-cli",
 ]
 
@@ -13,6 +14,8 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+lsp-server = "0.10.0"
+lsp-types = "0.97.0"
 oxc_allocator = "0.163.0"
 oxc_ast = "0.163.0"
 oxc_diagnostics = "0.163.0"
@@ -20,6 +23,7 @@ oxc_parser = "0.163.0"
 oxc_resolver = "11.25.0"
 oxc_semantic = "0.163.0"
 oxc_span = "0.163.0"
+serde_json = "1.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
