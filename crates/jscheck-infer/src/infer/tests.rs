@@ -1,0 +1,658 @@
+use crate::test_harness::{assert_inline, assert_inline_html};
+
+#[test]
+fn infers_primitive_literals_and_bindings() {
+    assert_inline(
+        r#"
+const s = "hello";
+//    ^? string
+
+const n = 42;
+//    ^? number
+
+const b = true;
+//    ^? boolean
+
+const z = null;
+//    ^? null
+
+const u = undefined;
+//    ^? undefined
+
+const big = 10n;
+//    ^? bigint
+
+const tpl = `hello ${s}`;
+//    ^? string
+
+let empty;
+//  ^? undefined
+"#,
+    );
+}
+
+#[test]
+fn resolves_variable_references_and_block_shadowing() {
+    assert_inline(
+        r#"
+const x = "outer";
+const copy = x;
+//    ^? string
+//           ^? string
+{
+  const x = 123;
+  const inner = x;
+  //    ^? number
+  //            ^? number
+}
+const after = x;
+//    ^? string
+"#,
+    );
+}
+
+#[test]
+fn infers_array_literals_unions_spreads_and_indexing() {
+    assert_inline(
+        r#"
+const nums = [1, 2, 3];
+//    ^? number[]
+
+const mixed = [1, "a", true];
+//    ^? (number | string | boolean)[]
+
+const empty = [];
+//    ^? unknown[]
+
+const extended = [...nums, "end"];
+//    ^? (number | string)[]
+
+const first = nums[0];
+//    ^? number
+"#,
+    );
+}
+
+#[test]
+fn infers_object_literals_spreads_and_property_reads() {
+    assert_inline(
+        r#"
+const user = { name: "Ada", age: 36 };
+//    ^? { age: number, name: string }
+
+const name = user.name;
+//    ^? string
+//                ^? string
+
+const viaKey = user["age"];
+//    ^? number
+
+const missing = user.nonexistent;
+//    ^? undefined
+
+const nested = { profile: user, active: true };
+const deepName = nested.profile.name;
+//    ^? string
+
+const updated = { ...user, age: "thirty-six", active: true };
+//    ^? { active: boolean, age: string, name: string }
+"#,
+    );
+}
+
+#[test]
+fn infers_polymorphic_wrap_and_isolates_call_sites() {
+    assert_inline(
+        r#"
+function wrap(x) {
+//       ^? <T>(T) => T[]
+  return [x];
+}
+
+const a = wrap("hello");
+//    ^? string[]
+
+const b = wrap(42);
+//    ^? number[]
+
+const c = wrap({ ok: true });
+//    ^? { ok: boolean }[]
+"#,
+    );
+}
+
+#[test]
+fn infers_arrow_functions_closures_and_higher_order_combinators() {
+    assert_inline(
+        r#"
+const id = (x) => x;
+//    ^? <T>(T) => T
+
+const apply = (fn, x) => fn(x);
+//    ^? <T, U>((T) => U, T) => U
+
+const wrap = (x) => [x];
+const wrapped = apply(wrap, "hi");
+//    ^? string[]
+
+const compose = (f, g) => (x) => f(g(x));
+const doubleWrap = compose(wrap, wrap);
+const nested = doubleWrap(7);
+//    ^? number[][]
+
+const nestedStr = doubleWrap("ok");
+//    ^? string[][]
+
+function makeGetter(val) {
+  return () => val;
+}
+const getNum = makeGetter(99);
+const num = getNum();
+//    ^? number
+"#,
+    );
+}
+
+#[test]
+fn infers_backward_usage_constraints_on_uncalled_functions() {
+    assert_inline(
+        r#"
+export function greet(user) {
+//              ^? <T>({ name: { toUpperCase: () => T } }) => T
+//                    ^? { name: { toUpperCase: () => unknown } }
+  return user.name.toUpperCase();
+}
+
+function summarize(item) {
+//                 ^? { age: unknown, name: unknown }
+  return [item.name, item.age];
+}
+"#,
+    );
+}
+
+#[test]
+fn supports_function_hoisting_and_object_methods() {
+    assert_inline(
+        r#"
+const before = box("early");
+//    ^? string[]
+
+function box(v) {
+  return [v];
+}
+
+const helpers = {
+  pair(a, b) {
+    return { first: a, second: b };
+  },
+};
+
+const p = helpers.pair(1, "two");
+//    ^? { first: number, second: string }
+"#,
+    );
+}
+
+#[test]
+fn infers_destructuring_defaults_rest_params_and_variadic_trace() {
+    assert_inline(
+        r#"
+const user = { name: "Ada", age: 36, active: true };
+const { name, age: years, ...restObj } = user;
+//      ^? string
+//                 ^? number
+//                           ^? { active: boolean }
+
+const { missing = "fallback", age = "ignored" } = user;
+//      ^? string
+//                            ^? number
+
+const [first, second, ...tail] = [10, 20, 30];
+//     ^? number
+//            ^? number
+//                       ^? number[]
+
+function getName({ name }) {
+//       ^? <T>({ name: T }) => T
+  return name;
+}
+const n = getName({ name: "Grace", rank: 1 });
+//    ^? string
+
+function head([x]) {
+//       ^? <T>(T[]) => T
+  return x;
+}
+const h = head(["first", "second"]);
+//    ^? string
+
+function collect(...xs) {
+//       ^? <T>(...T[]) => T[]
+  return xs;
+}
+const nums = collect(1, 2, 3);
+//    ^? number[]
+const mixed = collect(1, "two");
+//    ^? (number | string)[]
+
+function withDefault(x = 0) {
+  return x;
+}
+const defStr = withDefault("hi");
+//    ^? number | string
+
+// Variadic higher-order wrapper preserving polymorphism (TEST_CORPUS §1)!
+function wrap(x) {
+  return [x];
+}
+function trace(fn) {
+  return (...args) => fn(...args);
+}
+const tracedWrap = trace(wrap);
+const c = tracedWrap(true);
+//    ^? boolean[]
+const d = tracedWrap("hello");
+//    ^? string[]
+"#,
+    );
+}
+
+#[test]
+fn infers_deferred_polymorphic_add_and_operators() {
+    assert_inline(
+        r#"
+function add(a, b) {
+  return a + b;
+}
+
+const n = add(1, 2);
+//    ^? number
+
+const s = add("foo", "bar");
+//    ^? string
+
+const mixed = add("count: ", 5);
+//    ^? string
+
+const big = add(1n, 2n);
+//    ^? bigint
+
+// Chained deferred `+` must instantiate transitively!
+function add3(a, b, c) {
+  return a + b + c;
+}
+const n3 = add3(1, 2, 3);
+//    ^? number
+const s3 = add3(1, 2, "!");
+//    ^? string
+
+const diff = 10 - 3;
+//    ^? number
+const cmp = 1 < 2;
+//    ^? boolean
+const neg = !cmp;
+//    ^? boolean
+const tag = typeof n;
+//    ^? string
+
+const fallback1 = null ?? "default";
+//    ^? string
+const fallback2 = 42 ?? "default";
+//    ^? number
+const orVal = undefined || true;
+//    ^? boolean
+"#,
+    );
+}
+
+#[test]
+fn infers_branches_ternary_switch_ssa_phi_and_never_propagation() {
+    assert_inline(
+        r#"
+function pick(flag) {
+  if (flag) {
+    return 1;
+  } else {
+    return "one";
+  }
+}
+const p = pick(true);
+//    ^? number | string
+
+function maybe(flag) {
+  if (flag) {
+    return 1;
+  }
+}
+const m = maybe(true);
+//    ^? number | undefined
+
+function fail() {
+  throw "boom";
+}
+const dead = fail();
+//    ^? never
+
+function guardReturn(flag) {
+  if (flag) {
+    throw "bad";
+  }
+  return 42;
+}
+const ok = guardReturn(false);
+//    ^? number
+
+const tern = true ? 1 : "hi";
+//    ^? number | string
+
+// SSA-style phi merge across if/else reassignment
+function phiMerge(flag) {
+  let out = null;
+  if (flag) {
+    out = 10;
+  } else {
+    out = "ten";
+  }
+  return out;
+}
+const merged = phiMerge(true);
+//    ^? number | string
+
+// Exhaustive switch with default produces no spurious `undefined`
+function switchTest(k) {
+  switch (k) {
+    case 1:
+      return "a";
+    case 2:
+      return 2;
+    default:
+      return true;
+  }
+}
+const sw = switchTest(1);
+//    ^? number | string | boolean
+"#,
+    );
+}
+
+#[test]
+fn narrows_types_across_typeof_nullish_truthiness_in_and_is_array() {
+    assert_inline(
+        r#"
+// typeof narrowing on a concrete union
+const mixed = true ? "hi" : 42;
+if (typeof mixed === "string") {
+  const s = mixed;
+  //    ^? string
+} else {
+  const n = mixed;
+  //    ^? number
+}
+
+// Early-return typeof guard narrows the remainder of the function!
+function onlyString(v) {
+  if (typeof v !== "string") {
+    return "fallback";
+  }
+  const narrowed = v;
+  //    ^? string
+  return narrowed;
+}
+const r = onlyString(123);
+//    ^? string
+
+// Nullish narrowing (`!= null` strips both null and undefined)
+const maybe = true ? "ok" : (false ? null : undefined);
+if (maybe != null) {
+  const present = maybe;
+  //    ^? string
+} else {
+  const absent = maybe;
+  //    ^? null | undefined
+}
+
+// Truthiness guard & compound `&&`
+if (maybe) {
+  const truthy = maybe;
+  //    ^? string
+}
+
+// `"prop" in obj` narrowing on structural union
+const shape = true ? { radius: 10 } : { width: 5, height: 8 };
+if ("radius" in shape) {
+  const rad = shape.radius;
+  //    ^? number
+} else {
+  const w = shape.width;
+  //    ^? number
+}
+
+// `Array.isArray(x)` narrowing
+const arrOrStr = true ? [1, 2] : "hello";
+if (Array.isArray(arrOrStr)) {
+  const first = arrOrStr[0];
+  //    ^? number
+} else {
+  const strVal = arrOrStr;
+  //    ^? string
+}
+
+// Ternary narrowing
+const ternNarrow = typeof mixed === "number" ? mixed : 0;
+//    ^? number
+"#,
+    );
+}
+
+#[test]
+fn supports_discriminated_unions_and_correlated_union_dispatch() {
+    assert_inline(
+        r#"
+// Discriminated union narrowing (`msg.kind === "num"`)
+const msg = true ? { kind: "num", val: 3.14 } : { kind: "str", val: "ok" };
+if (msg.kind === "num") {
+  const numVal = msg.val;
+  //    ^? number
+} else {
+  const strVal = msg.val;
+  //    ^? string
+}
+
+// Correlated union dispatch (strict TypeScript rejects this, jscheck handles it!)
+const handlers = {
+  num: (x) => x + 1,
+  str: (x) => x + "!",
+};
+
+function dispatch(m) {
+  return handlers[m.kind](m.val);
+  // @no-error
+}
+
+const r1 = dispatch({ kind: "num", val: 3.14 });
+//    ^? number
+
+const r2 = dispatch({ kind: "str", val: "ok" });
+//    ^? string
+
+// Direct dispatch on a discriminated union without losing correlation!
+const direct = handlers[msg.kind](msg.val);
+//    ^? number | string
+// @no-error
+
+// Dynamic computed key lookup on an object table
+function lookup(obj, key) {
+  return obj[key];
+}
+const looked = lookup({ a: 1, b: "two" }, "b");
+//    ^? string
+"#,
+    );
+}
+
+#[test]
+fn infers_loops_fixed_point_widening_and_for_of_for_in() {
+    assert_inline(
+        r#"
+// for..of over typed array and string
+const nums = [1, 2, 3];
+for (const n of nums) {
+  const doubled = n * 2;
+  //    ^? number
+  const item = n;
+  //    ^? number
+}
+
+for (const ch of "abc") {
+  const letter = ch;
+  //    ^? string
+}
+
+// for..in keys are always strings
+const obj = { a: 1, b: 2 };
+for (const k in obj) {
+  const key = k;
+  //    ^? string
+}
+
+// Loop-carried reassignment widens across iterations via fixed-point merge
+function loopWiden(limit) {
+  let val = 0;
+  for (let i = 0; i < limit; i++) {
+    val = "changed";
+  }
+  return val;
+}
+const widened = loopWiden(5);
+//    ^? number | string
+
+// while loop narrowing on exit (`while (x != null)` leaves `x` narrowed to nullish)
+const maybeNum = true ? 10 : null;
+let cur = maybeNum;
+while (cur != null) {
+  const active = cur;
+  //    ^? number
+  cur = null;
+}
+"#,
+    );
+}
+
+#[test]
+fn infers_direct_mutual_and_structurally_growing_recursion_safely() {
+    assert_inline(
+        r#"
+// Direct numeric recursion
+function fact(n) {
+  return n <= 1 ? 1 : n * fact(n - 1);
+}
+const f = fact(5);
+//    ^? number
+
+// Mutual recursion (TEST_CORPUS §5)
+function isEven(n) {
+  return n === 0 ? true : isOdd(n - 1);
+}
+function isOdd(n) {
+  return n === 0 ? false : isEven(n - 1);
+}
+const even = isEven(4);
+//    ^? boolean
+const odd = isOdd(3);
+//    ^? boolean
+
+// Structurally growing recursion — MUST terminate via recursive type μT!
+function nest(n) {
+  return n <= 0 ? 0 : [nest(n - 1)];
+}
+const nested = nest(10);
+//    ^? number | (μT. number | T[])[]
+// @no-error
+"#,
+    );
+}
+
+#[test]
+fn terminates_cleanly_on_y_combinator_self_application() {
+    assert_inline(
+        r#"
+const Y = (f) => ((x) => f((y) => x(x)(y)))((x) => f((y) => x(x)(y)));
+// @no-error
+"#,
+    );
+}
+
+#[test]
+fn shares_classic_script_scope_and_isolates_module_scripts_in_html() {
+    assert_inline_html(
+        r#"<!doctype html>
+<html>
+  <body>
+    <script type="application/json">
+      { "version": 1, "enabled": true }
+    </script>
+
+    <!-- Classic script #1 defines a polymorphic helper in document scope -->
+    <script>
+      function wrap(x) {
+      //       ^? <T>(T) => T[]
+        return [x];
+      }
+      const sharedVal = "from-script-1";
+    </script>
+
+    <!-- Classic script #2 sees `wrap` and `sharedVal` from script #1 -->
+    <script>
+      const items = wrap("hello");
+      //    ^? string[]
+      const nums = wrap(42);
+      //    ^? number[]
+      const copy = sharedVal;
+      //    ^? string
+    </script>
+
+    <!-- Module script can read globals but keeps its own bindings isolated -->
+    <script type="module">
+      const localOnly = 42;
+      //    ^? number
+      const wrappedLocal = wrap(localOnly);
+      //    ^? number[]
+    </script>
+
+    <!-- Subsequent scripts MUST NOT see `localOnly` from the module script -->
+    <script>
+      const leaked = localOnly;
+      //    ^? unknown
+    </script>
+  </body>
+</html>
+"#,
+    );
+}
+
+#[test]
+fn infers_polymorphic_functions_inside_html_script_tags() {
+    assert_inline_html(
+        r#"<!doctype html>
+<html>
+  <body>
+    <script>
+      function wrap(x) {
+      //       ^? <T>(T) => T[]
+        return [x];
+      }
+      const greeting = wrap("hello");
+      //    ^? string[]
+      const nums = wrap(42);
+      //    ^? number[]
+    </script>
+    <script type="module">
+      export const port = 8080;
+      //           ^? number
+    </script>
+  </body>
+</html>
+"#,
+    );
+}

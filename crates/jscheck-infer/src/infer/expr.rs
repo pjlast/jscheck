@@ -1,0 +1,585 @@
+//! Expression inference: literals, functions, calls, operators, arrays, objects, and assignments.
+
+use std::collections::BTreeMap;
+
+use jscheck_types::{Polarity, Span, TypeData, TypeId};
+use oxc_ast::ast::{
+    Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression,
+    AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator,
+    CallExpression, ConditionalExpression, Expression, FormalParameters, FunctionBody,
+    LogicalExpression, LogicalOperator, ObjectExpression, ObjectPropertyKind, UnaryExpression,
+    UnaryOperator,
+};
+
+use crate::narrow::extract_facts;
+
+use super::{
+    BindingEntry, InferCtx, ReturnFrame, Undefinedness, static_property_key, static_string_key,
+};
+
+impl<'a, 'e> InferCtx<'a, 'e> {
+    pub(super) fn infer_expression(&mut self, expr: &'a Expression<'a>) -> TypeId {
+        let span = self.span_of(expr);
+        let ty = match expr {
+            Expression::StringLiteral(s) => s
+                .value
+                .as_str()
+                .map(|val| self.solver.arena.literal_str(val))
+                .unwrap_or_else(|| self.solver.arena.string()),
+            Expression::TemplateLiteral(tpl) => {
+                for sub_expr in &tpl.expressions {
+                    self.infer_expression(sub_expr);
+                }
+                self.solver.arena.string()
+            }
+            Expression::NumericLiteral(_) => self.solver.arena.number(),
+            Expression::BooleanLiteral(_) => self.solver.arena.boolean(),
+            Expression::NullLiteral(_) => self.solver.arena.null(),
+            Expression::BigIntLiteral(_) => self.solver.arena.bigint(),
+            Expression::ParenthesizedExpression(paren) => self.infer_expression(&paren.expression),
+            Expression::Identifier(ident) => {
+                let ref_id = ident.reference_id();
+                if let Some(sym_id) = self.scoping.get_reference(ref_id).symbol_id() {
+                    self.lookup_symbol(sym_id)
+                } else if ident.name.as_str() == "undefined" {
+                    self.solver.arena.undefined()
+                } else if self.read_globals
+                    && let Some(&entry) = self.globals.get(ident.name.as_str())
+                {
+                    self.resolve_entry(entry)
+                } else {
+                    self.solver.arena.unknown()
+                }
+            }
+            Expression::ArrayExpression(arr) => self.infer_array_expression(arr, span),
+            Expression::ObjectExpression(obj) => self.infer_object_expression(obj),
+            Expression::StaticMemberExpression(member) => {
+                let obj_ty = self.infer_expression(&member.object);
+                let prop_name = member.property.name.as_str().to_string();
+                let prop_span = self.shift_raw_span(member.property.span);
+                let prop_ty = self.constrain_property_read(obj_ty, prop_name, span);
+                self.hover_types
+                    .push((prop_span, prop_ty, Polarity::Positive));
+                prop_ty
+            }
+            Expression::ComputedMemberExpression(member) => {
+                let obj_ty = self.infer_expression(&member.object);
+                let key_ty = self.infer_expression(&member.expression);
+                if let Some(prop_name) = static_string_key(&member.expression) {
+                    self.constrain_property_read(obj_ty, prop_name, span)
+                } else if matches!(
+                    self.solver.arena.get(key_ty),
+                    TypeData::Prim(jscheck_types::Prim::Number)
+                ) {
+                    let (_, elem_ty) = self.solver.arena.fresh_var(self.level, span);
+                    let arr_req = self.solver.arena.array(elem_ty);
+                    if matches!(self.solver.arena.get(obj_ty), TypeData::Array(_)) {
+                        self.solver.constrain(obj_ty, arr_req, span);
+                        elem_ty
+                    } else {
+                        self.solver.arena.unknown()
+                    }
+                } else {
+                    let (_, out) = self.solver.arena.fresh_var(self.level, span);
+                    self.solver.add_deferred_get_prop(obj_ty, key_ty, out, span);
+                    out
+                }
+            }
+            Expression::FunctionExpression(func) => {
+                let outer_level = self.level;
+                self.level += 1;
+                let self_pre = func.id.as_ref().and_then(|id| {
+                    let sym_id = id.symbol_id.get()?;
+                    let (_, placeholder) = self
+                        .solver
+                        .arena
+                        .fresh_var(self.level, self.shift_raw_span(id.span));
+                    self.symbols.insert(sym_id, BindingEntry::Mono(placeholder));
+                    Some((sym_id, placeholder, self.shift_raw_span(id.span)))
+                });
+                let fn_ty = self.infer_function_parts(&func.params, func.body.as_deref());
+                if let Some((sym_id, placeholder, id_span)) = self_pre {
+                    self.solver.constrain(fn_ty, placeholder, id_span);
+                    self.symbols.insert(sym_id, BindingEntry::Mono(fn_ty));
+                }
+                self.level = outer_level;
+                fn_ty
+            }
+            Expression::ArrowFunctionExpression(arrow) => self.infer_arrow_function(arrow),
+            Expression::CallExpression(call) => self.infer_call_expression(call, span),
+            Expression::BinaryExpression(bin) => self.infer_binary_expression(bin, span),
+            Expression::UnaryExpression(unary) => self.infer_unary_expression(unary),
+            Expression::LogicalExpression(logical) => self.infer_logical_expression(logical, span),
+            Expression::ConditionalExpression(cond) => {
+                self.infer_conditional_expression(cond, span)
+            }
+            Expression::AssignmentExpression(assign) => {
+                self.infer_assignment_expression(assign, span)
+            }
+            Expression::UpdateExpression(_) => self.solver.arena.number(),
+            _ => self.solver.arena.unknown(),
+        };
+
+        self.hover_types.push((span, ty, Polarity::Positive));
+        ty
+    }
+
+    fn infer_arrow_function(&mut self, arrow: &'a ArrowFunctionExpression<'a>) -> TypeId {
+        let outer_level = self.level;
+        self.level += 1;
+        let (param_tys, rest_ty) = self.bind_parameters(&arrow.params);
+        let (_, ret_ty) = self
+            .solver
+            .arena
+            .fresh_var(self.level, self.shift_raw_span(arrow.span));
+
+        let prev_terminated = self.terminated;
+        self.terminated = false;
+        match &arrow.body {
+            ArrowFunctionBody::FunctionBody(body) => {
+                self.return_stack.push(ReturnFrame {
+                    ret_ty,
+                    saw_return: false,
+                });
+                self.infer_statements(&body.statements);
+                let frame = self.return_stack.pop().expect("return frame balanced");
+                let body_span = self.shift_raw_span(arrow.span);
+                self.finalize_function_return(frame, body_span);
+            }
+            _ => {
+                if let Some(expr) = arrow.body.as_expression() {
+                    let body_ty = self.infer_expression(expr);
+                    self.solver.constrain(body_ty, ret_ty, self.span_of(expr));
+                }
+            }
+        }
+        self.terminated = prev_terminated;
+
+        self.level = outer_level;
+        self.solver.arena.func_with_rest(param_tys, rest_ty, ret_ty)
+    }
+
+    pub(super) fn infer_function_parts(
+        &mut self,
+        params: &'a FormalParameters<'a>,
+        body: Option<&'a FunctionBody<'a>>,
+    ) -> TypeId {
+        let (param_tys, rest_ty) = self.bind_parameters(params);
+        let body_span = body
+            .map(|b| self.shift_raw_span(b.span))
+            .unwrap_or_else(|| self.shift_raw_span(params.span));
+        let (_, ret_ty) = self.solver.arena.fresh_var(self.level, body_span);
+
+        let prev_terminated = self.terminated;
+        self.terminated = false;
+        if let Some(body) = body {
+            self.return_stack.push(ReturnFrame {
+                ret_ty,
+                saw_return: false,
+            });
+            self.infer_statements(&body.statements);
+            let frame = self.return_stack.pop().expect("return frame balanced");
+            self.finalize_function_return(frame, body_span);
+        } else {
+            let undef = self.solver.arena.undefined();
+            self.solver.constrain(undef, ret_ty, body_span);
+        }
+        self.terminated = prev_terminated;
+
+        self.solver.arena.func_with_rest(param_tys, rest_ty, ret_ty)
+    }
+
+    fn finalize_function_return(&mut self, frame: ReturnFrame, span: Span) {
+        if !self.terminated {
+            // Execution can fall off the end of the function body → implicit `undefined`.
+            let undef = self.solver.arena.undefined();
+            self.solver.constrain(undef, frame.ret_ty, span);
+        } else if !frame.saw_return {
+            // Function terminated unconditionally without returning (e.g. `throw`).
+            let never = self.solver.arena.never();
+            self.solver.constrain(never, frame.ret_ty, span);
+        }
+    }
+
+    fn infer_call_expression(&mut self, call: &'a CallExpression<'a>, span: Span) -> TypeId {
+        // Detect correlated union dispatch: `table[src.key](src.val)`.
+        if let Some(ret_ty) = self.try_infer_correlated_dispatch(call, span) {
+            return ret_ty;
+        }
+
+        let callee_ty = self.infer_expression(&call.callee);
+        let mut arg_tys = Vec::with_capacity(call.arguments.len());
+        let mut spread_elem: Option<TypeId> = None;
+        for arg in &call.arguments {
+            match arg {
+                Argument::SpreadElement(spread) => {
+                    let spread_span = self.shift_raw_span(spread.span);
+                    let spread_ty = self.infer_expression(&spread.argument);
+                    let elem_ty = match spread_elem {
+                        Some(existing) => existing,
+                        None => {
+                            let (_, fresh) = self.solver.arena.fresh_var(self.level, spread_span);
+                            spread_elem = Some(fresh);
+                            fresh
+                        }
+                    };
+                    let req_arr = self.solver.arena.array(elem_ty);
+                    self.solver.constrain(spread_ty, req_arr, spread_span);
+                }
+                _ => {
+                    if let Some(expr) = arg.as_expression() {
+                        let expr_ty = self.infer_expression(expr);
+                        if let Some(elem_ty) = spread_elem {
+                            self.solver.constrain(expr_ty, elem_ty, self.span_of(expr));
+                        } else {
+                            arg_tys.push(expr_ty);
+                        }
+                    } else if spread_elem.is_none() {
+                        arg_tys.push(self.solver.arena.unknown());
+                    }
+                }
+            }
+        }
+
+        let (_, ret_ty) = self.solver.arena.fresh_var(self.level, span);
+        let call_expect = self
+            .solver
+            .arena
+            .func_with_rest(arg_tys, spread_elem, ret_ty);
+        self.solver.constrain(callee_ty, call_expect, span);
+        ret_ty
+    }
+
+    fn try_infer_correlated_dispatch(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        span: Span,
+    ) -> Option<TypeId> {
+        let Expression::ComputedMemberExpression(callee_member) = &call.callee else {
+            return None;
+        };
+        let Expression::StaticMemberExpression(key_member) = &callee_member.expression else {
+            return None;
+        };
+        let Expression::Identifier(src_key_ident) = &key_member.object else {
+            return None;
+        };
+        if call.arguments.len() != 1 {
+            return None;
+        }
+        let arg_expr = call.arguments[0].as_expression()?;
+        let Expression::StaticMemberExpression(val_member) = arg_expr else {
+            return None;
+        };
+        let Expression::Identifier(src_val_ident) = &val_member.object else {
+            return None;
+        };
+
+        let key_sym = self
+            .scoping
+            .get_reference(src_key_ident.reference_id())
+            .symbol_id()?;
+        let val_sym = self
+            .scoping
+            .get_reference(src_val_ident.reference_id())
+            .symbol_id()?;
+        if key_sym != val_sym {
+            return None;
+        }
+
+        let table_ty = self.infer_expression(&callee_member.object);
+        let src_ty = self.lookup_symbol(key_sym);
+        let (_, ret_ty) = self.solver.arena.fresh_var(self.level, span);
+        self.solver.add_deferred_correlated_call(
+            table_ty,
+            src_ty,
+            key_member.property.name.as_str().to_string(),
+            val_member.property.name.as_str().to_string(),
+            ret_ty,
+            span,
+        );
+        Some(ret_ty)
+    }
+
+    fn infer_binary_expression(&mut self, bin: &'a BinaryExpression<'a>, span: Span) -> TypeId {
+        let lhs = self.infer_expression(&bin.left);
+        let rhs = self.infer_expression(&bin.right);
+        match bin.operator {
+            BinaryOperator::Addition => {
+                let (_, out) = self.solver.arena.fresh_var(self.level, span);
+                self.solver.add_deferred_add(lhs, rhs, out, span);
+                out
+            }
+            BinaryOperator::Subtraction
+            | BinaryOperator::Multiplication
+            | BinaryOperator::Division
+            | BinaryOperator::Remainder
+            | BinaryOperator::Exponential
+            | BinaryOperator::ShiftLeft
+            | BinaryOperator::ShiftRight
+            | BinaryOperator::ShiftRightZeroFill
+            | BinaryOperator::BitwiseOR
+            | BinaryOperator::BitwiseXOR
+            | BinaryOperator::BitwiseAnd => {
+                if matches!(
+                    (self.solver.arena.get(lhs), self.solver.arena.get(rhs)),
+                    (
+                        TypeData::Prim(jscheck_types::Prim::BigInt),
+                        TypeData::Prim(jscheck_types::Prim::BigInt)
+                    )
+                ) {
+                    self.solver.arena.bigint()
+                } else {
+                    self.solver.arena.number()
+                }
+            }
+            BinaryOperator::Equality
+            | BinaryOperator::Inequality
+            | BinaryOperator::StrictEquality
+            | BinaryOperator::StrictInequality
+            | BinaryOperator::LessThan
+            | BinaryOperator::LessEqualThan
+            | BinaryOperator::GreaterThan
+            | BinaryOperator::GreaterEqualThan
+            | BinaryOperator::In
+            | BinaryOperator::Instanceof => self.solver.arena.boolean(),
+        }
+    }
+
+    fn infer_unary_expression(&mut self, unary: &'a UnaryExpression<'a>) -> TypeId {
+        let _arg = self.infer_expression(&unary.argument);
+        match unary.operator {
+            UnaryOperator::LogicalNot | UnaryOperator::Delete => self.solver.arena.boolean(),
+            UnaryOperator::Typeof => self.solver.arena.string(),
+            UnaryOperator::UnaryPlus | UnaryOperator::UnaryNegation | UnaryOperator::BitwiseNot => {
+                self.solver.arena.number()
+            }
+            UnaryOperator::Void => self.solver.arena.undefined(),
+        }
+    }
+
+    fn infer_logical_expression(
+        &mut self,
+        logical: &'a LogicalExpression<'a>,
+        span: Span,
+    ) -> TypeId {
+        let lhs = self.infer_expression(&logical.left);
+        let rhs = self.infer_expression(&logical.right);
+        match logical.operator {
+            LogicalOperator::Coalesce => {
+                let mut visited = Vec::new();
+                match self.classify_nullishness(lhs, &mut visited) {
+                    Undefinedness::Always => rhs,
+                    Undefinedness::Never => lhs,
+                    Undefinedness::Maybe => {
+                        let (_, out) = self.solver.arena.fresh_var(self.level, span);
+                        let non_nullish = self.strip_nullish(lhs);
+                        self.solver.constrain(non_nullish, out, span);
+                        self.solver.constrain(rhs, out, span);
+                        out
+                    }
+                }
+            }
+            LogicalOperator::Or => {
+                let mut visited = Vec::new();
+                match self.classify_nullishness(lhs, &mut visited) {
+                    Undefinedness::Always => rhs,
+                    _ => {
+                        let (_, out) = self.solver.arena.fresh_var(self.level, span);
+                        let non_nullish = self.strip_nullish(lhs);
+                        self.solver.constrain(non_nullish, out, span);
+                        self.solver.constrain(rhs, out, span);
+                        out
+                    }
+                }
+            }
+            LogicalOperator::And => {
+                let mut visited = Vec::new();
+                match self.classify_nullishness(lhs, &mut visited) {
+                    Undefinedness::Always => lhs,
+                    _ => {
+                        let (_, out) = self.solver.arena.fresh_var(self.level, span);
+                        self.solver.constrain(lhs, out, span);
+                        self.solver.constrain(rhs, out, span);
+                        out
+                    }
+                }
+            }
+        }
+    }
+
+    fn infer_conditional_expression(
+        &mut self,
+        cond: &'a ConditionalExpression<'a>,
+        span: Span,
+    ) -> TypeId {
+        self.infer_expression(&cond.test);
+        let base_symbols = self.symbols.clone();
+        let then_facts = extract_facts(&cond.test, self.scoping, true);
+        let else_facts = extract_facts(&cond.test, self.scoping, false);
+
+        self.apply_narrow_facts(&then_facts);
+        let cons_ty = self.infer_expression(&cond.consequent);
+        let cons_symbols = std::mem::replace(&mut self.symbols, base_symbols);
+
+        self.apply_narrow_facts(&else_facts);
+        let alt_ty = self.infer_expression(&cond.alternate);
+        let alt_symbols = std::mem::take(&mut self.symbols);
+
+        self.symbols = self.merge_env_list(vec![cons_symbols, alt_symbols], span);
+
+        let (_, out) = self.solver.arena.fresh_var(self.level, span);
+        self.solver
+            .constrain(cons_ty, out, self.span_of(&cond.consequent));
+        self.solver
+            .constrain(alt_ty, out, self.span_of(&cond.alternate));
+        out
+    }
+
+    fn infer_assignment_expression(
+        &mut self,
+        assign: &'a AssignmentExpression<'a>,
+        span: Span,
+    ) -> TypeId {
+        let rhs_ty = self.infer_expression(&assign.right);
+        let new_ty = match assign.operator {
+            AssignmentOperator::Assign => rhs_ty,
+            AssignmentOperator::Addition => {
+                let lhs_ty = self.read_assignment_target(&assign.left);
+                let (_, out) = self.solver.arena.fresh_var(self.level, span);
+                self.solver.add_deferred_add(lhs_ty, rhs_ty, out, span);
+                out
+            }
+            AssignmentOperator::Subtraction
+            | AssignmentOperator::Multiplication
+            | AssignmentOperator::Division
+            | AssignmentOperator::Remainder
+            | AssignmentOperator::Exponential
+            | AssignmentOperator::ShiftLeft
+            | AssignmentOperator::ShiftRight
+            | AssignmentOperator::ShiftRightZeroFill
+            | AssignmentOperator::BitwiseOR
+            | AssignmentOperator::BitwiseXOR
+            | AssignmentOperator::BitwiseAnd => self.solver.arena.number(),
+            AssignmentOperator::LogicalAnd
+            | AssignmentOperator::LogicalOr
+            | AssignmentOperator::LogicalNullish => {
+                let lhs_ty = self.read_assignment_target(&assign.left);
+                let (_, out) = self.solver.arena.fresh_var(self.level, span);
+                self.solver.constrain(lhs_ty, out, span);
+                self.solver.constrain(rhs_ty, out, span);
+                out
+            }
+        };
+
+        if let AssignmentTarget::AssignmentTargetIdentifier(ident) = &assign.left {
+            let ref_id = ident.reference_id();
+            if let Some(sym_id) = self.scoping.get_reference(ref_id).symbol_id() {
+                self.record_symbol(sym_id, BindingEntry::Mono(new_ty));
+                self.hover_types.push((
+                    self.shift_raw_span(ident.span),
+                    new_ty,
+                    Polarity::Positive,
+                ));
+            }
+        }
+        new_ty
+    }
+
+    fn read_assignment_target(&mut self, target: &AssignmentTarget<'_>) -> TypeId {
+        if let AssignmentTarget::AssignmentTargetIdentifier(ident) = target {
+            let ref_id = ident.reference_id();
+            if let Some(sym_id) = self.scoping.get_reference(ref_id).symbol_id() {
+                return self.lookup_symbol(sym_id);
+            }
+        }
+        self.solver.arena.unknown()
+    }
+
+    fn infer_array_expression(&mut self, arr: &'a ArrayExpression<'a>, span: Span) -> TypeId {
+        let (_, elem_var) = self.solver.arena.fresh_var(self.level, span);
+        for elem in &arr.elements {
+            match elem {
+                ArrayExpressionElement::SpreadElement(spread) => {
+                    let spread_ty = self.infer_expression(&spread.argument);
+                    let req_arr = self.solver.arena.array(elem_var);
+                    self.solver
+                        .constrain(spread_ty, req_arr, self.shift_raw_span(spread.span));
+                }
+                ArrayExpressionElement::Elision(elision) => {
+                    let undef = self.solver.arena.undefined();
+                    self.solver
+                        .constrain(undef, elem_var, self.shift_raw_span(elision.span));
+                }
+                _ => {
+                    if let Some(expr) = elem.as_expression() {
+                        let expr_ty = self.infer_expression(expr);
+                        self.solver.constrain(expr_ty, elem_var, self.span_of(expr));
+                    }
+                }
+            }
+        }
+        self.solver.arena.array(elem_var)
+    }
+
+    fn infer_object_expression(&mut self, obj: &'a ObjectExpression<'a>) -> TypeId {
+        let mut fields = BTreeMap::new();
+        let mut open = false;
+
+        for prop in &obj.properties {
+            match prop {
+                ObjectPropertyKind::ObjectProperty(prop) => {
+                    let val_ty = self.infer_expression(&prop.value);
+                    if let Some(key_name) = static_property_key(&prop.key) {
+                        fields.insert(key_name, val_ty);
+                    } else {
+                        open = true;
+                    }
+                }
+                ObjectPropertyKind::MethodProperty(method) => {
+                    let outer_level = self.level;
+                    self.level += 1;
+                    let fn_ty = self
+                        .infer_function_parts(&method.value.params, method.value.body.as_deref());
+                    self.level = outer_level;
+                    if let Some(key_name) = static_property_key(&method.key) {
+                        fields.insert(key_name, fn_ty);
+                    } else {
+                        open = true;
+                    }
+                }
+                ObjectPropertyKind::SpreadProperty(spread) => {
+                    let spread_ty = self.infer_expression(&spread.argument);
+                    if let TypeData::Object {
+                        fields: spread_fields,
+                        open: spread_open,
+                    } = self.solver.arena.get(spread_ty).clone()
+                    {
+                        for (k, v) in spread_fields {
+                            fields.insert(k, v);
+                        }
+                        open |= spread_open;
+                    } else {
+                        open = true;
+                    }
+                }
+            }
+        }
+
+        self.solver.arena.object(fields, open)
+    }
+
+    pub(super) fn constrain_property_read(
+        &mut self,
+        obj_ty: TypeId,
+        prop: String,
+        span: Span,
+    ) -> TypeId {
+        let (_, prop_ty) = self.solver.arena.fresh_var(self.level, span);
+        let mut req_fields = BTreeMap::new();
+        req_fields.insert(prop, prop_ty);
+        let req_obj = self.solver.arena.object(req_fields, true);
+        self.solver.constrain(obj_ty, req_obj, span);
+        prop_ty
+    }
+}
