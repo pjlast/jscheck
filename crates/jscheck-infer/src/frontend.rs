@@ -12,6 +12,46 @@ use crate::infer::{ScriptEnv, infer_program_with_env};
 use crate::module::ModuleSummary;
 use crate::{AnalysisResult, Diagnostic, GlobalReference, SymbolReference};
 
+/// Controls which optional IDE tables are materialized during file analysis.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct AnalyzeOptions {
+    /// Populate browser/DOM globals (`window`, `document`, `HTMLElement`, etc.).
+    pub include_dom: bool,
+    /// Materialize per-binding/expression hover strings and `oxc_semantic` reference tables.
+    pub collect_hovers: bool,
+    /// Materialize per-expression structural member lists (only needed for dot-completion).
+    pub collect_members: bool,
+}
+
+impl AnalyzeOptions {
+    /// Fast diagnostics + summary-only mode (used by `jscheck check` and dependency summaries).
+    pub const fn diagnostics_only(include_dom: bool) -> Self {
+        Self {
+            include_dom,
+            collect_hovers: false,
+            collect_members: false,
+        }
+    }
+
+    /// Standard IDE mode (diagnostics + hover + definitions/references, without eager members).
+    pub const fn ide(include_dom: bool) -> Self {
+        Self {
+            include_dom,
+            collect_hovers: true,
+            collect_members: false,
+        }
+    }
+
+    /// Completion mode (includes structural member tables for dot-completion).
+    pub const fn completion(include_dom: bool) -> Self {
+        Self {
+            include_dom,
+            collect_hovers: true,
+            collect_members: true,
+        }
+    }
+}
+
 /// Parse and analyze a standalone JavaScript or HTML source file without resolving external imports.
 pub fn analyze_source(source: &str, filename: &str) -> AnalysisResult {
     if is_html_filename(filename) {
@@ -31,9 +71,28 @@ pub fn analyze_module_with_imports(
     imports: &HashMap<String, &ModuleSummary>,
     include_dom: bool,
 ) -> (AnalysisResult, ModuleSummary) {
+    analyze_module_with_options(source, filename, imports, AnalyzeOptions::ide(include_dom))
+}
+
+/// Analyze a single JavaScript module or script with explicit [`AnalyzeOptions`].
+pub fn analyze_module_with_options(
+    source: &str,
+    filename: &str,
+    imports: &HashMap<String, &ModuleSummary>,
+    options: AnalyzeOptions,
+) -> (AnalysisResult, ModuleSummary) {
     let source_type = source_type_for_filename(filename);
-    let mut env = ScriptEnv::with_builtins(include_dom);
-    analyze_js_slice(source, source_type, 0, &mut env, true, false, imports)
+    let mut env = ScriptEnv::with_builtins(options.include_dom);
+    analyze_js_slice(
+        source,
+        source_type,
+        0,
+        &mut env,
+        true,
+        false,
+        imports,
+        options,
+    )
 }
 
 /// Analyze an HTML document by walking all `<script>` elements (external `src` and inline)
@@ -47,6 +106,21 @@ pub fn analyze_html_with_deps(
     html: &str,
     external_scripts: &HashMap<String, &ModuleSummary>,
     module_imports: &HashMap<String, &ModuleSummary>,
+) -> AnalysisResult {
+    analyze_html_with_options(
+        html,
+        external_scripts,
+        module_imports,
+        AnalyzeOptions::ide(true),
+    )
+}
+
+/// Analyze an HTML document with explicit [`AnalyzeOptions`].
+pub fn analyze_html_with_options(
+    html: &str,
+    external_scripts: &HashMap<String, &ModuleSummary>,
+    module_imports: &HashMap<String, &ModuleSummary>,
+    options: AnalyzeOptions,
 ) -> AnalysisResult {
     let extracted = extract_html_scripts(html);
     let mut combined = AnalysisResult::default();
@@ -82,6 +156,7 @@ pub fn analyze_html_with_deps(
                     read_globals,
                     write_globals,
                     module_imports,
+                    options,
                 );
                 combined.bindings.extend(part.bindings);
                 combined.hover_entries.extend(part.hover_entries);
@@ -127,6 +202,7 @@ pub fn analyze_html_with_deps(
     combined
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_js_slice(
     source: &str,
     source_type: SourceType,
@@ -135,6 +211,7 @@ fn analyze_js_slice(
     read_globals: bool,
     write_globals: bool,
     imports: &HashMap<String, &ModuleSummary>,
+    options: AnalyzeOptions,
 ) -> (AnalysisResult, ModuleSummary) {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, source_type).parse();
@@ -158,7 +235,7 @@ fn analyze_js_slice(
     if !parsed.fatal_error {
         let semantic_ret = SemanticBuilder::new()
             .with_check_syntax_error(true)
-            .with_build_nodes(true)
+            .with_build_nodes(options.collect_hovers)
             .build(&parsed.program);
         diagnostics.extend(
             semantic_ret
@@ -168,34 +245,36 @@ fn analyze_js_slice(
         );
 
         let scoping = semantic_ret.semantic.scoping();
-        let nodes = semantic_ret.semantic.nodes();
-        for symbol_id in scoping.symbol_ids() {
-            let name = scoping.symbol_name(symbol_id).to_string();
-            let raw_decl = scoping.symbol_span(symbol_id);
-            let target_span = shift_span(Span::new(raw_decl.start, raw_decl.end), base_offset);
-            for reference in scoping.get_resolved_references(symbol_id) {
-                let raw_ref = nodes.get_node(reference.node_id()).span();
-                let ref_span = shift_span(Span::new(raw_ref.start, raw_ref.end), base_offset);
-                references.push(SymbolReference {
-                    name: name.clone(),
-                    span: ref_span,
-                    target_span,
-                });
+        if options.collect_hovers {
+            let nodes = semantic_ret.semantic.nodes();
+            for symbol_id in scoping.symbol_ids() {
+                let name = scoping.symbol_name(symbol_id).to_string();
+                let raw_decl = scoping.symbol_span(symbol_id);
+                let target_span = shift_span(Span::new(raw_decl.start, raw_decl.end), base_offset);
+                for reference in scoping.get_resolved_references(symbol_id) {
+                    let raw_ref = nodes.get_node(reference.node_id()).span();
+                    let ref_span = shift_span(Span::new(raw_ref.start, raw_ref.end), base_offset);
+                    references.push(SymbolReference {
+                        name: name.clone(),
+                        span: ref_span,
+                        target_span,
+                    });
+                }
             }
-        }
-        for (name, ref_ids) in scoping.root_unresolved_references() {
-            for &ref_id in ref_ids {
-                let reference = scoping.get_reference(ref_id);
-                let raw_ref = nodes.get_node(reference.node_id()).span();
-                let ref_span = shift_span(Span::new(raw_ref.start, raw_ref.end), base_offset);
-                global_references.push(GlobalReference {
-                    name: name.as_str().to_string(),
-                    span: ref_span,
-                });
+            for (name, ref_ids) in scoping.root_unresolved_references() {
+                for &ref_id in ref_ids {
+                    let reference = scoping.get_reference(ref_id);
+                    let raw_ref = nodes.get_node(reference.node_id()).span();
+                    let ref_span = shift_span(Span::new(raw_ref.start, raw_ref.end), base_offset);
+                    global_references.push(GlobalReference {
+                        name: name.as_str().to_string(),
+                        span: ref_span,
+                    });
+                }
             }
+            references.sort_by_key(|r| (r.span.start, r.span.end));
+            global_references.sort_by_key(|r| (r.span.start, r.span.end));
         }
-        references.sort_by_key(|r| (r.span.start, r.span.end));
-        global_references.sort_by_key(|r| (r.span.start, r.span.end));
 
         let inferred = infer_program_with_env(
             &parsed.program,
@@ -205,6 +284,8 @@ fn analyze_js_slice(
             read_globals,
             write_globals,
             imports,
+            options.collect_hovers,
+            options.collect_members,
         );
         bindings = inferred.bindings;
         hover_entries = inferred.hover_entries;

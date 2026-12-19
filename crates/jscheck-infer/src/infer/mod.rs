@@ -140,6 +140,7 @@ pub(crate) fn graft_binding_entry(
 
 /// Infer types for `program` using a shared [`ScriptEnv`] (used to chain classic HTML `<script>` tags
 /// while keeping `<script type="module">` bindings isolated) and resolved module summaries.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn infer_program_with_env<'a, 'm>(
     program: &'a Program<'a>,
     scoping: &'a Scoping,
@@ -148,6 +149,8 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
     read_globals: bool,
     write_globals: bool,
     module_imports: &'m HashMap<String, &'m ModuleSummary>,
+    collect_hovers: bool,
+    collect_members: bool,
 ) -> InferredSlice {
     let conflict_start = env.solver.conflicts().len();
     let mut ctx = InferCtx {
@@ -190,7 +193,7 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
     };
 
     ctx.infer_statements(&program.body);
-    ctx.finish()
+    ctx.finish(collect_hovers, collect_members)
 }
 
 pub(super) struct InferCtx<'a, 'e> {
@@ -415,66 +418,90 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
     }
 
-    fn finish(self) -> InferredSlice {
+    fn finish(self, collect_hovers: bool, collect_members: bool) -> InferredSlice {
         let mut bindings = Vec::new();
         let mut hover_entries = Vec::new();
         let mut member_entries = Vec::new();
 
-        for symbol_id in self.scoping.symbol_ids() {
-            let name = self.scoping.symbol_name(symbol_id).to_string();
-            let span = self.shift_raw_span(self.scoping.symbol_span(symbol_id));
-            let scope_id = self.scoping.symbol_scope_id(symbol_id).index() as u32;
-            let is_param = self.param_symbols.get(&symbol_id).copied().unwrap_or(false);
-            let polarity = if is_param {
-                Polarity::Negative
-            } else {
-                Polarity::Positive
-            };
+        if collect_hovers || collect_members {
+            for symbol_id in self.scoping.symbol_ids() {
+                let name = self.scoping.symbol_name(symbol_id).to_string();
+                let span = self.shift_raw_span(self.scoping.symbol_span(symbol_id));
+                let scope_id = self.scoping.symbol_scope_id(symbol_id).index() as u32;
+                let is_param = self.param_symbols.get(&symbol_id).copied().unwrap_or(false);
+                let polarity = if is_param {
+                    Polarity::Negative
+                } else {
+                    Polarity::Positive
+                };
 
-            let entry_opt = self
-                .symbols
-                .get(&symbol_id)
-                .or_else(|| self.declared_symbols.get(&symbol_id))
-                .copied();
+                let entry_opt = self
+                    .symbols
+                    .get(&symbol_id)
+                    .or_else(|| self.declared_symbols.get(&symbol_id))
+                    .copied();
 
-            let inferred_type = match entry_opt {
-                Some(BindingEntry::Mono(ty)) => {
+                let inferred_type = match entry_opt {
+                    Some(BindingEntry::Mono(ty)) => {
+                        if collect_members {
+                            let members = collect_type_members(&self.solver.arena, ty);
+                            if !members.is_empty() {
+                                member_entries.push((span, members));
+                            }
+                        }
+                        if collect_hovers {
+                            format_type_with_polarity(&self.solver.arena, ty, polarity)
+                        } else {
+                            String::new()
+                        }
+                    }
+                    Some(BindingEntry::Poly(scheme)) => {
+                        if collect_members {
+                            let members = collect_type_members(&self.solver.arena, scheme.body);
+                            if !members.is_empty() {
+                                member_entries.push((span, members));
+                            }
+                        }
+                        if collect_hovers {
+                            format_type_with_polarity(
+                                &self.solver.arena,
+                                scheme.body,
+                                Polarity::Positive,
+                            )
+                        } else {
+                            String::new()
+                        }
+                    }
+                    None => "unknown".to_string(),
+                };
+
+                if collect_hovers {
+                    hover_entries.push((span, inferred_type.clone()));
+                    bindings.push(BindingInfo {
+                        name,
+                        span,
+                        scope_id,
+                        inferred_type,
+                    });
+                }
+            }
+
+            for (span, ty, pol) in self.hover_types {
+                if collect_hovers {
+                    let rendered = format_type_with_polarity(&self.solver.arena, ty, pol);
+                    hover_entries.push((span, rendered));
+                }
+                if collect_members {
                     let members = collect_type_members(&self.solver.arena, ty);
                     if !members.is_empty() {
                         member_entries.push((span, members));
                     }
-                    format_type_with_polarity(&self.solver.arena, ty, polarity)
                 }
-                Some(BindingEntry::Poly(scheme)) => {
-                    let members = collect_type_members(&self.solver.arena, scheme.body);
-                    if !members.is_empty() {
-                        member_entries.push((span, members));
-                    }
-                    format_type_with_polarity(&self.solver.arena, scheme.body, Polarity::Positive)
-                }
-                None => "unknown".to_string(),
-            };
-
-            hover_entries.push((span, inferred_type.clone()));
-            bindings.push(BindingInfo {
-                name,
-                span,
-                scope_id,
-                inferred_type,
-            });
-        }
-
-        for (span, ty, pol) in self.hover_types {
-            let rendered = format_type_with_polarity(&self.solver.arena, ty, pol);
-            hover_entries.push((span, rendered));
-            let members = collect_type_members(&self.solver.arena, ty);
-            if !members.is_empty() {
-                member_entries.push((span, members));
             }
         }
 
         let mut global_comp_map: BTreeMap<String, String> = BTreeMap::new();
-        if self.read_globals {
+        if collect_members && self.read_globals {
             for (name, &entry) in self.globals.iter() {
                 let ty = match entry {
                     BindingEntry::Mono(t) => t,

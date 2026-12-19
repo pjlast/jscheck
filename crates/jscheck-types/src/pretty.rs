@@ -322,6 +322,7 @@ pub fn format_type_with_polarity(arena: &TypeArena, ty: TypeId, polarity: Polari
         in_process: Vec::new(),
         rec_vars: HashMap::new(),
         next_rec_id: 1_000_000,
+        steps: 0,
     };
 
     let raw = coalescer.coalesce(ty, polarity);
@@ -403,6 +404,8 @@ fn collect_polarities(
     }
 }
 
+const MAX_COALESCE_STEPS: usize = 2_048;
+
 struct Coalescer<'a> {
     arena: &'a TypeArena,
     /// Map from `VarId` to `(seen_positive, seen_negative)`.
@@ -410,6 +413,7 @@ struct Coalescer<'a> {
     in_process: Vec<(VarId, Polarity)>,
     rec_vars: HashMap<(VarId, Polarity), u32>,
     next_rec_id: u32,
+    steps: usize,
 }
 
 impl<'a> Coalescer<'a> {
@@ -420,6 +424,10 @@ impl<'a> Coalescer<'a> {
     }
 
     fn coalesce(&mut self, ty: TypeId, pol: Polarity) -> DisplayType {
+        self.steps += 1;
+        if self.steps > MAX_COALESCE_STEPS {
+            return DisplayType::Unknown;
+        }
         match self.arena.get(ty) {
             TypeData::Prim(p) => DisplayType::Prim(*p),
             // Widen string literal refinements to `string` in user-facing hover output.

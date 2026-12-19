@@ -165,7 +165,7 @@ fn run_check_command(args: &[String], stdout: &mut impl Write, stderr: &mut impl
             }
         };
         let filename = file.to_string_lossy().to_string();
-        let result = match workspace.analyze_file(file) {
+        let result = match workspace.check_file(file) {
             Ok(res) => res,
             Err(err) => {
                 let _ = writeln!(stderr, "error: failed to read `{}`: {err}", file.display());

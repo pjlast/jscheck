@@ -11,8 +11,8 @@ use std::path::{Component, Path, PathBuf};
 
 use jscheck_infer::html::{ScriptEntry, ScriptKind, extract_html_scripts, is_html_filename};
 use jscheck_infer::{
-    AnalysisResult, ModuleSummary, analyze_html_with_deps, analyze_module_with_imports,
-    extract_js_specifiers,
+    AnalysisResult, AnalyzeOptions, ModuleSummary, analyze_html_with_options,
+    analyze_module_with_options, extract_js_specifiers,
 };
 use jscheck_types::{MemberKind, Span, TypeMember};
 use oxc_resolver::{ResolveOptions, Resolver};
@@ -49,8 +49,8 @@ pub struct Workspace {
     resolver: Resolver,
     /// In-memory file content overrides (used by LSP unsaved buffers and tests).
     overlays: HashMap<PathBuf, String>,
-    /// Cached per-file analysis results.
-    results: HashMap<PathBuf, AnalysisResult>,
+    /// Cached per-file analysis results paired with whether full IDE tables were collected.
+    results: HashMap<PathBuf, (AnalysisResult, bool)>,
     /// Cached compacted per-file export summaries.
     summaries: HashMap<PathBuf, ModuleSummary>,
     /// Forward dependency edges: `deps[file]` = files imported/loaded by `file`.
@@ -136,7 +136,11 @@ impl Workspace {
         self.summaries.remove(&norm);
 
         let mut visiting = HashSet::new();
-        let _ = self.analyze_file_inner(&norm, &mut visiting, false);
+        let _ = self.analyze_file_inner(
+            &norm,
+            &mut visiting,
+            AnalyzeOptions::diagnostics_only(false),
+        );
 
         let new_fingerprint = self.summaries.get(&norm).map(|s| s.fingerprint.as_str());
         if old_fingerprint.is_some() && old_fingerprint.as_deref() == new_fingerprint {
@@ -148,15 +152,26 @@ impl Workspace {
         invalidated
     }
 
-    /// Analyze `path` (recursively resolving & caching all reachable JS/HTML dependencies)
-    /// and return its [`AnalysisResult`].
+    /// Analyze `path` with full IDE tables (bindings, hovers, definitions, references, diagnostics).
     pub fn analyze_file(
         &mut self,
         path: impl AsRef<Path>,
     ) -> Result<AnalysisResult, std::io::Error> {
         let norm = normalize_path(path.as_ref(), Some(&self.root));
         let mut visiting = HashSet::new();
-        self.analyze_file_inner(&norm, &mut visiting, false)
+        self.analyze_file_inner(&norm, &mut visiting, AnalyzeOptions::ide(false))
+    }
+
+    /// Fast diagnostics-only check of `path` (skips materializing hover strings, semantic node
+    /// reference tables, and completion member lists — ideal for `jscheck check` in CI).
+    pub fn check_file(&mut self, path: impl AsRef<Path>) -> Result<AnalysisResult, std::io::Error> {
+        let norm = normalize_path(path.as_ref(), Some(&self.root));
+        let mut visiting = HashSet::new();
+        self.analyze_file_inner(
+            &norm,
+            &mut visiting,
+            AnalyzeOptions::diagnostics_only(false),
+        )
     }
 
     /// Read the current effective content of `path` (preferring in-memory overlay over disk).
@@ -397,11 +412,11 @@ impl Workspace {
             }
             let recv_offset = u32::try_from(recv_end - 1).unwrap_or(0);
 
-            // Try current analysis first; if trailing `.` broke syntax recovery, surgically
-            // blank `dot_pos..cursor` with spaces (preserving all prior byte offsets!).
+            // Compute structural members on demand for this single file; if trailing `.`
+            // broke syntax recovery, surgically blank `dot_pos..cursor` with spaces
+            // (preserving all prior byte offsets!).
             let members: Option<Vec<TypeMember>> = self
-                .analyze_file(&norm)
-                .ok()
+                .analyze_ephemeral(&norm, &source, true)
                 .and_then(|res| res.members_at_offset(recv_offset).map(|m| m.to_vec()))
                 .or_else(|| {
                     let mut patched = source.clone().into_bytes();
@@ -409,7 +424,7 @@ impl Workspace {
                         *b = b' ';
                     }
                     let patched_str = String::from_utf8(patched).ok()?;
-                    let patched_res = self.analyze_ephemeral(&norm, &patched_str)?;
+                    let patched_res = self.analyze_ephemeral(&norm, &patched_str, true)?;
                     patched_res
                         .members_at_offset(recv_offset)
                         .map(|m| m.to_vec())
@@ -438,7 +453,7 @@ impl Workspace {
         }
 
         // Otherwise: identifier completions from local bindings + in-scope globals/builtins.
-        let Ok(res) = self.analyze_file(&norm) else {
+        let Some(res) = self.analyze_ephemeral(&norm, &source, true) else {
             return Vec::new();
         };
         let prefix_lower = prefix.to_ascii_lowercase();
@@ -480,9 +495,14 @@ impl Workspace {
         Some(extract_html_scripts(&source).import_map)
     }
 
-    /// Analyze a temporary patched source string for `path` without mutating cached workspace state
-    /// (used for trailing-dot completion recovery).
-    fn analyze_ephemeral(&mut self, path: &Path, patched_source: &str) -> Option<AnalysisResult> {
+    /// Analyze a temporary source string for `path` without mutating cached workspace state
+    /// (used for on-demand dot-completion and trailing-dot recovery).
+    fn analyze_ephemeral(
+        &mut self,
+        path: &Path,
+        patched_source: &str,
+        collect_members: bool,
+    ) -> Option<AnalysisResult> {
         let filename = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -531,7 +551,17 @@ impl Workspace {
                 ext_summaries.iter().map(|(k, v)| (k.clone(), v)).collect();
             let mod_refs: HashMap<String, &ModuleSummary> =
                 mod_summaries.iter().map(|(k, v)| (k.clone(), v)).collect();
-            Some(analyze_html_with_deps(patched_source, &ext_refs, &mod_refs))
+            let opts = if collect_members {
+                AnalyzeOptions::completion(true)
+            } else {
+                AnalyzeOptions::ide(true)
+            };
+            Some(analyze_html_with_options(
+                patched_source,
+                &ext_refs,
+                &mod_refs,
+                opts,
+            ))
         } else {
             let specs = extract_js_specifiers(patched_source, &filename);
             let mut dep_summaries: HashMap<String, ModuleSummary> = HashMap::new();
@@ -544,7 +574,12 @@ impl Workspace {
             }
             let import_refs: HashMap<String, &ModuleSummary> =
                 dep_summaries.iter().map(|(k, v)| (k.clone(), v)).collect();
-            Some(analyze_module_with_imports(patched_source, &filename, &import_refs, false).0)
+            let opts = if collect_members {
+                AnalyzeOptions::completion(false)
+            } else {
+                AnalyzeOptions::ide(false)
+            };
+            Some(analyze_module_with_options(patched_source, &filename, &import_refs, opts).0)
         }
     }
 
@@ -552,9 +587,11 @@ impl Workspace {
         &mut self,
         path: &Path,
         visiting: &mut HashSet<PathBuf>,
-        include_dom: bool,
+        options: AnalyzeOptions,
     ) -> Result<AnalysisResult, std::io::Error> {
-        if let Some(cached) = self.results.get(path) {
+        if let Some((cached, has_ide)) = self.results.get(path)
+            && (!options.collect_hovers || *has_ide)
+        {
             return Ok(cached.clone());
         }
 
@@ -571,13 +608,14 @@ impl Workspace {
         }
 
         let result = if is_html_filename(&filename) {
-            self.analyze_html_file(path, &source, visiting)
+            self.analyze_html_file(path, &source, visiting, options)
         } else {
-            self.analyze_js_file(path, &filename, &source, visiting, include_dom)
+            self.analyze_js_file(path, &filename, &source, visiting, options)
         };
 
         visiting.remove(path);
-        self.results.insert(path.to_path_buf(), result.clone());
+        self.results
+            .insert(path.to_path_buf(), (result.clone(), options.collect_hovers));
         Ok(result)
     }
 
@@ -594,7 +632,14 @@ impl Workspace {
             // Circular dependency back-edge: terminate cleanly with empty summary.
             return Some(ModuleSummary::default());
         }
-        if self.analyze_file_inner(path, visiting, include_dom).is_ok() {
+        if self
+            .analyze_file_inner(
+                path,
+                visiting,
+                AnalyzeOptions::diagnostics_only(include_dom),
+            )
+            .is_ok()
+        {
             return self.summaries.get(path).cloned();
         }
         None
@@ -606,7 +651,7 @@ impl Workspace {
         filename: &str,
         source: &str,
         visiting: &mut HashSet<PathBuf>,
-        include_dom: bool,
+        options: AnalyzeOptions,
     ) -> AnalysisResult {
         let specifiers = extract_js_specifiers(source, filename);
         let mut resolved_deps = BTreeSet::new();
@@ -615,7 +660,9 @@ impl Workspace {
         for spec in specifiers {
             if let Some(target_path) = self.resolve_js_specifier(path, &spec, None) {
                 resolved_deps.insert(target_path.clone());
-                if let Some(summary) = self.ensure_summary(&target_path, visiting, include_dom) {
+                if let Some(summary) =
+                    self.ensure_summary(&target_path, visiting, options.include_dom)
+                {
                     dep_summaries.insert(spec, summary);
                 }
             }
@@ -628,7 +675,7 @@ impl Workspace {
 
         self.analysis_runs += 1;
         let (result, summary) =
-            analyze_module_with_imports(source, filename, &import_refs, include_dom);
+            analyze_module_with_options(source, filename, &import_refs, options);
         self.summaries.insert(path.to_path_buf(), summary);
         result
     }
@@ -638,6 +685,7 @@ impl Workspace {
         path: &Path,
         source: &str,
         visiting: &mut HashSet<PathBuf>,
+        options: AnalyzeOptions,
     ) -> AnalysisResult {
         let extracted = extract_html_scripts(source);
         let mut resolved_deps = BTreeSet::new();
@@ -687,7 +735,7 @@ impl Workspace {
             mod_summaries.iter().map(|(k, v)| (k.clone(), v)).collect();
 
         self.analysis_runs += 1;
-        analyze_html_with_deps(source, &ext_refs, &mod_refs)
+        analyze_html_with_options(source, &ext_refs, &mod_refs, options)
     }
 
     fn resolve_html_script_src(&self, html_path: &Path, raw_src: &str) -> Option<PathBuf> {

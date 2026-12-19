@@ -369,6 +369,14 @@ impl TypeArena {
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.types.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.types.is_empty()
+    }
+
     pub fn get(&self, id: TypeId) -> &TypeData {
         &self.types[id.0 as usize]
     }

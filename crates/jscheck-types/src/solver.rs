@@ -143,6 +143,17 @@ pub enum DeferredConstraint {
 /// termination on pathological cyclic or infinitely expanding inputs.
 const MAX_CONSTRAIN_DEPTH: u32 = 64;
 
+/// Maximum number of type nodes grafted per `GraftMap` before widening cleanly to `Unknown`
+/// (prevents exponential arena growth across deep diamond imports and large barrel files).
+const MAX_GRAFT_NODES: usize = 4_096;
+
+/// Maximum total arena nodes allowed in a single file's [`Solver`] before widening new
+/// instantiations/grafts (bounds peak memory on mega-barrel files like `Three.Core.js`).
+const MAX_SOLVER_ARENA_NODES: usize = 65_536;
+
+/// Maximum number of fresh type variables allocated in a single polymorphic `instantiate` call.
+const MAX_INSTANTIATE_VARS: usize = 256;
+
 /// Simple-sub constraint solver operating over a [`TypeArena`].
 #[derive(Clone, Debug, Default)]
 pub struct Solver {
@@ -194,6 +205,11 @@ impl Solver {
     ) -> TypeId {
         if let Some(&existing) = map.types.get(&ty) {
             return existing;
+        }
+        if map.types.len() >= MAX_GRAFT_NODES || self.arena.len() >= MAX_SOLVER_ARENA_NODES {
+            let unk = self.arena.unknown();
+            map.types.insert(ty, unk);
+            return unk;
         }
 
         let mapped = match src.arena.get(ty) {
@@ -321,6 +337,10 @@ impl Solver {
     /// grafted type variables (without firing them prematurely on already-solved source bounds).
     pub fn finish_graft(&mut self, src: &Solver, map: &mut GraftMap, clear_origins: bool) {
         while let Some(src_idx) = map.pending_deferred.pop() {
+            if map.types.len() >= MAX_GRAFT_NODES || self.arena.len() >= MAX_SOLVER_ARENA_NODES {
+                map.pending_deferred.clear();
+                break;
+            }
             if !map.deferred_copied.insert(src_idx) {
                 continue;
             }
@@ -1434,6 +1454,11 @@ impl Solver {
                 }
                 if let Some(&existing) = copies.get(&v) {
                     return existing;
+                }
+                if copies.len() >= MAX_INSTANTIATE_VARS
+                    || self.arena.len() >= MAX_SOLVER_ARENA_NODES
+                {
+                    return ty;
                 }
                 let origin = self.arena.var(v).origin;
                 let (new_var, new_ty) = self.arena.fresh_var(at_level, origin);

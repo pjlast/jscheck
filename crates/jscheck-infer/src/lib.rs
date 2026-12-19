@@ -11,7 +11,10 @@ pub mod test_harness;
 
 use jscheck_types::{Span, TypeConflict, TypeMember};
 
-pub use frontend::{analyze_html_with_deps, analyze_module_with_imports, analyze_source};
+pub use frontend::{
+    AnalyzeOptions, analyze_html_with_deps, analyze_html_with_options, analyze_module_with_imports,
+    analyze_module_with_options, analyze_source,
+};
 pub use module::{ModuleSummary, extract_js_specifiers};
 
 /// Severity of a diagnostic emitted by the analyzer.
