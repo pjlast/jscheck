@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/jscheck-types",
     "crates/jscheck-infer",
+    "crates/jscheck-workspace",
     "crates/jscheck-cli",
 ]
 
@@ -16,6 +17,7 @@ oxc_allocator = "0.163.0"
 oxc_ast = "0.163.0"
 oxc_diagnostics = "0.163.0"
 oxc_parser = "0.163.0"
+oxc_resolver = "11.25.0"
 oxc_semantic = "0.163.0"
 oxc_span = "0.163.0"
 

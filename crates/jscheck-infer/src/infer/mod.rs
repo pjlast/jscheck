@@ -146,8 +146,10 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
     write_globals: bool,
     module_imports: &'m HashMap<String, &'m ModuleSummary>,
 ) -> InferredSlice {
+    let conflict_start = env.solver.conflicts().len();
     let mut ctx = InferCtx {
         solver: &mut env.solver,
+        conflict_start,
         globals: &mut env.globals,
         global_classes: &mut env.global_classes,
         class_meta: &mut env.class_meta,
@@ -187,6 +189,7 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
 
 pub(super) struct InferCtx<'a, 'e> {
     pub(super) solver: &'e mut Solver,
+    pub(super) conflict_start: usize,
     pub(super) globals: &'e mut HashMap<String, BindingEntry>,
     pub(super) global_classes: &'e mut HashMap<String, ClassId>,
     pub(super) class_meta: &'e mut HashMap<ClassId, ClassMeta>,
@@ -442,7 +445,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             hover_entries.push((span, rendered));
         }
 
-        let type_conflicts = self.solver.conflicts().to_vec();
+        let type_conflicts = self.solver.conflicts()[self.conflict_start..].to_vec();
         let diagnostics = conflicts_to_diagnostics(&self.solver.arena, &type_conflicts);
 
         let mut all_classes = self.user_classes;
