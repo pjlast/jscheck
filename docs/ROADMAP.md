@@ -70,7 +70,7 @@ Goal: Accurately model idiomatic imperative JavaScript without collapsing to `an
 
 Goal: Make `jscheck check` genuinely useful in CI with zero false-positive noise and clear blame traces.
 
-- [ ] Attach provenance (`Origin { span, reason }`) to types and constraint edges.
+- [x] Attach provenance (`Origin { span, reason }`) to types and constraint edges.
 - [ ] Implement Success-Typing error checks:
   - Calling a guaranteed non-callable value (`number`, `string`, `null`, `undefined`, plain object).
   - Reading a property on guaranteed `null` or `undefined`.

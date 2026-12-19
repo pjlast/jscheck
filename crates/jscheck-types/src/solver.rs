@@ -35,7 +35,10 @@ impl Polarity {
 pub struct TypeConflict {
     pub lhs: TypeId,
     pub rhs: TypeId,
+    /// Primary span where the incompatible value was consumed (e.g. call site or property read).
     pub span: Span,
+    /// Optional secondary provenance span where the incompatible value originated.
+    pub origin_span: Option<Span>,
     pub reason: ConflictReason,
 }
 
@@ -48,6 +51,18 @@ pub enum ConflictReason {
     InvalidPropertyAccess { property: String },
     /// General incompatible flow (`lhs` cannot flow into `rhs`).
     IncompatibleTypes,
+}
+
+/// Runtime guard predicate used by [`DeferredConstraint::GuardFilter`] to filter
+/// polymorphic call-site arguments before entering a guarded branch.
+#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+pub enum GuardKind {
+    Truthy,
+    Falsy,
+    NonNullish,
+    NotNull,
+    NotUndefined,
+    Typeof { tag: String, positive: bool },
 }
 
 /// A deferred type-level constraint attached to type variables that fires lazily
@@ -94,6 +109,14 @@ pub enum DeferredConstraint {
     ArrayPush {
         array: TypeId,
         elem: TypeId,
+        span: Span,
+    },
+    /// Polymorphic runtime guard filter: forwards only concrete lower bounds of `src`
+    /// that can pass `guard` into `out` (preventing false errors on dead call-site paths).
+    GuardFilter {
+        src: TypeId,
+        guard: GuardKind,
+        out: TypeId,
         span: Span,
     },
 }
@@ -212,6 +235,26 @@ impl Solver {
         self.fire_deferred(&constraint);
     }
 
+    /// Register a polymorphic guard filter forwarding only `guard`-compatible leaves of `src` into `out`.
+    pub fn add_deferred_guard_filter(
+        &mut self,
+        src: TypeId,
+        guard: GuardKind,
+        out: TypeId,
+        span: Span,
+    ) {
+        let constraint = DeferredConstraint::GuardFilter {
+            src,
+            guard,
+            out,
+            span,
+        };
+        let idx = self.deferred.len();
+        self.deferred.push(constraint.clone());
+        self.watch_vars_in(src, idx);
+        self.fire_deferred(&constraint);
+    }
+
     fn watch_vars_in(&mut self, ty: TypeId, deferred_idx: usize) {
         let mut visited = Vec::new();
         self.watch_vars_rec(ty, deferred_idx, &mut visited);
@@ -267,6 +310,9 @@ impl Solver {
                     }
                     DeferredConstraint::ArrayPush { array, .. } => {
                         self.watch_vars_in(*array, idx);
+                    }
+                    DeferredConstraint::GuardFilter { src, .. } => {
+                        self.watch_vars_in(*src, idx);
                     }
                 }
                 self.fire_deferred(&c);
@@ -451,6 +497,99 @@ impl Solver {
                     }
                 }
             }
+            DeferredConstraint::GuardFilter {
+                src,
+                ref guard,
+                out,
+                span,
+            } => {
+                let mut leaves = Vec::new();
+                let mut visited = Vec::new();
+                self.collect_concrete_leaves_with_origins(src, &mut leaves, &mut visited);
+                for (leaf, origin) in leaves {
+                    if self.leaf_passes_guard(leaf, guard) {
+                        self.constrain_with_origin(leaf, out, span, origin);
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_concrete_leaves_with_origins(
+        &self,
+        ty: TypeId,
+        out: &mut Vec<(TypeId, Option<Span>)>,
+        visited: &mut Vec<TypeId>,
+    ) {
+        if visited.contains(&ty) {
+            return;
+        }
+        visited.push(ty);
+        match self.arena.get(ty) {
+            TypeData::Var(v) => {
+                let state = self.arena.var(*v);
+                for (i, &lb) in state.lower_bounds.iter().enumerate() {
+                    let edge_origin = state.lower_origins.get(i).copied().or(Some(state.origin));
+                    match self.arena.get(lb) {
+                        TypeData::Var(_) | TypeData::Union(_) => {
+                            self.collect_concrete_leaves_with_origins(lb, out, visited);
+                        }
+                        TypeData::Never | TypeData::Unknown => {}
+                        _ => {
+                            if !out.iter().any(|(t, _)| *t == lb) {
+                                out.push((lb, edge_origin));
+                            }
+                        }
+                    }
+                }
+            }
+            TypeData::Union(ms) => {
+                for &m in ms {
+                    self.collect_concrete_leaves_with_origins(m, out, visited);
+                }
+            }
+            TypeData::Never | TypeData::Unknown => {}
+            _ => {
+                if !out.iter().any(|(t, _)| *t == ty) {
+                    out.push((ty, None));
+                }
+            }
+        }
+    }
+
+    fn leaf_passes_guard(&self, leaf: TypeId, guard: &GuardKind) -> bool {
+        use crate::Prim;
+        let data = self.arena.get(leaf);
+        match guard {
+            GuardKind::Truthy => !matches!(data, TypeData::Prim(Prim::Null | Prim::Undefined)),
+            GuardKind::Falsy => !matches!(
+                data,
+                TypeData::Object { .. } | TypeData::Array(_) | TypeData::Func { .. }
+            ),
+            GuardKind::NonNullish => !matches!(data, TypeData::Prim(Prim::Null | Prim::Undefined)),
+            GuardKind::NotNull => !matches!(data, TypeData::Prim(Prim::Null)),
+            GuardKind::NotUndefined => !matches!(data, TypeData::Prim(Prim::Undefined)),
+            GuardKind::Typeof { tag, positive } => {
+                let matches = matches!(
+                    (data, tag.as_str()),
+                    (
+                        TypeData::Prim(Prim::String) | TypeData::LiteralStr(_),
+                        "string"
+                    ) | (TypeData::Prim(Prim::Number), "number")
+                        | (TypeData::Prim(Prim::Boolean), "boolean")
+                        | (TypeData::Prim(Prim::Undefined), "undefined")
+                        | (TypeData::Prim(Prim::BigInt), "bigint")
+                        | (TypeData::Prim(Prim::Symbol), "symbol")
+                        | (TypeData::Func { .. }, "function")
+                        | (
+                            TypeData::Prim(Prim::Null)
+                                | TypeData::Object { .. }
+                                | TypeData::Array(_),
+                            "object"
+                        )
+                );
+                if *positive { matches } else { !matches }
+            }
         }
     }
 
@@ -514,6 +653,17 @@ impl Solver {
     /// Guaranteed to terminate on cyclic graphs via both the coinductive `(lhs, rhs)` cache
     /// and a bounded structural recursion depth cap (`MAX_CONSTRAIN_DEPTH`).
     pub fn constrain(&mut self, lhs: TypeId, rhs: TypeId, span: Span) {
+        self.constrain_with_origin(lhs, rhs, span, None);
+    }
+
+    /// Constrain `lhs <: rhs` while carrying an explicit provenance origin span for `lhs`.
+    pub fn constrain_with_origin(
+        &mut self,
+        lhs: TypeId,
+        rhs: TypeId,
+        span: Span,
+        origin_span: Option<Span>,
+    ) {
         if self.constrain_depth >= MAX_CONSTRAIN_DEPTH {
             return;
         }
@@ -521,11 +671,11 @@ impl Solver {
             return;
         }
         self.constrain_depth += 1;
-        self.constrain_inner(lhs, rhs, span);
+        self.constrain_inner(lhs, rhs, span, origin_span);
         self.constrain_depth -= 1;
     }
 
-    fn constrain_inner(&mut self, lhs: TypeId, rhs: TypeId, span: Span) {
+    fn constrain_inner(&mut self, lhs: TypeId, rhs: TypeId, span: Span, origin_span: Option<Span>) {
         let lhs_data = self.arena.get(lhs).clone();
         let rhs_data = self.arena.get(rhs).clone();
 
@@ -534,7 +684,9 @@ impl Solver {
             // bounds so unreachable expressions render `never` and dynamic boundaries render `Dynamic`.
             (TypeData::Never | TypeData::Dynamic, TypeData::Var(v)) => {
                 if !self.arena.var(v).lower_bounds.contains(&lhs) {
-                    self.arena.var_mut(v).lower_bounds.push(lhs);
+                    let state = self.arena.var_mut(v);
+                    state.lower_bounds.push(lhs);
+                    state.lower_origins.push(origin_span.unwrap_or(span));
                     self.wake_watchers(v);
                 }
             }
@@ -555,37 +707,74 @@ impl Solver {
             (TypeData::LiteralStr(a), TypeData::LiteralStr(b)) if a == b => {}
             (TypeData::LiteralStr(_), TypeData::Prim(crate::Prim::String)) => {}
 
-            // Unions on the left decompose: `(A | B) <: C` iff `A <: C` and `B <: C`.
-            (TypeData::Union(members), _) => {
+            // Unions on the left: under Success Typing, if at least one non-`Never` branch can
+            // satisfy a demanding consumer (`Func` / `Object`), propagate only compatible branches
+            // instead of emitting a false-positive error on a valid dynamic union.
+            (TypeData::Union(members), ref rhs_d) => {
+                let is_demanding = matches!(rhs_d, TypeData::Func { .. } | TypeData::Object { .. });
+                if is_demanding {
+                    let compatible: Vec<TypeId> = members
+                        .iter()
+                        .copied()
+                        .filter(|&m| !matches!(self.arena.get(m), TypeData::Never))
+                        .filter(|&m| self.is_member_compatible_with_consumer(m, rhs))
+                        .collect();
+                    if !compatible.is_empty() {
+                        for m in compatible {
+                            self.constrain_with_origin(m, rhs, span, origin_span);
+                        }
+                        return;
+                    }
+                }
                 for m in members {
-                    self.constrain(m, rhs, span);
+                    self.constrain_with_origin(m, rhs, span, origin_span);
                 }
             }
 
             // Intersections on the right decompose: `A <: (B & C)` iff `A <: B` and `A <: C`.
             (_, TypeData::Inter(members)) => {
                 for m in members {
-                    self.constrain(lhs, m, span);
+                    self.constrain_with_origin(lhs, m, span, origin_span);
                 }
             }
 
             // Variable on the left: record upper bound (with level extrusion if needed)
             // and propagate against all existing lower bounds.
-            (TypeData::Var(v), _) => {
+            (TypeData::Var(v), ref rhs_d) => {
                 let v_level = self.arena.var(v).level;
                 let rhs_level = self.arena.type_level(rhs);
                 if rhs_level > v_level {
                     let mut cache = HashMap::new();
                     let extruded = self.extrude(rhs, Polarity::Negative, v_level, &mut cache);
-                    self.constrain(lhs, extruded, span);
+                    self.constrain_with_origin(lhs, extruded, span, origin_span);
                     return;
                 }
 
                 if !self.arena.var(v).upper_bounds.contains(&rhs) {
                     self.arena.var_mut(v).upper_bounds.push(rhs);
                     let lowers = self.arena.var(v).lower_bounds.clone();
-                    for lb in lowers {
-                        self.constrain(lb, rhs, span);
+                    let origins = self.arena.var(v).lower_origins.clone();
+                    let v_origin = self.arena.var(v).origin;
+                    let is_demanding =
+                        matches!(rhs_d, TypeData::Func { .. } | TypeData::Object { .. });
+                    if is_demanding {
+                        let any_compatible = lowers.iter().any(|&lb| {
+                            !matches!(self.arena.get(lb), TypeData::Never)
+                                && self.is_member_compatible_with_consumer(lb, rhs)
+                        });
+                        if any_compatible {
+                            for (i, lb) in lowers.into_iter().enumerate() {
+                                if self.is_member_compatible_with_consumer(lb, rhs) {
+                                    let lb_origin = origins.get(i).copied().or(Some(v_origin));
+                                    self.constrain_with_origin(lb, rhs, span, lb_origin);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    for (i, lb) in lowers.into_iter().enumerate() {
+                        let lb_origin = origins.get(i).copied().or(Some(v_origin));
+                        self.constrain_with_origin(lb, rhs, span, lb_origin);
                     }
                 }
             }
@@ -598,15 +787,32 @@ impl Solver {
                 if lhs_level > v_level {
                     let mut cache = HashMap::new();
                     let extruded = self.extrude(lhs, Polarity::Positive, v_level, &mut cache);
-                    self.constrain(extruded, rhs, span);
+                    self.constrain_with_origin(extruded, rhs, span, origin_span);
                     return;
                 }
 
                 if !self.arena.var(v).lower_bounds.contains(&lhs) {
-                    self.arena.var_mut(v).lower_bounds.push(lhs);
+                    let lb_origin = origin_span.unwrap_or(span);
+                    let state = self.arena.var_mut(v);
+                    state.lower_bounds.push(lhs);
+                    state.lower_origins.push(lb_origin);
                     let uppers = self.arena.var(v).upper_bounds.clone();
+                    let all_lowers = self.arena.var(v).lower_bounds.clone();
                     for ub in uppers {
-                        self.constrain(lhs, ub, span);
+                        let is_demanding = matches!(
+                            self.arena.get(ub),
+                            TypeData::Func { .. } | TypeData::Object { .. }
+                        );
+                        if is_demanding
+                            && !self.is_member_compatible_with_consumer(lhs, ub)
+                            && all_lowers.iter().any(|&other| {
+                                !matches!(self.arena.get(other), TypeData::Never)
+                                    && self.is_member_compatible_with_consumer(other, ub)
+                            })
+                        {
+                            continue;
+                        }
+                        self.constrain_with_origin(lhs, ub, span, Some(lb_origin));
                     }
                     self.wake_watchers(v);
                 }
@@ -692,6 +898,7 @@ impl Solver {
                         lhs,
                         rhs,
                         span,
+                        origin_span,
                         reason: ConflictReason::IncompatibleTypes,
                     });
                 }
@@ -712,6 +919,7 @@ impl Solver {
                         lhs,
                         rhs,
                         span,
+                        origin_span,
                         reason: ConflictReason::IncompatibleTypes,
                     });
                 }
@@ -723,6 +931,7 @@ impl Solver {
                     lhs,
                     rhs,
                     span,
+                    origin_span,
                     reason: ConflictReason::NotCallable,
                 });
             }
@@ -749,6 +958,7 @@ impl Solver {
                             lhs,
                             rhs,
                             span,
+                            origin_span,
                             reason: ConflictReason::InvalidPropertyAccess { property: name },
                         });
                     }
@@ -764,6 +974,7 @@ impl Solver {
                             lhs,
                             rhs,
                             span,
+                            origin_span,
                             reason: ConflictReason::InvalidPropertyAccess { property: name },
                         });
                     }
@@ -776,6 +987,7 @@ impl Solver {
                     lhs,
                     rhs,
                     span,
+                    origin_span,
                     reason: ConflictReason::IncompatibleTypes,
                 });
             }
@@ -877,6 +1089,18 @@ impl Solver {
                                 self.instantiate_rec(elem, scheme.level, at_level, &mut copies);
                             self.add_deferred_array_push(new_arr, new_elem, span);
                         }
+                        DeferredConstraint::GuardFilter {
+                            src,
+                            guard,
+                            out,
+                            span,
+                        } => {
+                            let new_src =
+                                self.instantiate_rec(src, scheme.level, at_level, &mut copies);
+                            let new_out =
+                                self.instantiate_rec(out, scheme.level, at_level, &mut copies);
+                            self.add_deferred_guard_filter(new_src, guard, new_out, span);
+                        }
                     }
                 }
             }
@@ -905,6 +1129,7 @@ impl Solver {
                 copies.insert(v, new_ty);
 
                 let lowers = self.arena.var(v).lower_bounds.clone();
+                let lower_origins = self.arena.var(v).lower_origins.clone();
                 let uppers = self.arena.var(v).upper_bounds.clone();
 
                 let new_lowers: Vec<TypeId> = lowers
@@ -918,6 +1143,7 @@ impl Solver {
 
                 let state = self.arena.var_mut(new_var);
                 state.lower_bounds = new_lowers;
+                state.lower_origins = lower_origins;
                 state.upper_bounds = new_uppers;
                 new_ty
             }
@@ -1063,14 +1289,19 @@ impl Solver {
                     Polarity::Positive => {
                         self.arena.var_mut(v).upper_bounds.push(new_ty);
                         let lowers = self.arena.var(v).lower_bounds.clone();
+                        let lower_origins = self.arena.var(v).lower_origins.clone();
                         let extruded_lowers: Vec<TypeId> = lowers
                             .into_iter()
                             .map(|lb| self.extrude(lb, pol, target_level, cache))
                             .collect();
-                        self.arena.var_mut(new_var).lower_bounds = extruded_lowers;
+                        let state = self.arena.var_mut(new_var);
+                        state.lower_bounds = extruded_lowers;
+                        state.lower_origins = lower_origins;
                     }
                     Polarity::Negative => {
-                        self.arena.var_mut(v).lower_bounds.push(new_ty);
+                        let state = self.arena.var_mut(v);
+                        state.lower_bounds.push(new_ty);
+                        state.lower_origins.push(origin);
                         let uppers = self.arena.var(v).upper_bounds.clone();
                         let extruded_uppers: Vec<TypeId> = uppers
                             .into_iter()
@@ -1276,6 +1507,95 @@ impl Solver {
                 Some(self.arena.func(vec![cb], b))
             }
             _ => None,
+        }
+    }
+
+    fn is_member_compatible_with_consumer(&self, lhs: TypeId, rhs: TypeId) -> bool {
+        let mut visited = Vec::new();
+        self.is_member_compatible_rec(lhs, rhs, &mut visited)
+    }
+
+    fn is_member_compatible_rec(
+        &self,
+        lhs: TypeId,
+        rhs: TypeId,
+        visited: &mut Vec<TypeId>,
+    ) -> bool {
+        if visited.contains(&lhs) {
+            return true;
+        }
+        visited.push(lhs);
+        match (self.arena.get(lhs), self.arena.get(rhs)) {
+            (TypeData::Unknown | TypeData::Dynamic | TypeData::Error, _) => true,
+            (TypeData::Never, _) => false,
+            (TypeData::Var(v), _) => {
+                let lowers = &self.arena.var(*v).lower_bounds;
+                lowers.is_empty()
+                    || lowers
+                        .iter()
+                        .any(|&lb| self.is_member_compatible_rec(lb, rhs, visited))
+            }
+            (TypeData::Union(ms), _) => ms
+                .iter()
+                .any(|&m| self.is_member_compatible_rec(m, rhs, visited)),
+            (TypeData::Func { .. }, TypeData::Func { .. }) => true,
+            (_, TypeData::Func { .. }) => false,
+            (TypeData::Object { .. } | TypeData::Array(_), TypeData::Object { .. }) => true,
+            (TypeData::Prim(prim), TypeData::Object { fields, .. }) => fields
+                .keys()
+                .all(|k| self.has_builtin_prim_member(*prim, k)),
+            (TypeData::LiteralStr(_), TypeData::Object { fields, .. }) => fields
+                .keys()
+                .all(|k| self.has_builtin_prim_member(crate::Prim::String, k)),
+            _ => self.is_structurally_compatible(lhs, rhs),
+        }
+    }
+
+    fn has_builtin_prim_member(&self, prim: crate::Prim, name: &str) -> bool {
+        use crate::Prim;
+        match prim {
+            Prim::String => matches!(
+                name,
+                "length"
+                    | "toUpperCase"
+                    | "toLowerCase"
+                    | "trim"
+                    | "trimStart"
+                    | "trimEnd"
+                    | "slice"
+                    | "substring"
+                    | "replace"
+                    | "replaceAll"
+                    | "concat"
+                    | "repeat"
+                    | "padStart"
+                    | "padEnd"
+                    | "charAt"
+                    | "toString"
+                    | "valueOf"
+                    | "split"
+                    | "includes"
+                    | "startsWith"
+                    | "endsWith"
+                    | "indexOf"
+                    | "lastIndexOf"
+                    | "charCodeAt"
+                    | "codePointAt"
+                    | "localeCompare"
+            ),
+            Prim::Number => matches!(
+                name,
+                "toFixed"
+                    | "toExponential"
+                    | "toPrecision"
+                    | "toString"
+                    | "toLocaleString"
+                    | "valueOf"
+            ),
+            Prim::Boolean => matches!(name, "toString" | "valueOf"),
+            Prim::BigInt => matches!(name, "toString" | "toLocaleString" | "valueOf"),
+            Prim::Symbol => matches!(name, "description" | "toString"),
+            Prim::Null | Prim::Undefined => false,
         }
     }
 

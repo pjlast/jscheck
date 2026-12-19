@@ -96,6 +96,8 @@ pub struct VarState {
     pub level: u32,
     /// Producer types flowing *into* this variable (`lower <: var`).
     pub lower_bounds: Vec<TypeId>,
+    /// Source spans recording where each corresponding `lower_bounds[i]` originated.
+    pub lower_origins: Vec<Span>,
     /// Consumer types expecting *from* this variable (`var <: upper`).
     pub upper_bounds: Vec<TypeId>,
     /// Source span where this variable originated for provenance/blame reporting.
@@ -241,6 +243,7 @@ impl TypeArena {
         self.vars.push(VarState {
             level,
             lower_bounds: Vec::new(),
+            lower_origins: Vec::new(),
             upper_bounds: Vec::new(),
             origin,
         });

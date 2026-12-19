@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use jscheck_types::{ClassId, Prim, Solver, TypeData, TypeId};
+use jscheck_types::{ClassId, GuardKind, Prim, Solver, Span, TypeData, TypeId};
 use oxc_ast::ast::{BinaryOperator, Expression, LogicalOperator, UnaryOperator};
 use oxc_semantic::{Scoping, SymbolId};
 
@@ -298,15 +298,18 @@ pub(crate) fn narrow_type(
     ty: TypeId,
     fact: &NarrowFact,
     class_ids: &HashMap<SymbolId, ClassId>,
+    level: u32,
+    span: Span,
 ) -> TypeId {
     let mut leaves = Vec::new();
     let mut visited = Vec::new();
     let has_unconstrained = collect_narrowable_leaves(solver, ty, &mut leaves, &mut visited);
 
-    // If `ty` is purely an unconstrained type variable (e.g. an uncalled function parameter),
-    // narrow positive guards directly to the proven runtime type without polluting outer bounds.
+    // If `ty` is purely an unconstrained type variable (e.g. a polymorphic function parameter),
+    // narrow positive primitive guards directly OR attach a lazy `GuardFilter` so call-site
+    // arguments that fail the runtime guard never reach branch-internal constraints.
     if leaves.is_empty() && has_unconstrained {
-        return narrow_unconstrained(solver, ty, fact);
+        return narrow_unconstrained(solver, ty, fact, level, span);
     }
 
     if leaves.is_empty() {
@@ -319,7 +322,7 @@ pub(crate) fn narrow_type(
         .collect();
 
     if kept.is_empty() && has_unconstrained {
-        narrow_unconstrained(solver, ty, fact)
+        narrow_unconstrained(solver, ty, fact, level, span)
     } else {
         solver.arena.union(kept)
     }
@@ -368,7 +371,13 @@ fn collect_narrowable_leaves(
     }
 }
 
-fn narrow_unconstrained(solver: &mut Solver, orig: TypeId, fact: &NarrowFact) -> TypeId {
+fn narrow_unconstrained(
+    solver: &mut Solver,
+    orig: TypeId,
+    fact: &NarrowFact,
+    level: u32,
+    span: Span,
+) -> TypeId {
     match fact {
         NarrowFact::Typeof {
             tag,
@@ -381,8 +390,37 @@ fn narrow_unconstrained(solver: &mut Solver, orig: TypeId, fact: &NarrowFact) ->
             "undefined" => solver.arena.undefined(),
             "bigint" => solver.arena.bigint(),
             "symbol" => solver.arena.symbol(),
-            _ => orig,
+            other => {
+                let (_, filtered) = solver.arena.fresh_var(level, span);
+                solver.add_deferred_guard_filter(
+                    orig,
+                    GuardKind::Typeof {
+                        tag: other.to_string(),
+                        positive: true,
+                    },
+                    filtered,
+                    span,
+                );
+                filtered
+            }
         },
+        NarrowFact::Typeof {
+            tag,
+            positive: false,
+            ..
+        } => {
+            let (_, filtered) = solver.arena.fresh_var(level, span);
+            solver.add_deferred_guard_filter(
+                orig,
+                GuardKind::Typeof {
+                    tag: tag.clone(),
+                    positive: false,
+                },
+                filtered,
+                span,
+            );
+            filtered
+        }
         NarrowFact::NullCheck {
             include_undefined,
             positive: true,
@@ -396,7 +434,38 @@ fn narrow_unconstrained(solver: &mut Solver, orig: TypeId, fact: &NarrowFact) ->
                 solver.arena.null()
             }
         }
+        NarrowFact::NullCheck {
+            include_undefined,
+            positive: false,
+            ..
+        } => {
+            let (_, filtered) = solver.arena.fresh_var(level, span);
+            let guard = if *include_undefined {
+                GuardKind::NonNullish
+            } else {
+                GuardKind::NotNull
+            };
+            solver.add_deferred_guard_filter(orig, guard, filtered, span);
+            filtered
+        }
         NarrowFact::UndefinedCheck { positive: true, .. } => solver.arena.undefined(),
+        NarrowFact::UndefinedCheck {
+            positive: false, ..
+        } => {
+            let (_, filtered) = solver.arena.fresh_var(level, span);
+            solver.add_deferred_guard_filter(orig, GuardKind::NotUndefined, filtered, span);
+            filtered
+        }
+        NarrowFact::Truthy { positive, .. } => {
+            let (_, filtered) = solver.arena.fresh_var(level, span);
+            let guard = if *positive {
+                GuardKind::Truthy
+            } else {
+                GuardKind::Falsy
+            };
+            solver.add_deferred_guard_filter(orig, guard, filtered, span);
+            filtered
+        }
         NarrowFact::IsArray { positive: true, .. } => {
             let u = solver.arena.unknown();
             solver.arena.array(u)

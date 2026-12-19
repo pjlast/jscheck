@@ -157,14 +157,14 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
         // Consequent branch with positive narrowing facts.
         self.terminated = false;
-        self.apply_narrow_facts(&then_facts);
+        self.apply_narrow_facts(&then_facts, span);
         self.infer_statement(&if_stmt.consequent);
         let then_symbols = std::mem::replace(&mut self.symbols, base_symbols);
         let then_terminated = self.terminated;
 
         // Alternate branch with negative narrowing facts.
         self.terminated = false;
-        self.apply_narrow_facts(&else_facts);
+        self.apply_narrow_facts(&else_facts, span);
         if let Some(alt) = &if_stmt.alternate {
             self.infer_statement(alt);
         }
@@ -180,12 +180,19 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         );
     }
 
-    pub(super) fn apply_narrow_facts(&mut self, facts: &[NarrowFact]) {
+    pub(super) fn apply_narrow_facts(&mut self, facts: &[NarrowFact], span: Span) {
         for fact in facts {
             let sym = fact.symbol();
             if let Some(&entry) = self.symbols.get(&sym) {
                 let current_ty = self.resolve_entry(entry);
-                let narrowed = narrow_type(self.solver, current_ty, fact, &self.class_ids);
+                let narrowed = narrow_type(
+                    self.solver,
+                    current_ty,
+                    fact,
+                    &self.class_ids,
+                    self.level,
+                    span,
+                );
                 if narrowed != current_ty {
                     self.symbols.insert(sym, BindingEntry::Mono(narrowed));
                 }
@@ -443,7 +450,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
         // Pass 1: run loop body once from entry state.
         self.terminated = false;
-        self.apply_narrow_facts(body_facts);
+        self.apply_narrow_facts(body_facts, span);
         run_body(self);
         let pass1_symbols = std::mem::take(&mut self.symbols);
 
@@ -455,7 +462,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         let final_symbols = if widened != entry_symbols {
             self.symbols = widened.clone();
             self.terminated = false;
-            self.apply_narrow_facts(body_facts);
+            self.apply_narrow_facts(body_facts, span);
             run_body(self);
             let pass2_symbols = std::mem::take(&mut self.symbols);
             self.merge_env_list(vec![widened, pass2_symbols], span)
@@ -465,7 +472,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
         self.symbols = final_symbols;
         self.terminated = false;
-        self.apply_narrow_facts(exit_facts);
+        self.apply_narrow_facts(exit_facts, span);
     }
 
     fn merge_branches(

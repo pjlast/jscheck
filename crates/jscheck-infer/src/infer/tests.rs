@@ -853,6 +853,44 @@ greet({ name: 123 });
 }
 
 #[test]
+fn guard_filter_prevents_false_conflicts_and_tracks_provenance_origins() {
+    // `maybeRun(null)` MUST produce ZERO conflicts because `if (x)` filters out `null`!
+    let clean = crate::analyze_source(
+        r#"
+function maybeRun(x) {
+  if (x) {
+    return x.run();
+  }
+  return null;
+}
+const r1 = maybeRun(null);
+const r2 = maybeRun({ run: () => "ok" });
+"#,
+        "maybe_run.js",
+    );
+    assert!(
+        clean.type_conflicts.is_empty(),
+        "expected zero conflicts for guarded maybeRun(null), got: {:?}",
+        clean.type_conflicts
+    );
+
+    // Calling a guaranteed number records both call-site span and origin span from `getPort`.
+    let src = "function getPort() {\n  return 8080;\n}\nconst port = getPort();\nport();\n";
+    let bad = crate::analyze_source(src, "port.js");
+    assert_eq!(bad.type_conflicts.len(), 1);
+    let conflict = &bad.type_conflicts[0];
+    assert_eq!(conflict.reason, jscheck_types::ConflictReason::NotCallable);
+    let origin = conflict
+        .origin_span
+        .expect("expected provenance origin span");
+    assert!(
+        origin.start < conflict.span.start,
+        "expected origin span ({origin:?}) before failing call site ({:?})",
+        conflict.span
+    );
+}
+
+#[test]
 fn terminates_cleanly_on_y_combinator_self_application() {
     assert_inline(
         r#"

@@ -660,11 +660,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         let then_facts = extract_facts(&cond.test, self.scoping, true);
         let else_facts = extract_facts(&cond.test, self.scoping, false);
 
-        self.apply_narrow_facts(&then_facts);
+        self.apply_narrow_facts(&then_facts, span);
         let cons_ty = self.infer_expression(&cond.consequent);
         let cons_symbols = std::mem::replace(&mut self.symbols, base_symbols);
 
-        self.apply_narrow_facts(&else_facts);
+        self.apply_narrow_facts(&else_facts, span);
         let alt_ty = self.infer_expression(&cond.alternate);
         let alt_symbols = std::mem::take(&mut self.symbols);
 
