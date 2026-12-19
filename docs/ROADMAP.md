@@ -12,6 +12,7 @@ Goal: A compiling Rust workspace that parses JS with `oxc_parser`, runs inline `
 - [x] Integrate `oxc_parser` + `oxc_semantic` to parse `.js` files with syntax-error recovery.
 - [x] Build the inline test runner supporting `// ^? <expected type>` hover assertions and `// @error: <substring>` diagnostic assertions.
 - [x] Implement `jscheck inspect <file>` CLI subcommand printing inferred types for top-level bindings.
+- [ ] Extract inline `<script>` blocks from `.html`/`.htm` files with exact host byte-offset remapping, skipping non-JS MIME types (`application/json`, `importmap`, etc.) and external `src` bodies.
 
 ---
 
@@ -27,6 +28,7 @@ Goal: Prove true annotation-free polymorphic inference (`wrap(x) => [x]`, higher
 - [ ] Implement let-polymorphism (generalization levels + call-site instantiation) for function declarations, function expressions, and arrow functions.
 - [ ] Support closures and higher-order functions (`apply(f, x) => f(x)`, `compose(f, g)`).
 - [ ] Support rest parameters (`...args`), default parameter values, and destructuring (`const { a, b } = obj`, `const [x, y] = arr`).
+- [ ] Share document-level top-level bindings across sequential classic `<script>` tags inside `.html` files while isolating `<script type="module">` tags.
 
 **Phase 1 Exit Criteria:** `wrap("hi")` infers `string[]`, `wrap(42)` infers `number[]`, uncalled `greet(u)` infers `{ name: ... }` on `u`, and calling `wrap` with one type never pollutes another call site.
 
@@ -85,9 +87,9 @@ Goal: Make `jscheck check` genuinely useful in CI with zero false-positive noise
 
 Goal: Analyze real multi-file JavaScript projects and common built-in APIs without global re-check slowdowns.
 
-- [ ] Add `jscheck-workspace` using `oxc_resolver` for ESM (`import`/`export`) and CommonJS (`require`/`module.exports`).
+- [ ] Add `jscheck-workspace` using `oxc_resolver` for ESM (`import`/`export`), CommonJS (`require`/`module.exports`), and HTML `<script src="...">` script references.
 - [ ] Compute compact **Module Export Summaries** so editing a file only re-checks dependents when its exported summary changes.
-- [ ] Model core JS built-ins polymorphically (`Array.prototype.{map,filter,reduce,push,find}`, `String.prototype.*`, `Object.{keys,values,entries,assign}`, `Promise` + `async`/`await`, `Map`, `Set`, `Math`, `JSON`).
+- [ ] Model core JS built-ins polymorphically (`Array.prototype.{map,filter,reduce,push,find}`, `String.prototype.*`, `Object.{keys,values,entries,assign}`, `Promise` + `async`/`await`, `Map`, `Set`, `Math`, `JSON`) plus core browser/DOM globals (`window`, `document`, `HTMLElement`, `Event`, `fetch`, `console`) for HTML scripts.
 - [ ] Handle dynamic boundaries cleanly (`JSON.parse` → `Dynamic`/`Unknown`, `Proxy`/`eval` → `Dynamic`).
 - [ ] *(Optional stretch)* Ingest `.d.ts` ambient type definitions via `oxc_parser` for Node.js/DOM/npm packages.
 
@@ -99,7 +101,7 @@ Goal: Analyze real multi-file JavaScript projects and common built-in APIs witho
 
 Goal: Deliver a snappy, modern JS IDE experience directly from the same binary.
 
-- [ ] Add `jscheck-lsp` crate (`tower-lsp` or `lsp-server`) wired to `jscheck --lsp`.
+- [ ] Add `jscheck-lsp` crate (`tower-lsp` or `lsp-server`) wired to `jscheck --lsp`, registered for both `javascript` and `html` documents.
 - [ ] Support `textDocument/didOpen`, `didChange`, `didSave`, `didClose` with live diagnostic publishing.
 - [ ] Implement `textDocument/hover` showing simplified inferred types and function signatures.
 - [ ] Implement `textDocument/definition` and `textDocument/references` using `oxc_semantic` + workspace symbols.

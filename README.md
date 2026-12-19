@@ -1,6 +1,6 @@
 # jscheck *(working name)*
 
-A fast, dynamic-first static analyzer, type inferencer, CI checker, and Language Server (LSP) for **plain JavaScript**—written in Rust.
+A fast, dynamic-first static analyzer, type inferencer, CI checker, and Language Server (LSP) for **plain JavaScript**—including standalone `.js`/`.mjs`/`.cjs` files and **inline `<script>` tags inside `.html` files**—written in Rust.
 
 > **Note:** `jscheck` is a working placeholder name. Rename the crate and binary freely when initializing the repository.
 
@@ -60,7 +60,8 @@ The checker should infer polymorphic, flow-sensitive, and usage-constrained type
    - `jscheck check <paths>` — Run analysis in CI / terminal with human-readable or machine-readable diagnostics and proper exit codes.
    - `jscheck inspect <file>` — Dump inferred types, constraints, and flow graphs for debugging and exploration.
    - `jscheck --lsp` — Start a stdio Language Server Protocol (LSP) server for VS Code, Neovim, Helix, Zed, etc.
-5. **Fast and Incremental by Construction:** Built on [`oxc`](https://oxc.rs) for spec-compliant, error-recovering JS parsing and an arena-based (`TypeId(u32)` / `VarId(u32)`) Rust type graph.
+5. **First-Class HTML `<script>` Support:** Analyzes inline JavaScript inside `.html`/`.htm` files directly—respecting classic shared-scope `<script>` tags vs. isolated `<script type="module">` tags, skipping non-JS `<script type="...">` blocks, and mapping every hover type and diagnostic back to exact `.html` line/column spans.
+6. **Fast and Incremental by Construction:** Built on [`oxc`](https://oxc.rs) for spec-compliant, error-recovering JS parsing and an arena-based (`TypeId(u32)` / `VarId(u32)`) Rust type graph.
 
 ---
 
@@ -69,20 +70,23 @@ The checker should infer polymorphic, flow-sensitive, and usage-constrained type
 To avoid the failure modes that stalled earlier dynamic JS analyzers:
 
 - **Not a 100% sound whole-program verifier for arbitrary `eval`/`Proxy`/metaprogramming.** Dynamic boundaries are modeled explicitly (as `Dynamic` / open constraints) rather than silently breaking soundness or hanging the solver.
-- **Not a TypeScript replacement or transpiler.** `jscheck` does not emit JS or invent new JavaScript syntax. It analyzes standard JavaScript (ESM & CJS).
+- **Not a TypeScript replacement or transpiler.** `jscheck` does not emit JS or invent new JavaScript syntax. It analyzes standard JavaScript (`.js`, `.mjs`, `.cjs`, and `<script>` blocks in `.html`/`.htm`).
+- **Not an HTML/CSS validator.** For `.html` files, we extract JavaScript `<script>` blocks accurately while leaving HTML markup validation to dedicated HTML tools.
 - **Not a custom JS parser project.** Parsing and module resolution are delegated to `oxc_parser`, `oxc_semantic`, and `oxc_resolver`.
 
 ---
 
-## Intellectual Foundations
+## Intellectual Foundations & Attribution
 
-This project stands on decades of programming language and static analysis research:
+This project stands on decades of programming language and static analysis research. Full citations, DOIs, and notes on how each idea is applied (as well as any novel extensions we introduce) are maintained in [`docs/REFERENCES.md`](./docs/REFERENCES.md):
 
-- **Simple-sub / MLsub** (Lionel Parreaux, ICFP 2020; Stephen Dolan, 2017) — Principal type inference with subtyping, structural records, unions, and intersections.
-- **Success Typing / Dialyzer** (Tobias Lindahl & Konstantinos Sagonas) — Dynamic-first error reporting that avoids false positives.
-- **Tern.js** (Marijn Haverbeke) — Constraint-propagation editor inference for unannotated JS.
-- **TAJS** (Anders Møller et al.) & **Julia's Abstract Interpreter** — Call-site-aware abstract evaluation and widening for dynamic languages.
-- **Meta Flow's "Types-First" Lesson** — Keeping per-function and per-module summaries compact and bounded so IDE latency stays fast as codebases grow.
+- **[Hindley–Milner](https://en.wikipedia.org/wiki/Hindley%E2%80%93Milner_type_system)** (Hindley 1969; Milner 1978; [Damas & Milner, POPL 1982](https://doi.org/10.1145/582153.582176)) — Let-polymorphism and generalization levels.
+- **[Simple-sub](https://doi.org/10.1145/3409006) / [MLsub](https://doi.org/10.1145/3009837.3009882)** (Lionel Parreaux, ICFP 2020; Stephen Dolan, 2017) — Principal type inference with subtyping, structural records, unions, and intersections.
+- **[Success Typing / Dialyzer](https://doi.org/10.1145/1140335.1140356)** (Tobias Lindahl & Konstantinos Sagonas, PPDP 2006) — Dynamic-first error reporting that avoids false positives.
+- **[Soft Typing](https://en.wikipedia.org/wiki/Soft_typing)** (Cartwright & Fagan, PLDI 1991) & **[Abstract Interpretation](https://en.wikipedia.org/wiki/Abstract_interpretation)** (Cousot & Cousot, POPL 1977) — Lattice-based analysis and widening for termination.
+- **[Tern.js](https://ternjs.net/)** (Marijn Haverbeke) — Constraint-propagation editor inference for unannotated JS.
+- **[TAJS](https://www.brics.dk/TAJS/)** (Jensen, Møller, & Thiemann, SAS 2009) & **[Julia's Type Inference](https://docs.julialang.org/en/v1/devdocs/inference/)** — Call-site-aware abstract evaluation and dynamic JS semantics.
+- **[Meta Flow's "Types-First" Lesson](https://medium.com/flow-type/types-first-a-scalable-new-architecture-for-flow-3d8c7ba1d4eb)** — Keeping per-function and per-module summaries compact and bounded so IDE latency stays fast as codebases grow.
 
 ---
 
@@ -90,22 +94,24 @@ This project stands on decades of programming language and static analysis resea
 
 | Document | Purpose |
 | :--- | :--- |
-| [`AGENTS.md`](./AGENTS.md) | Engineering rules, commit hygiene, testing discipline, and invariants for contributors and AI agents. |
-| [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) | Technical blueprint: crate layout, arena model, Simple-sub solver, CFG lowering, diagnostics, and LSP integration. |
+| [`AGENTS.md`](./AGENTS.md) | Engineering rules, attribution discipline, commit hygiene, testing rules, and invariants for contributors and AI agents. |
+| [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) | Technical blueprint: crate layout, HTML `<script>` extraction, arena model, Simple-sub solver, CFG lowering, diagnostics, and LSP integration. |
 | [`docs/ROADMAP.md`](./docs/ROADMAP.md) | Phased milestone plan broken into small, testable vertical slices. |
-| [`docs/TEST_CORPUS.md`](./docs/TEST_CORPUS.md) | Canonical JS test cases defining expected inference, narrowing, and diagnostic behavior. |
+| [`docs/TEST_CORPUS.md`](./docs/TEST_CORPUS.md) | Canonical JS & HTML `<script>` test cases defining expected inference, narrowing, and diagnostic behavior. |
+| [`docs/REFERENCES.md`](./docs/REFERENCES.md) | Research bibliography, links, attributions, and a log of any novel project-specific extensions. |
 
 ---
 
 ## Planned CLI Usage
 
 ```bash
-# Run type & bug checks across a project (CI-friendly)
-jscheck check src/
+# Run type & bug checks across JS and HTML files (CI-friendly)
+jscheck check src/ index.html
 
-# Inspect inferred types for every binding/expression in a file
+# Inspect inferred types for bindings in a JS or HTML file
 jscheck inspect path/to/file.js
+jscheck inspect path/to/index.html
 
-# Run as a Language Server over stdio
+# Run as a Language Server over stdio (supports JS and HTML <script> tags)
 jscheck --lsp
 ```

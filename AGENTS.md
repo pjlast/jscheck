@@ -37,6 +37,18 @@ Every type introduction and constraint edge should carry a source `Span` (from `
 - CLI (`check`, `inspect`) and LSP (`--lsp`) are thin frontends over the exact same core query/analysis API.
 - Use `oxc_parser`, `oxc_ast`, `oxc_semantic`, and `oxc_resolver` rather than writing custom JS parsers or module resolvers.
 
+### 1.7 Research Attribution & Provenance
+Attribution is a first-class standard in this repository—we explicitly credit the giants whose shoulders we stand on.
+- Whenever you implement an algorithm, type rule, or architecture derived from prior research or prior art (e.g., Simple-sub, Hindley–Milner, Success Typing, SSA, k-CFA, TAJS), you **MUST**:
+  1. Add or update its entry in [`docs/REFERENCES.md`](./docs/REFERENCES.md) with a working link (paper DOI, official site, or Wikipedia page) and a brief note on how we apply it.
+  2. Cite the source in the implementing module's doc comment (e.g., `//! Polar subtyping solver based on Simple-sub (Parreaux, ICFP 2020). See docs/REFERENCES.md.`).
+- When existing research does not cover a JavaScript-specific problem and we invent a novel extension or heuristic, document it under **Section 5 (Project-Specific / Novel Extensions)** of `docs/REFERENCES.md` so the boundary between prior art and original work stays transparent.
+
+### 1.8 First-Class HTML `<script>` Span Fidelity
+JavaScript embedded in `.html`/`.htm` `<script>` tags is a primary target surface, not an afterthought.
+- Whenever JS code is extracted from an HTML document, **all spans** (bindings, hover entries, provenance origins, diagnostics) **MUST** be mapped back to exact byte offsets in the host `.html` file.
+- Respect browser script semantics: consecutive classic `<script>` blocks share a document script scope, `<script type="module">` blocks have isolated module scopes, and non-JS `<script type="...">` blocks (e.g. `application/json`, `importmap`) are ignored.
+
 ---
 
 ## 2. Development Workflow & Commit Hygiene
@@ -140,4 +152,5 @@ When starting a task in this repository:
 4. Write failing tests (or update inline fixtures) for the target behavior.
 5. Implement the minimal, clean change adhering to all Section 1 invariants.
 6. Run `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`.
-7. Commit cleanly with one logical change per commit.
+7. If implementing a research-backed algorithm or novel extension, update `docs/REFERENCES.md` and module doc-comment citations.
+8. Commit cleanly with one logical change per commit.

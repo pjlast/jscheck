@@ -261,3 +261,38 @@ import { mapValues } from "./utils.js";
 const lengths = mapValues(["a", "bb", "ccc"], (s) => s.length);
 //    ^? number[]
 ```
+
+---
+
+## 10. HTML Embedded `<script>` Tags (Phase 0 / Phase 1 / Phase 5)
+
+```html
+<!doctype html>
+<html>
+  <body>
+    <!-- Non-JS script tag MUST be ignored (no syntax errors) -->
+    <script type="application/json">
+      { "version": 1, "enabled": true }
+    </script>
+
+    <!-- Classic script #1 defines a polymorphic helper in document scope -->
+    <script>
+      function wrap(x) {
+        return [x];
+      }
+    </script>
+
+    <!-- Classic script #2 sees `wrap` from script #1 with exact HTML line/col spans -->
+    <script>
+      const items = wrap("hello");
+      //    ^? string[]
+    </script>
+
+    <!-- Module script has its own isolated scope -->
+    <script type="module">
+      const localOnly = 42;
+      //    ^? number
+    </script>
+  </body>
+</html>
+```

@@ -1,0 +1,125 @@
+# Research References & Attribution
+
+This project stands on decades of programming language theory, static analysis, and compiler engineering research. Whenever we implement an algorithm, type system rule, or data structure derived from prior work, we record its attribution here and reference it in the corresponding module doc comments.
+
+---
+
+## 1. Type Systems & Type Inference
+
+### Hindley–Milner Type System & Let-Polymorphism
+- **Origin:** J. Roger Hindley (1969), Robin Milner (1978), Luis Damas & Robin Milner (*Principal type-schemes for functional programs*, POPL 1982).
+- **Links:**
+  - Wikipedia: <https://en.wikipedia.org/wiki/Hindley%E2%80%93Milner_type_system>
+  - Damas & Milner (POPL 1982): <https://doi.org/10.1145/582153.582176>
+- **How we use it:** Generalization levels, let-polymorphism, and instantiating polymorphic function schemes at call sites so `function wrap(x) { return [x]; }` infers `<T>(x: T) => T[]` without annotations.
+
+### Algebraic Subtyping (`MLsub`)
+- **Origin:** Stephen Dolan (PhD Thesis, University of Cambridge, 2017) and Stephen Dolan & Alan Mycroft (*Polymorphism, Subtyping, and Type Inference in MLsub*, POPL 2017).
+- **Links:**
+  - POPL 2017 paper: <https://doi.org/10.1145/3009837.3009882>
+  - PhD Thesis: <https://www.cl.cam.ac.uk/~sd601/thesis.pdf>
+- **How we use it:** Polar types (positive producer bounds vs. negative consumer bounds), distributive unions/intersections, and principal type inference with structural subtyping.
+
+### Simple-sub
+- **Origin:** Lionel Parreaux (*The Simple Essence of Algebraic Subtyping: Principal Type Inference with Subtyping Made Easy*, ICFP 2020).
+- **Links:**
+  - ICFP 2020 paper: <https://doi.org/10.1145/3409006>
+  - Reference implementation: <https://github.com/LPTK/simple-sub>
+  - Companion blog post: <https://lptk.github.io/programming/2020/03/26/demystifying-mlsub.html>
+- **How we use it:** The core `constrain(lhs, rhs)` polar subtyping solver, level-based polymorphic extrusion/generalization, and polar type coalescing/simplification pass in `jscheck-types`.
+
+### Equirecursive Types & Coinductive Subtyping
+- **Origin:** Roberto M. Amadio & Luca Cardelli (*Subtyping Recursive Types*, TOPLAS 1993); Benjamin C. Pierce (*Types and Programming Languages*, Chapters 20–21).
+- **Links:**
+  - Amadio & Cardelli (TOPLAS 1993): <https://doi.org/10.1145/155183.155231>
+  - Wikipedia (Recursive data type / Coinduction): <https://en.wikipedia.org/wiki/Coinduction>
+- **How we use it:** Coinductive `(TypeId, TypeId)` cycle caches during subtyping checks and recursive `μT` widening so self-referential functions and cyclic object graphs always terminate.
+
+---
+
+## 2. Dynamic Language Analysis & Diagnostics
+
+### Success Typing (Erlang Dialyzer)
+- **Origin:** Tobias Lindahl & Konstantinos Sagonas (*Practical Type Inference Based on Success Typings*, PPDP 2006).
+- **Links:**
+  - PPDP 2006 paper: <https://doi.org/10.1145/1140335.1140356>
+  - Erlang Dialyzer documentation: <https://www.erlang.org/doc/apps/dialyzer/dialyzer.html>
+- **How we use it:** Our core diagnostic philosophy—only emit hard errors when a runtime failure is provably guaranteed, never rejecting valid dynamic JavaScript idioms with false positives.
+
+### Soft Typing
+- **Origin:** Robert Cartwright & Mike Fagan (*Soft Typing*, PLDI 1991); Andrew K. Wright & Robert Cartwright (*A Practical Soft Type System for Scheme*, TOPLAS 1997).
+- **Links:**
+  - PLDI 1991 paper: <https://doi.org/10.1145/113445.113469>
+  - TOPLAS 1997 paper: <https://doi.org/10.1145/239912.239917>
+  - Wikipedia: <https://en.wikipedia.org/wiki/Soft_typing>
+- **How we use it:** Inferring rich static types for unannotated dynamic code without imposing static-language restrictions on what programs are allowed to run.
+
+### Abstract Interpretation & Widening
+- **Origin:** Patrick Cousot & Radhia Cousot (*Abstract Interpretation: A Unified Lattice Model for Static Analysis of Programs by Construction or Approximation of Fixpoints*, POPL 1977).
+- **Links:**
+  - POPL 1977 paper: <https://doi.org/10.1145/512950.512973>
+  - Wikipedia: <https://en.wikipedia.org/wiki/Abstract_interpretation>
+- **How we use it:** Fixed-point iteration over loops/CFGs and widening operators to ensure finite convergence on unbounded recursive structures.
+
+### Control-Flow Analysis (k-CFA)
+- **Origin:** Olin Shivers (*Control-Flow Analysis of Higher-Order Languages*, PhD Thesis, Carnegie Mellon University, 1991).
+- **Links:**
+  - Wikipedia: <https://en.wikipedia.org/wiki/Control-flow_analysis>
+- **How we use it:** Context-sensitive call-site specialization budgets (bounding specialization depth before widening to unions) so higher-order functions stay precise without exponential blowup.
+
+---
+
+## 3. JavaScript & Dynamic Language Prior Art
+
+### TAJS (Type Analyzer for JavaScript)
+- **Origin:** Simon Holm Jensen, Anders Møller, & Peter Thiemann (*Type Analysis for JavaScript*, SAS 2009, Aarhus University).
+- **Links:**
+  - SAS 2009 paper: <https://doi.org/10.1007/978-3-642-03237-0_17>
+  - Project homepage: <https://www.brics.dk/TAJS/>
+- **How we use it:** Modeling JavaScript-specific runtime semantics (coercions, `this` binding, prototype chains, property initialization, and weak vs. strong updates).
+
+### Tern.js
+- **Origin:** Marijn Haverbeke.
+- **Links:**
+  - Project homepage: <https://ternjs.net/>
+  - Repository: <https://github.com/ternjs/tern>
+- **How we use it:** Inspiration for editor-first constraint-propagation inference on unannotated JavaScript and inferring object shapes from usage sites.
+
+### Julia Type Inference
+- **Origin:** Jeff Bezanson, Alan Edelman, Stefan Karpinski, & Viral B. Shah (*Julia: A Fresh Approach to Numerical Computing*, SIAM Review 2017).
+- **Links:**
+  - SIAM Review paper: <https://doi.org/10.1137/141000671>
+  - Julia devdocs (Inference): <https://docs.julialang.org/en/v1/devdocs/inference/>
+- **How we use it:** Call-site-driven type specialization for dynamic polymorphic operators (e.g., `add(1, 2) -> number` vs. `add("a", "b") -> string`).
+
+### Meta Flow ("Types-First" Architecture)
+- **Origin:** Flow Team at Meta (2020).
+- **Links:**
+  - Architecture post: <https://medium.com/flow-type/types-first-a-scalable-new-architecture-for-flow-3d8c7ba1d4eb>
+- **How we use it:** Architectural lesson on avoiding whole-program IDE stalls by isolating cross-file invalidation behind compact per-module export summaries.
+
+---
+
+## 4. Compiler & Tooling Foundations
+
+### Static Single Assignment (SSA) & Control-Flow Graphs
+- **Origin:** Ron Cytron, Jeanne Ferrante, Barry K. Rosen, Mark N. Wegman, & F. Kenneth Zadeck (*Efficiently Computing Static Single Assignment Form and the Control Dependence Graph*, TOPLAS 1991).
+- **Links:**
+  - TOPLAS 1991 paper: <https://doi.org/10.1145/115372.115320>
+  - Wikipedia: <https://en.wikipedia.org/wiki/Static_single-assignment_form>
+- **How we use it:** Intra-procedural CFG lowering with versioned local bindings for control-flow narrowing (`typeof`, null checks, `in`) and sequential local mutations.
+
+### Arena / Index-Based Compiler IRs & Oxc
+- **Origin:** Modern Rust compiler architecture (`rustc`, `rust-analyzer`, `Oxc`).
+- **Links:**
+  - Oxc (Oxidation Compiler): <https://oxc.rs/>
+  - rustc dev guide: <https://rustc-dev-guide.rust-lang.org/>
+- **How we use it:** `oxc_parser`, `oxc_semantic`, and `oxc_resolver` for spec-compliant JS parsing/resolution, paired with flat `Copy`-ID arenas (`TypeId(u32)`, `VarId(u32)`) for cyclic type graphs.
+
+---
+
+## 5. Project-Specific / Novel Extensions
+
+*(Document any new algorithms, heuristics, or JavaScript-specific extensions invented in this repository as they are developed, explaining why existing prior art was insufficient and how our extension works.)*
+
+- *None recorded yet — add entries here when introducing novel solver or analysis techniques.*

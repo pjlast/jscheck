@@ -37,7 +37,8 @@ crates/
 
 ```mermaid
 flowchart LR
-    Src["JS Source (.js / .mjs / .cjs)"] --> Parse["oxc_parser + oxc_semantic"]
+    Src["JS (.js/.mjs/.cjs) or HTML (.html/.htm)"] --> Extract["HTML script-tag extractor (byte-offset preserving)"]
+    Extract --> Parse["oxc_parser + oxc_semantic"]
     Parse --> Lower["Intra-Procedural CFG / SSA Lowering"]
     Lower --> Gen["Constraint Generation (Simple-sub + Deferred Ops)"]
     Gen --> Solve["Polar Subtyping Solver + Widening"]
@@ -46,6 +47,16 @@ flowchart LR
     Solve --> Diag["Success-Typing Diagnostic Engine + Blame Traces"]
     Diag --> Out2["CLI / CI Check & LSP Diagnostics"]
 ```
+
+### Stage 0.5: HTML `<script>` Extraction (`.html` / `.htm`)
+When the input file is HTML, a lightweight, fault-tolerant `<script>` scanner extracts embedded JavaScript blocks before invoking `oxc_parser`:
+- **Script classification:**
+  - Classic inline `<script>` (no `type`, or JS MIME types like `text/javascript`, `application/javascript`, `text/ecmascript`) → parsed as `SourceType::script()`.
+  - Module inline `<script type="module">` → parsed as `SourceType::mjs()` in its own isolated module scope.
+  - Non-JS `<script type="...">` (e.g., `application/json`, `application/ld+json`, `importmap`, `text/template`) → skipped cleanly.
+  - External `<script src="...">` → recorded as a script reference for multi-file workspace linking (Phase 5); its inline body (if any) is ignored per HTML spec.
+- **Exact span remapping:** Every extracted script slice records its exact `base_offset: u32` in the host `.html` file. Every `Span` produced by `oxc_parser`, `oxc_semantic`, inference, or diagnostics is shifted by `+ base_offset` so CLI output, inline tests, and LSP hover/diagnostics point to the exact `.html` line and column.
+- **Shared classic script scope:** Multiple classic `<script>` tags in the same HTML document execute sequentially in the same global/document environment—bindings declared in `<script>` #1 are visible to `<script>` #2 in document order. Each `<script type="module">` tag remains isolated (sharing only globals/`window` unless explicitly imported).
 
 ### Stage 1: Frontend (`oxc_parser` + `oxc_semantic`)
 - Parses modern JS with full syntax error recovery (essential for mid-keystroke LSP editing).
@@ -165,13 +176,20 @@ When a Success-Typing error triggers (e.g., calling a `number`), the diagnostic 
 - **Primary label:** The failing call site (`bad()` — cannot call value of type `number`).
 - **Secondary label(s):** Where the `number` originated and flowed (e.g., returned from `getCount()` at line 4).
 
-### 4.6 Standard Library & Multi-File Boundaries
+### 4.6 Standard Library, DOM Globals, & Multi-File Boundaries
 - **Builtins (`Array`, `String`, `Number`, `Object`, `Promise`, `Map`, `Set`, `Math`, `JSON`):** Modeled as compact built-in polymorphic type definitions in `jscheck-workspace`. Later phases may optionally parse `.d.ts` files (via `oxc_parser`'s TypeScript mode!) to ingest external npm/DOM library types automatically.
-- **Cross-file modules:** Each module exports a **simplified module summary** (mapping export names to generalized types). Editing an internal implementation detail inside `a.js` does *not* invalidate downstream files if `a.js`'s exported summary did not change—solving Meta Flow's scaling trap without forcing manual annotations.
+- **Browser / DOM environment for `.html` files:** Scripts inside `.html` files automatically receive core browser globals (`window`, `document`, `console`, `fetch`, `setTimeout`, `HTMLElement`, `Event`, `EventTarget`) so inline DOM code gets real inference without configuration.
+- **Cross-file modules & `<script src>`:** Each module exports a **simplified module summary** (mapping export names to generalized types), and HTML `<script src="./app.js">` tags resolve through `oxc_resolver` / relative URL resolution into the document's script graph. Editing an internal implementation detail inside `a.js` does *not* invalidate downstream files if `a.js`'s exported summary did not change—solving [Meta Flow's scaling trap](./REFERENCES.md#meta-flow-types-first-architecture) without forcing manual annotations.
 
 ---
 
 ## 5. Incremental LSP Strategy
 
-- **Phase 6 (Initial LSP):** Keep parsed ASTs, module summaries, and diagnostics cached per open/workspace file in memory. On `textDocument/didChange`, re-parse and re-infer the edited file immediately (<10ms target); only re-check dependents if the file's exported summary changed.
+- **Phase 6 (Initial LSP):** Register for both `javascript` and `html` document languages. Keep parsed ASTs, extracted `<script>` ranges, module summaries, and diagnostics cached per open/workspace file in memory. On `textDocument/didChange`, re-parse and re-infer the edited file immediately (<10ms target); for `.html` files, translate LSP cursor positions directly via the host file's byte offsets (ignoring positions outside `<script>` tags) and only re-check dependents if exported summaries changed.
 - **Future Scaling:** If large monorepos require fine-grained function-level memoization, wrap the pure `jscheck-infer` / `jscheck-workspace` queries in `salsa`—which is straightforward specifically because the core engine is pure and arena-indexed.
+
+---
+
+## 6. Research Attribution
+
+All theoretical foundations referenced in this document (Simple-sub, Hindley–Milner, Success Typing, Abstract Interpretation, TAJS, SSA, k-CFA, Flow Types-First) are cited with links in [`docs/REFERENCES.md`](./REFERENCES.md).
