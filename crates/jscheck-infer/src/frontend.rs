@@ -6,7 +6,7 @@ use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 
 use crate::html::{ScriptKind, extract_scripts, is_html_filename};
-use crate::infer::infer_program;
+use crate::infer::{ScriptEnv, infer_program, infer_program_with_env};
 use crate::{AnalysisResult, Diagnostic};
 
 /// Parse a JavaScript or HTML source file with error recovery and extract resolved bindings
@@ -17,19 +17,27 @@ pub fn analyze_source(source: &str, filename: &str) -> AnalysisResult {
     }
 
     let source_type = source_type_for_filename(filename);
-    analyze_js_slice(source, source_type, 0)
+    analyze_js_slice(source, source_type, 0, None, false, false)
 }
 
 fn analyze_html_source(html: &str) -> AnalysisResult {
     let scripts = extract_scripts(html);
     let mut combined = AnalysisResult::default();
+    let mut shared_env = ScriptEnv::default();
 
     for script in scripts {
-        let source_type = match script.kind {
-            ScriptKind::Classic => SourceType::script(),
-            ScriptKind::Module => SourceType::mjs(),
+        let (source_type, read_globals, write_globals) = match script.kind {
+            ScriptKind::Classic => (SourceType::script(), true, true),
+            ScriptKind::Module => (SourceType::mjs(), true, false),
         };
-        let part = analyze_js_slice(script.content, source_type, script.base_offset);
+        let part = analyze_js_slice(
+            script.content,
+            source_type,
+            script.base_offset,
+            Some(&mut shared_env),
+            read_globals,
+            write_globals,
+        );
         combined.bindings.extend(part.bindings);
         combined.hover_entries.extend(part.hover_entries);
         combined.diagnostics.extend(part.diagnostics);
@@ -39,7 +47,14 @@ fn analyze_html_source(html: &str) -> AnalysisResult {
     combined
 }
 
-fn analyze_js_slice(source: &str, source_type: SourceType, base_offset: u32) -> AnalysisResult {
+fn analyze_js_slice(
+    source: &str,
+    source_type: SourceType,
+    base_offset: u32,
+    shared_env: Option<&mut ScriptEnv>,
+    read_globals: bool,
+    write_globals: bool,
+) -> AnalysisResult {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, source_type).parse();
 
@@ -63,11 +78,21 @@ fn analyze_js_slice(source: &str, source_type: SourceType, base_offset: u32) -> 
                 .map(|err| convert_oxc_diagnostic(err, base_offset)),
         );
 
-        let inferred = infer_program(
-            &parsed.program,
-            semantic_ret.semantic.scoping(),
-            base_offset,
-        );
+        let inferred = match shared_env {
+            Some(env) => infer_program_with_env(
+                &parsed.program,
+                semantic_ret.semantic.scoping(),
+                base_offset,
+                env,
+                read_globals,
+                write_globals,
+            ),
+            None => infer_program(
+                &parsed.program,
+                semantic_ret.semantic.scoping(),
+                base_offset,
+            ),
+        };
         bindings = inferred.bindings;
         hover_entries = inferred.hover_entries;
     }

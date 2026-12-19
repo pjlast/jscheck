@@ -22,9 +22,16 @@ use oxc_span::GetSpan;
 use crate::BindingInfo;
 
 #[derive(Copy, Clone, Debug)]
-enum BindingEntry {
+pub(crate) enum BindingEntry {
     Mono(TypeId),
     Poly(TypeScheme),
+}
+
+/// Shared solver and document-level global bindings across sequential classic `<script>` blocks.
+#[derive(Default)]
+pub(crate) struct ScriptEnv {
+    pub(crate) solver: Solver,
+    pub(crate) globals: HashMap<String, BindingEntry>,
 }
 
 struct ReturnFrame {
@@ -45,10 +52,27 @@ pub struct InferredSlice {
     pub hover_entries: Vec<(Span, String)>,
 }
 
-/// Infer types for all statements and bindings in `program`, shifting spans by `base_offset`.
+/// Infer types for all statements and bindings in a standalone `program`, shifting spans by `base_offset`.
 pub fn infer_program(program: &Program<'_>, scoping: &Scoping, base_offset: u32) -> InferredSlice {
+    let mut env = ScriptEnv::default();
+    infer_program_with_env(program, scoping, base_offset, &mut env, false, false)
+}
+
+/// Infer types for `program` using a shared [`ScriptEnv`] (used to chain classic HTML `<script>` tags
+/// while keeping `<script type="module">` bindings isolated).
+pub(crate) fn infer_program_with_env(
+    program: &Program<'_>,
+    scoping: &Scoping,
+    base_offset: u32,
+    env: &mut ScriptEnv,
+    read_globals: bool,
+    write_globals: bool,
+) -> InferredSlice {
     let mut ctx = InferCtx {
-        solver: Solver::new(),
+        solver: &mut env.solver,
+        globals: &mut env.globals,
+        read_globals,
+        write_globals,
         scoping,
         base_offset,
         level: 0,
@@ -62,8 +86,11 @@ pub fn infer_program(program: &Program<'_>, scoping: &Scoping, base_offset: u32)
     ctx.finish()
 }
 
-struct InferCtx<'a> {
-    solver: Solver,
+struct InferCtx<'a, 'e> {
+    solver: &'e mut Solver,
+    globals: &'e mut HashMap<String, BindingEntry>,
+    read_globals: bool,
+    write_globals: bool,
     scoping: &'a Scoping,
     base_offset: u32,
     level: u32,
@@ -73,7 +100,16 @@ struct InferCtx<'a> {
     hover_types: Vec<(Span, TypeId, Polarity)>,
 }
 
-impl<'a> InferCtx<'a> {
+impl<'a, 'e> InferCtx<'a, 'e> {
+    fn record_symbol(&mut self, sym_id: SymbolId, entry: BindingEntry) {
+        self.symbols.insert(sym_id, entry);
+        if self.write_globals
+            && self.scoping.symbol_scope_id(sym_id) == self.scoping.root_scope_id()
+        {
+            let name = self.scoping.symbol_name(sym_id).to_string();
+            self.globals.insert(name, entry);
+        }
+    }
     fn span_of<T: GetSpan>(&self, node: &T) -> Span {
         let raw = node.span();
         Span::new(
@@ -136,7 +172,7 @@ impl<'a> InferCtx<'a> {
             }
             self.level = outer_level;
             for (sym_id, span, fn_ty) in inferred_funcs {
-                self.symbols.insert(
+                self.record_symbol(
                     sym_id,
                     BindingEntry::Poly(TypeScheme {
                         level: outer_level,
@@ -228,6 +264,10 @@ impl<'a> InferCtx<'a> {
                     self.lookup_symbol(sym_id)
                 } else if ident.name.as_str() == "undefined" {
                     self.solver.arena.undefined()
+                } else if self.read_globals
+                    && let Some(&entry) = self.globals.get(ident.name.as_str())
+                {
+                    self.resolve_entry(entry)
                 } else {
                     self.solver.arena.unknown()
                 }
@@ -413,7 +453,7 @@ impl<'a> InferCtx<'a> {
                         } else {
                             BindingEntry::Mono(val_ty)
                         };
-                        self.symbols.insert(sym_id, entry);
+                        self.record_symbol(sym_id, entry);
                     }
                 }
                 self.hover_types.push((span, val_ty, pol));
@@ -644,9 +684,15 @@ impl<'a> InferCtx<'a> {
 
     fn lookup_symbol(&mut self, sym_id: SymbolId) -> TypeId {
         match self.symbols.get(&sym_id).copied() {
-            Some(BindingEntry::Mono(ty)) => ty,
-            Some(BindingEntry::Poly(scheme)) => self.solver.instantiate(scheme, self.level),
+            Some(entry) => self.resolve_entry(entry),
             None => self.solver.arena.unknown(),
+        }
+    }
+
+    fn resolve_entry(&mut self, entry: BindingEntry) -> TypeId {
+        match entry {
+            BindingEntry::Mono(ty) => ty,
+            BindingEntry::Poly(scheme) => self.solver.instantiate(scheme, self.level),
         }
     }
 
@@ -980,6 +1026,54 @@ const d = tracedWrap("hello");
             r#"
 const Y = (f) => ((x) => f((y) => x(x)(y)))((x) => f((y) => x(x)(y)));
 // @no-error
+"#,
+        );
+    }
+
+    #[test]
+    fn shares_classic_script_scope_and_isolates_module_scripts_in_html() {
+        assert_inline_html(
+            r#"<!doctype html>
+<html>
+  <body>
+    <script type="application/json">
+      { "version": 1, "enabled": true }
+    </script>
+
+    <!-- Classic script #1 defines a polymorphic helper in document scope -->
+    <script>
+      function wrap(x) {
+      //       ^? <T>(T) => T[]
+        return [x];
+      }
+      const sharedVal = "from-script-1";
+    </script>
+
+    <!-- Classic script #2 sees `wrap` and `sharedVal` from script #1 -->
+    <script>
+      const items = wrap("hello");
+      //    ^? string[]
+      const nums = wrap(42);
+      //    ^? number[]
+      const copy = sharedVal;
+      //    ^? string
+    </script>
+
+    <!-- Module script can read globals but keeps its own bindings isolated -->
+    <script type="module">
+      const localOnly = 42;
+      //    ^? number
+      const wrappedLocal = wrap(localOnly);
+      //    ^? number[]
+    </script>
+
+    <!-- Subsequent scripts MUST NOT see `localOnly` from the module script -->
+    <script>
+      const leaked = localOnly;
+      //    ^? unknown
+    </script>
+  </body>
+</html>
 "#,
         );
     }

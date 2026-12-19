@@ -28,7 +28,7 @@ Goal: Prove true annotation-free polymorphic inference (`wrap(x) => [x]`, higher
 - [x] Implement let-polymorphism (generalization levels + call-site instantiation) for function declarations, function expressions, and arrow functions.
 - [x] Support closures and higher-order functions (`apply(f, x) => f(x)`, `compose(f, g)`).
 - [x] Support rest parameters (`...args`), default parameter values, and destructuring (`const { a, b } = obj`, `const [x, y] = arr`).
-- [ ] Share document-level top-level bindings across sequential classic `<script>` tags inside `.html` files while isolating `<script type="module">` tags.
+- [x] Share document-level top-level bindings across sequential classic `<script>` tags inside `.html` files while isolating `<script type="module">` tags.
 
 **Phase 1 Exit Criteria:** `wrap("hi")` infers `string[]`, `wrap(42)` infers `number[]`, uncalled `greet(u)` infers `{ name: ... }` on `u`, and calling `wrap` with one type never pollutes another call site.
 
