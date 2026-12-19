@@ -25,8 +25,8 @@ Goal: Prove true annotation-free polymorphic inference (`wrap(x) => [x]`, higher
 - [x] Infer primitive literals, `const`/`let` bindings, and variable references.
 - [x] Infer array literals and tuple-to-array element unification (`[1, 2]`, `[1, "a"]`).
 - [x] Infer object literals and static property reads (`obj.foo`), including structural upper-bound constraints on uncalled functions (`u => u.name`).
-- [ ] Implement let-polymorphism (generalization levels + call-site instantiation) for function declarations, function expressions, and arrow functions.
-- [ ] Support closures and higher-order functions (`apply(f, x) => f(x)`, `compose(f, g)`).
+- [x] Implement let-polymorphism (generalization levels + call-site instantiation) for function declarations, function expressions, and arrow functions.
+- [x] Support closures and higher-order functions (`apply(f, x) => f(x)`, `compose(f, g)`).
 - [ ] Support rest parameters (`...args`), default parameter values, and destructuring (`const { a, b } = obj`, `const [x, y] = arr`).
 - [ ] Share document-level top-level bindings across sequential classic `<script>` tags inside `.html` files while isolating `<script type="module">` tags.
 

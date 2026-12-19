@@ -11,8 +11,10 @@ use jscheck_types::{
     Polarity, Solver, Span, TypeData, TypeId, TypeScheme, format_type_with_polarity,
 };
 use oxc_ast::ast::{
-    ArrayExpression, ArrayExpressionElement, BindingPattern, Declaration, Expression,
-    ObjectExpression, ObjectPropertyKind, Program, PropertyKey, Statement, VariableDeclaration,
+    Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression,
+    BindingPattern, CallExpression, Declaration, Expression, FormalParameters, Function,
+    FunctionBody, ObjectExpression, ObjectPropertyKind, Program, PropertyKey, Statement,
+    VariableDeclaration,
 };
 use oxc_semantic::{Scoping, SymbolId};
 use oxc_span::GetSpan;
@@ -22,8 +24,12 @@ use crate::BindingInfo;
 #[derive(Copy, Clone, Debug)]
 enum BindingEntry {
     Mono(TypeId),
-    #[allow(dead_code)]
     Poly(TypeScheme),
+}
+
+struct ReturnFrame {
+    ret_ty: TypeId,
+    saw_return: bool,
 }
 
 /// Result of running type inference over a parsed JS AST slice.
@@ -41,6 +47,7 @@ pub fn infer_program(program: &Program<'_>, scoping: &Scoping, base_offset: u32)
         level: 0,
         symbols: HashMap::new(),
         param_symbols: HashMap::new(),
+        return_stack: Vec::new(),
         hover_types: Vec::new(),
     };
 
@@ -55,6 +62,7 @@ struct InferCtx<'a> {
     level: u32,
     symbols: HashMap<SymbolId, BindingEntry>,
     param_symbols: HashMap<SymbolId, bool>,
+    return_stack: Vec<ReturnFrame>,
     hover_types: Vec<(Span, TypeId, Polarity)>,
 }
 
@@ -75,8 +83,71 @@ impl<'a> InferCtx<'a> {
     }
 
     fn infer_statements(&mut self, stmts: &[Statement<'_>]) {
+        // Pass 1a: Pre-bind hoisted function declarations at the generalized inner level so
+        // direct and mutual recursion resolve cleanly without extruding inner vars into outer level.
+        let outer_level = self.level;
+        let inner_level = outer_level + 1;
+        let mut hoisted: Vec<(&Function<'_>, Option<(SymbolId, TypeId)>)> = Vec::new();
         for stmt in stmts {
-            self.infer_statement(stmt);
+            let func = match stmt {
+                Statement::FunctionDeclaration(f) => Some(f.as_ref()),
+                Statement::ExportDeclaration(export) => match &export.declaration {
+                    Declaration::FunctionDeclaration(f) => Some(f.as_ref()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(f) = func {
+                let pre = f.id.as_ref().and_then(|id| {
+                    let sym_id = id.symbol_id.get()?;
+                    let (_, placeholder) = self
+                        .solver
+                        .arena
+                        .fresh_var(inner_level, self.shift_raw_span(id.span));
+                    self.symbols.insert(sym_id, BindingEntry::Mono(placeholder));
+                    Some((sym_id, placeholder))
+                });
+                hoisted.push((f, pre));
+            }
+        }
+
+        // Pass 1b: Infer hoisted function bodies at `inner_level`, then generalize at `outer_level`.
+        if !hoisted.is_empty() {
+            let mut inferred_funcs = Vec::with_capacity(hoisted.len());
+            self.level = inner_level;
+            for (func, pre) in hoisted {
+                let fn_ty = self.infer_function_parts(&func.params, func.body.as_deref());
+                if let Some((sym_id, placeholder)) = pre {
+                    let span = func
+                        .id
+                        .as_ref()
+                        .map(|id| self.shift_raw_span(id.span))
+                        .unwrap_or_else(|| self.shift_raw_span(func.span));
+                    self.solver.constrain(fn_ty, placeholder, span);
+                    inferred_funcs.push((sym_id, span, fn_ty));
+                }
+            }
+            self.level = outer_level;
+            for (sym_id, span, fn_ty) in inferred_funcs {
+                self.symbols.insert(
+                    sym_id,
+                    BindingEntry::Poly(TypeScheme {
+                        level: outer_level,
+                        body: fn_ty,
+                    }),
+                );
+                self.hover_types.push((span, fn_ty, Polarity::Positive));
+            }
+        }
+
+        // Pass 2: Infer all remaining statements in source order.
+        for stmt in stmts {
+            match stmt {
+                Statement::FunctionDeclaration(_) => {}
+                Statement::ExportDeclaration(export)
+                    if matches!(export.declaration, Declaration::FunctionDeclaration(_)) => {}
+                _ => self.infer_statement(stmt),
+            }
         }
     }
 
@@ -88,6 +159,18 @@ impl<'a> InferCtx<'a> {
             }
             Statement::BlockStatement(block) => {
                 self.infer_statements(&block.body);
+            }
+            Statement::ReturnStatement(ret) => {
+                let val_ty = match &ret.argument {
+                    Some(expr) => self.infer_expression(expr),
+                    None => self.solver.arena.undefined(),
+                };
+                if let Some(frame) = self.return_stack.last_mut() {
+                    let target = frame.ret_ty;
+                    frame.saw_return = true;
+                    let span = self.shift_raw_span(ret.span);
+                    self.solver.constrain(val_ty, target, span);
+                }
             }
             Statement::ExportDeclaration(export) => {
                 self.infer_declaration(&export.declaration);
@@ -109,15 +192,26 @@ impl<'a> InferCtx<'a> {
 
     fn infer_variable_declaration(&mut self, decl: &VariableDeclaration<'_>) {
         for declarator in &decl.declarations {
+            let outer_level = self.level;
+            self.level += 1;
             let init_ty = match &declarator.init {
                 Some(expr) => self.infer_expression(expr),
                 None => self.solver.arena.undefined(),
             };
+            self.level = outer_level;
 
             if let BindingPattern::BindingIdentifier(ident) = &declarator.id {
                 let span = self.shift_raw_span(ident.span);
                 if let Some(sym_id) = ident.symbol_id.get() {
-                    self.symbols.insert(sym_id, BindingEntry::Mono(init_ty));
+                    let entry = if self.solver.arena.type_level(init_ty) > outer_level {
+                        BindingEntry::Poly(TypeScheme {
+                            level: outer_level,
+                            body: init_ty,
+                        })
+                    } else {
+                        BindingEntry::Mono(init_ty)
+                    };
+                    self.symbols.insert(sym_id, entry);
                 }
                 self.hover_types.push((span, init_ty, Polarity::Positive));
             }
@@ -165,7 +259,6 @@ impl<'a> InferCtx<'a> {
                     self.solver.arena.get(key_ty),
                     TypeData::Prim(jscheck_types::Prim::Number)
                 ) {
-                    // Numeric indexing into an array (`arr[0]`).
                     let (_, elem_ty) = self.solver.arena.fresh_var(self.level, span);
                     let arr_req = self.solver.arena.array(elem_ty);
                     if matches!(self.solver.arena.get(obj_ty), TypeData::Array(_)) {
@@ -178,11 +271,144 @@ impl<'a> InferCtx<'a> {
                     self.solver.arena.unknown()
                 }
             }
+            Expression::FunctionExpression(func) => {
+                let outer_level = self.level;
+                self.level += 1;
+                let self_pre = func.id.as_ref().and_then(|id| {
+                    let sym_id = id.symbol_id.get()?;
+                    let (_, placeholder) = self
+                        .solver
+                        .arena
+                        .fresh_var(self.level, self.shift_raw_span(id.span));
+                    self.symbols.insert(sym_id, BindingEntry::Mono(placeholder));
+                    Some((sym_id, placeholder, self.shift_raw_span(id.span)))
+                });
+                let fn_ty = self.infer_function_parts(&func.params, func.body.as_deref());
+                if let Some((sym_id, placeholder, id_span)) = self_pre {
+                    self.solver.constrain(fn_ty, placeholder, id_span);
+                    self.symbols.insert(sym_id, BindingEntry::Mono(fn_ty));
+                }
+                self.level = outer_level;
+                fn_ty
+            }
+            Expression::ArrowFunctionExpression(arrow) => self.infer_arrow_function(arrow),
+            Expression::CallExpression(call) => self.infer_call_expression(call, span),
             _ => self.solver.arena.unknown(),
         };
 
         self.hover_types.push((span, ty, Polarity::Positive));
         ty
+    }
+
+    fn infer_arrow_function(&mut self, arrow: &ArrowFunctionExpression<'_>) -> TypeId {
+        let outer_level = self.level;
+        self.level += 1;
+        let param_tys = self.bind_parameters(&arrow.params);
+        let (_, ret_ty) = self
+            .solver
+            .arena
+            .fresh_var(self.level, self.shift_raw_span(arrow.span));
+
+        match &arrow.body {
+            ArrowFunctionBody::FunctionBody(body) => {
+                self.return_stack.push(ReturnFrame {
+                    ret_ty,
+                    saw_return: false,
+                });
+                self.infer_statements(&body.statements);
+                let frame = self.return_stack.pop().expect("return frame balanced");
+                if !frame.saw_return {
+                    let undef = self.solver.arena.undefined();
+                    self.solver
+                        .constrain(undef, ret_ty, self.shift_raw_span(arrow.span));
+                }
+            }
+            _ => {
+                if let Some(expr) = arrow.body.as_expression() {
+                    let body_ty = self.infer_expression(expr);
+                    self.solver.constrain(body_ty, ret_ty, self.span_of(expr));
+                }
+            }
+        }
+
+        self.level = outer_level;
+        self.solver.arena.func(param_tys, ret_ty)
+    }
+
+    fn infer_function_parts(
+        &mut self,
+        params: &FormalParameters<'_>,
+        body: Option<&FunctionBody<'_>>,
+    ) -> TypeId {
+        let param_tys = self.bind_parameters(params);
+        let body_span = body
+            .map(|b| self.shift_raw_span(b.span))
+            .unwrap_or_else(|| self.shift_raw_span(params.span));
+        let (_, ret_ty) = self.solver.arena.fresh_var(self.level, body_span);
+
+        if let Some(body) = body {
+            self.return_stack.push(ReturnFrame {
+                ret_ty,
+                saw_return: false,
+            });
+            self.infer_statements(&body.statements);
+            let frame = self.return_stack.pop().expect("return frame balanced");
+            if !frame.saw_return {
+                let undef = self.solver.arena.undefined();
+                self.solver.constrain(undef, ret_ty, body_span);
+            }
+        } else {
+            let undef = self.solver.arena.undefined();
+            self.solver.constrain(undef, ret_ty, body_span);
+        }
+
+        self.solver.arena.func(param_tys, ret_ty)
+    }
+
+    fn bind_parameters(&mut self, params: &FormalParameters<'_>) -> Vec<TypeId> {
+        let mut param_tys = Vec::with_capacity(params.items.len());
+        for param in &params.items {
+            let span = self.shift_raw_span(param.span);
+            let (_, param_ty) = self.solver.arena.fresh_var(self.level, span);
+            if let BindingPattern::BindingIdentifier(ident) = &param.pattern
+                && let Some(sym_id) = ident.symbol_id.get()
+            {
+                self.symbols.insert(sym_id, BindingEntry::Mono(param_ty));
+                self.param_symbols.insert(sym_id, true);
+                self.hover_types.push((
+                    self.shift_raw_span(ident.span),
+                    param_ty,
+                    Polarity::Negative,
+                ));
+            }
+            param_tys.push(param_ty);
+        }
+        param_tys
+    }
+
+    fn infer_call_expression(&mut self, call: &CallExpression<'_>, span: Span) -> TypeId {
+        let callee_ty = self.infer_expression(&call.callee);
+        let mut arg_tys = Vec::with_capacity(call.arguments.len());
+        for arg in &call.arguments {
+            match arg {
+                Argument::SpreadElement(spread) => {
+                    self.infer_expression(&spread.argument);
+                    arg_tys.push(self.solver.arena.unknown());
+                }
+                _ => {
+                    if let Some(expr) = arg.as_expression() {
+                        arg_tys.push(self.infer_expression(expr));
+                    } else {
+                        arg_tys.push(self.solver.arena.unknown());
+                    }
+                }
+            }
+        }
+
+        let (_, ret_ty) = self.solver.arena.fresh_var(self.level, span);
+        let call_expect = self.solver.arena.func(arg_tys, ret_ty);
+        self.solver.constrain(callee_ty, call_expect, span);
+        ret_ty
     }
 
     fn infer_array_expression(&mut self, arr: &ArrayExpression<'_>, span: Span) -> TypeId {
@@ -226,8 +452,13 @@ impl<'a> InferCtx<'a> {
                     }
                 }
                 ObjectPropertyKind::MethodProperty(method) => {
+                    let outer_level = self.level;
+                    self.level += 1;
+                    let fn_ty = self
+                        .infer_function_parts(&method.value.params, method.value.body.as_deref());
+                    self.level = outer_level;
                     if let Some(key_name) = static_property_key(&method.key) {
-                        fields.insert(key_name, self.solver.arena.unknown());
+                        fields.insert(key_name, fn_ty);
                     } else {
                         open = true;
                     }
@@ -437,16 +668,124 @@ const updated = { ...user, age: "thirty-six", active: true };
     }
 
     #[test]
-    fn infers_primitives_inside_html_script_tags() {
+    fn infers_polymorphic_wrap_and_isolates_call_sites() {
+        assert_inline(
+            r#"
+function wrap(x) {
+//       ^? <T>(T) => T[]
+  return [x];
+}
+
+const a = wrap("hello");
+//    ^? string[]
+
+const b = wrap(42);
+//    ^? number[]
+
+const c = wrap({ ok: true });
+//    ^? { ok: boolean }[]
+"#,
+        );
+    }
+
+    #[test]
+    fn infers_arrow_functions_closures_and_higher_order_combinators() {
+        assert_inline(
+            r#"
+const id = (x) => x;
+//    ^? <T>(T) => T
+
+const apply = (fn, x) => fn(x);
+//    ^? <T, U>((T) => U, T) => U
+
+const wrap = (x) => [x];
+const wrapped = apply(wrap, "hi");
+//    ^? string[]
+
+const compose = (f, g) => (x) => f(g(x));
+const doubleWrap = compose(wrap, wrap);
+const nested = doubleWrap(7);
+//    ^? number[][]
+
+const nestedStr = doubleWrap("ok");
+//    ^? string[][]
+
+function makeGetter(val) {
+  return () => val;
+}
+const getNum = makeGetter(99);
+const num = getNum();
+//    ^? number
+"#,
+        );
+    }
+
+    #[test]
+    fn infers_backward_usage_constraints_on_uncalled_functions() {
+        assert_inline(
+            r#"
+export function greet(user) {
+//              ^? <T>({ name: { toUpperCase: () => T } }) => T
+//                    ^? { name: { toUpperCase: () => unknown } }
+  return user.name.toUpperCase();
+}
+
+function summarize(item) {
+//                 ^? { age: unknown, name: unknown }
+  return [item.name, item.age];
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn supports_function_hoisting_and_object_methods() {
+        assert_inline(
+            r#"
+const before = box("early");
+//    ^? string[]
+
+function box(v) {
+  return [v];
+}
+
+const helpers = {
+  pair(a, b) {
+    return { first: a, second: b };
+  },
+};
+
+const p = helpers.pair(1, "two");
+//    ^? { first: number, second: string }
+"#,
+        );
+    }
+
+    #[test]
+    fn terminates_cleanly_on_y_combinator_self_application() {
+        assert_inline(
+            r#"
+const Y = (f) => ((x) => f((y) => x(x)(y)))((x) => f((y) => x(x)(y)));
+// @no-error
+"#,
+        );
+    }
+
+    #[test]
+    fn infers_polymorphic_functions_inside_html_script_tags() {
         assert_inline_html(
             r#"<!doctype html>
 <html>
   <body>
     <script>
-      const greeting = "hello";
-      //    ^? string
-      const alias = greeting;
-      //    ^? string
+      function wrap(x) {
+      //       ^? <T>(T) => T[]
+        return [x];
+      }
+      const greeting = wrap("hello");
+      //    ^? string[]
+      const nums = wrap(42);
+      //    ^? number[]
     </script>
     <script type="module">
       export const port = 8080;

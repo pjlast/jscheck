@@ -380,12 +380,12 @@ mod tests {
         assert_inline(
             r#"
 function wrap(x) {
-//       ^? unknown
+//       ^? <T>(T) => T[]
 //            ^? unknown
   return [x];
 }
 const a = wrap("hello");
-//    ^? unknown
+//    ^? string[]
 // @no-error
 "#,
         );

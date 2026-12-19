@@ -140,9 +140,9 @@ mod tests {
         let stdout = String::from_utf8(out).unwrap();
         assert_eq!(
             stdout,
-            "sample.js:1:10  wrap: unknown\n\
+            "sample.js:1:10  wrap: <T>(T) => T[]\n\
              sample.js:1:15  x: unknown\n\
-             sample.js:4:7  a: unknown\n"
+             sample.js:4:7  a: string[]\n"
         );
     }
 
