@@ -1,0 +1,11 @@
+[package]
+name = "jscheck-infer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jscheck-types = { path = "../jscheck-types" }
+
+[lints]
+workspace = true
