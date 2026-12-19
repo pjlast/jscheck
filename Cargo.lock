@@ -208,6 +208,7 @@ version = "0.1.0"
 dependencies = [
  "jscheck-types",
  "oxc_allocator",
+ "oxc_ast",
  "oxc_diagnostics",
  "oxc_parser",
  "oxc_semantic",

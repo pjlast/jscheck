@@ -6,7 +6,8 @@ use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 
 use crate::html::{ScriptKind, extract_scripts, is_html_filename};
-use crate::{AnalysisResult, BindingInfo, Diagnostic};
+use crate::infer::infer_program;
+use crate::{AnalysisResult, Diagnostic};
 
 /// Parse a JavaScript or HTML source file with error recovery and extract resolved bindings
 /// plus syntax diagnostics without leaking `oxc_ast` lifetimes.
@@ -62,22 +63,13 @@ fn analyze_js_slice(source: &str, source_type: SourceType, base_offset: u32) -> 
                 .map(|err| convert_oxc_diagnostic(err, base_offset)),
         );
 
-        let scoping = semantic_ret.semantic.scoping();
-        for symbol_id in scoping.symbol_ids() {
-            let name = scoping.symbol_name(symbol_id).to_string();
-            let raw_span = scoping.symbol_span(symbol_id);
-            let span = shift_span(Span::new(raw_span.start, raw_span.end), base_offset);
-            let scope_id = scoping.symbol_scope_id(symbol_id).index() as u32;
-            let inferred_type = "unknown".to_string();
-
-            hover_entries.push((span, inferred_type.clone()));
-            bindings.push(BindingInfo {
-                name,
-                span,
-                scope_id,
-                inferred_type,
-            });
-        }
+        let inferred = infer_program(
+            &parsed.program,
+            semantic_ret.semantic.scoping(),
+            base_offset,
+        );
+        bindings = inferred.bindings;
+        hover_entries = inferred.hover_entries;
     }
 
     AnalysisResult {

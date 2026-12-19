@@ -396,14 +396,14 @@ const a = wrap("hello");
         let err = check_inline(
             r#"
 const x = 42;
-//    ^? number
+//    ^? string
 "#,
             "test.js",
         )
         .expect_err("expected hover mismatch");
         assert_eq!(err.len(), 1);
-        assert!(err[0].contains("expected type: `number`"));
-        assert!(err[0].contains("actual type:   `unknown`"));
+        assert!(err[0].contains("expected type: `string`"));
+        assert!(err[0].contains("actual type:   `number`"));
     }
 
     #[test]
@@ -449,12 +449,12 @@ const ok = 1;
     </script>
     <script>
       const count = 1;
-      //    ^? unknown
+      //    ^? number
       // @no-error
     </script>
     <script type="module">
       export const title = "hi";
-      //           ^? unknown
+      //           ^? string
     </script>
   </body>
 </html>

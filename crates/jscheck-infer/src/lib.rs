@@ -3,6 +3,7 @@
 
 mod frontend;
 pub mod html;
+mod infer;
 pub mod test_harness;
 
 use jscheck_types::Span;
@@ -144,7 +145,7 @@ const after = "still here";
         let res = analyze_source(src, "test.js");
         let offset = u32::try_from(src.find("greeting").unwrap()).unwrap();
         let (ty, span) = res.type_at_offset(offset).expect("expected hover type");
-        assert_eq!(ty, "unknown");
+        assert_eq!(ty, "string");
         assert_eq!(&src[span.start as usize..span.end as usize], "greeting");
     }
 }

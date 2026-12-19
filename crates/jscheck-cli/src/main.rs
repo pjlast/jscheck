@@ -185,6 +185,6 @@ mod tests {
         assert!(err.is_empty());
 
         let stdout = String::from_utf8(out).unwrap();
-        assert_eq!(stdout, "index.html:5:11  msg: unknown\n");
+        assert_eq!(stdout, "index.html:5:11  msg: string\n");
     }
 }
