@@ -36,6 +36,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             Expression::BooleanLiteral(_) => self.solver.arena.boolean(),
             Expression::NullLiteral(_) => self.solver.arena.null(),
             Expression::BigIntLiteral(_) => self.solver.arena.bigint(),
+            Expression::ThisExpression(_) => self
+                .this_stack
+                .last()
+                .copied()
+                .unwrap_or_else(|| self.solver.arena.undefined()),
             Expression::ParenthesizedExpression(paren) => self.infer_expression(&paren.expression),
             Expression::Identifier(ident) => {
                 let ref_id = ident.reference_id();
@@ -164,10 +169,13 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         params: &'a FormalParameters<'a>,
         body: Option<&'a FunctionBody<'a>>,
     ) -> TypeId {
-        let (param_tys, rest_ty) = self.bind_parameters(params);
         let body_span = body
             .map(|b| self.shift_raw_span(b.span))
             .unwrap_or_else(|| self.shift_raw_span(params.span));
+        let (_, this_ty) = self.solver.arena.fresh_var(self.level, body_span);
+        self.this_stack.push(this_ty);
+
+        let (param_tys, rest_ty) = self.bind_parameters(params);
         let (_, ret_ty) = self.solver.arena.fresh_var(self.level, body_span);
 
         let prev_terminated = self.terminated;
@@ -185,8 +193,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             self.solver.constrain(undef, ret_ty, body_span);
         }
         self.terminated = prev_terminated;
+        self.this_stack.pop();
 
-        self.solver.arena.func_with_rest(param_tys, rest_ty, ret_ty)
+        self.solver
+            .arena
+            .func_full(Some(this_ty), param_tys, rest_ty, ret_ty)
     }
 
     fn finalize_function_return(&mut self, frame: ReturnFrame, span: Span) {
@@ -212,7 +223,48 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             return ret_ty;
         }
 
-        let callee_ty = self.infer_expression(&call.callee);
+        // Detect `fn.call(thisArg, ...args)` explicit `this` invocation.
+        if let Some(ret_ty) = self.try_infer_explicit_this_call(call, span) {
+            return ret_ty;
+        }
+
+        // Determine receiver (`this_ty`) and callee type.
+        // Method calls `obj.method(...)` bind `this = obj`; bare calls bind `this = undefined`.
+        let (callee_ty, call_this_ty) = match &call.callee {
+            Expression::StaticMemberExpression(member) => {
+                let obj_ty = self.infer_expression(&member.object);
+                let prop_name = member.property.name.as_str().to_string();
+                let prop_span = self.shift_raw_span(member.property.span);
+                let member_span = self.shift_raw_span(member.span);
+                let prop_ty = self.constrain_property_read(obj_ty, prop_name, member_span);
+                self.hover_types
+                    .push((prop_span, prop_ty, Polarity::Positive));
+                self.hover_types
+                    .push((member_span, prop_ty, Polarity::Positive));
+                (prop_ty, Some(obj_ty))
+            }
+            Expression::ComputedMemberExpression(member) => {
+                let obj_ty = self.infer_expression(&member.object);
+                let key_ty = self.infer_expression(&member.expression);
+                let member_span = self.shift_raw_span(member.span);
+                let prop_ty = if let Some(prop_name) = static_string_key(&member.expression) {
+                    self.constrain_property_read(obj_ty, prop_name, member_span)
+                } else {
+                    let (_, out) = self.solver.arena.fresh_var(self.level, member_span);
+                    self.solver
+                        .add_deferred_get_prop(obj_ty, key_ty, out, member_span);
+                    out
+                };
+                self.hover_types
+                    .push((member_span, prop_ty, Polarity::Positive));
+                (prop_ty, Some(obj_ty))
+            }
+            _ => (
+                self.infer_expression(&call.callee),
+                Some(self.solver.arena.undefined()),
+            ),
+        };
+
         let mut arg_tys = Vec::with_capacity(call.arguments.len());
         let mut spread_elem: Option<TypeId> = None;
         for arg in &call.arguments {
@@ -253,9 +305,45 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         let call_expect = self
             .solver
             .arena
-            .func_with_rest(arg_tys, spread_elem, ret_ty);
+            .func_full(call_this_ty, arg_tys, spread_elem, ret_ty);
         self.solver.constrain(callee_ty, call_expect, span);
         ret_ty
+    }
+
+    fn try_infer_explicit_this_call(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        span: Span,
+    ) -> Option<TypeId> {
+        let Expression::StaticMemberExpression(member) = &call.callee else {
+            return None;
+        };
+        if member.property.name.as_str() != "call" {
+            return None;
+        }
+        let fn_ty = self.infer_expression(&member.object);
+        if !matches!(self.solver.arena.get(fn_ty), TypeData::Func { .. }) {
+            return None;
+        }
+        let this_arg = call
+            .arguments
+            .first()
+            .and_then(|a| a.as_expression())
+            .map(|e| self.infer_expression(e))
+            .unwrap_or_else(|| self.solver.arena.undefined());
+        let mut arg_tys = Vec::new();
+        for arg in call.arguments.iter().skip(1) {
+            if let Some(expr) = arg.as_expression() {
+                arg_tys.push(self.infer_expression(expr));
+            }
+        }
+        let (_, ret_ty) = self.solver.arena.fresh_var(self.level, span);
+        let call_expect = self
+            .solver
+            .arena
+            .func_full(Some(this_arg), arg_tys, None, ret_ty);
+        self.solver.constrain(fn_ty, call_expect, span);
+        Some(ret_ty)
     }
 
     fn try_infer_array_push(&mut self, call: &'a CallExpression<'a>, span: Span) -> Option<TypeId> {

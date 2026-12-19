@@ -7,7 +7,7 @@ mod infer;
 mod narrow;
 pub mod test_harness;
 
-use jscheck_types::Span;
+use jscheck_types::{Span, TypeConflict};
 
 pub use frontend::analyze_source;
 
@@ -51,6 +51,7 @@ pub struct AnalysisResult {
     pub bindings: Vec<BindingInfo>,
     pub hover_entries: Vec<(Span, String)>,
     pub diagnostics: Vec<Diagnostic>,
+    pub type_conflicts: Vec<TypeConflict>,
     pub fatal_parse_error: bool,
 }
 

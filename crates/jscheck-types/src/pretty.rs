@@ -18,6 +18,7 @@ enum DisplayType {
     Array(Box<DisplayType>),
     Object(BTreeMap<String, DisplayType>),
     Func {
+        this_ty: Option<Box<DisplayType>>,
         params: Vec<DisplayType>,
         rest: Option<Box<DisplayType>>,
         ret: Box<DisplayType>,
@@ -97,7 +98,17 @@ fn collect_polarities(
                 collect_polarities(arena, field_ty, pol, polarities, visited);
             }
         }
-        TypeData::Func { params, rest, ret } => {
+        TypeData::Func {
+            this_ty,
+            params,
+            rest,
+            ret,
+        } => {
+            if pol == Polarity::Positive
+                && let Some(t) = this_ty
+            {
+                collect_polarities(arena, *t, pol.flip(), polarities, visited);
+            }
             for &p in params {
                 collect_polarities(arena, p, pol.flip(), polarities, visited);
             }
@@ -153,7 +164,19 @@ impl<'a> Coalescer<'a> {
                 }
                 DisplayType::Object(out)
             }
-            TypeData::Func { params, rest, ret } => {
+            TypeData::Func {
+                this_ty,
+                params,
+                rest,
+                ret,
+            } => {
+                // Only display `this:` on positive (producer) function definitions, hiding
+                // call-site `this` arguments from negative (consumer) callback expectations.
+                let c_this = if pol == Polarity::Positive {
+                    this_ty.map(|t| Box::new(self.coalesce(t, pol.flip())))
+                } else {
+                    None
+                };
                 let c_params = params
                     .iter()
                     .map(|&p| self.coalesce(p, pol.flip()))
@@ -161,6 +184,7 @@ impl<'a> Coalescer<'a> {
                 let c_rest = rest.map(|r| Box::new(self.coalesce(r, pol.flip())));
                 let c_ret = self.coalesce(*ret, pol);
                 DisplayType::Func {
+                    this_ty: c_this,
                     params: c_params,
                     rest: c_rest,
                     ret: Box::new(c_ret),
@@ -236,11 +260,28 @@ fn simplify(ty: DisplayType) -> DisplayType {
             let simplified = fields.into_iter().map(|(k, v)| (k, simplify(v))).collect();
             DisplayType::Object(simplified)
         }
-        DisplayType::Func { params, rest, ret } => DisplayType::Func {
-            params: params.into_iter().map(simplify).collect(),
-            rest: rest.map(|r| Box::new(simplify(*r))),
-            ret: Box::new(simplify(*ret)),
-        },
+        DisplayType::Func {
+            this_ty,
+            params,
+            rest,
+            ret,
+        } => {
+            // Omit unconstrained `this: unknown` so ordinary functions render cleanly.
+            let simplified_this = this_ty.and_then(|t| {
+                let s = simplify(*t);
+                if s == DisplayType::Unknown {
+                    None
+                } else {
+                    Some(Box::new(s))
+                }
+            });
+            DisplayType::Func {
+                this_ty: simplified_this,
+                params: params.into_iter().map(simplify).collect(),
+                rest: rest.map(|r| Box::new(simplify(*r))),
+                ret: Box::new(simplify(*ret)),
+            }
+        }
         DisplayType::Rec { var, body } => {
             let body = simplify(*body);
             if !contains_var(&body, var) {
@@ -346,8 +387,14 @@ fn contains_var(ty: &DisplayType, target: u32) -> bool {
         DisplayType::Var(v) => *v == target,
         DisplayType::Array(elem) => contains_var(elem, target),
         DisplayType::Object(fields) => fields.values().any(|v| contains_var(v, target)),
-        DisplayType::Func { params, rest, ret } => {
-            params.iter().any(|p| contains_var(p, target))
+        DisplayType::Func {
+            this_ty,
+            params,
+            rest,
+            ret,
+        } => {
+            this_ty.as_ref().is_some_and(|t| contains_var(t, target))
+                || params.iter().any(|p| contains_var(p, target))
                 || rest.as_ref().is_some_and(|r| contains_var(r, target))
                 || contains_var(ret, target)
         }
@@ -414,7 +461,15 @@ fn assign_names(
                 assign_names(v, names, free_vars, bound_rec);
             }
         }
-        DisplayType::Func { params, rest, ret } => {
+        DisplayType::Func {
+            this_ty,
+            params,
+            rest,
+            ret,
+        } => {
+            if let Some(t) = this_ty {
+                assign_names(t, names, free_vars, bound_rec);
+            }
             for p in params {
                 assign_names(p, names, free_vars, bound_rec);
             }
@@ -474,8 +529,17 @@ fn render(ty: &DisplayType, names: &HashMap<u32, String>, min_prec: u8) -> Strin
                 format!("{{ {} }}", parts.join(", "))
             }
         }
-        DisplayType::Func { params, rest, ret } => {
-            let mut ps: Vec<String> = params.iter().map(|p| render(p, names, 0)).collect();
+        DisplayType::Func {
+            this_ty,
+            params,
+            rest,
+            ret,
+        } => {
+            let mut ps: Vec<String> = Vec::new();
+            if let Some(t) = this_ty {
+                ps.push(format!("this: {}", render(t, names, 0)));
+            }
+            ps.extend(params.iter().map(|p| render(p, names, 0)));
             if let Some(r) = rest {
                 ps.push(format!("...{}[]", render(r, names, 3)));
             }

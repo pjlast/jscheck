@@ -56,6 +56,8 @@ pub enum TypeData {
     },
     /// A callable function type.
     Func {
+        /// Hidden `this` parameter for non-arrow functions/methods (`None` for arrow functions).
+        this_ty: Option<TypeId>,
         params: Vec<TypeId>,
         /// Element type of a rest parameter (`...args: T[]`), if present.
         rest: Option<TypeId>,
@@ -246,6 +248,7 @@ impl TypeArena {
 
     pub fn func(&mut self, params: Vec<TypeId>, ret: TypeId) -> TypeId {
         self.alloc(TypeData::Func {
+            this_ty: None,
             params,
             rest: None,
             ret,
@@ -258,7 +261,27 @@ impl TypeArena {
         rest: Option<TypeId>,
         ret: TypeId,
     ) -> TypeId {
-        self.alloc(TypeData::Func { params, rest, ret })
+        self.alloc(TypeData::Func {
+            this_ty: None,
+            params,
+            rest,
+            ret,
+        })
+    }
+
+    pub fn func_full(
+        &mut self,
+        this_ty: Option<TypeId>,
+        params: Vec<TypeId>,
+        rest: Option<TypeId>,
+        ret: TypeId,
+    ) -> TypeId {
+        self.alloc(TypeData::Func {
+            this_ty,
+            params,
+            rest,
+            ret,
+        })
     }
 
     pub fn union(&mut self, members: Vec<TypeId>) -> TypeId {
@@ -308,14 +331,23 @@ impl TypeArena {
                 .map(|t| self.type_level_rec(*t, visited))
                 .max()
                 .unwrap_or(0),
-            TypeData::Func { params, rest, ret } => {
+            TypeData::Func {
+                this_ty,
+                params,
+                rest,
+                ret,
+            } => {
+                let this_max = this_ty.map_or(0, |t| self.type_level_rec(t, visited));
                 let p_max = params
                     .iter()
                     .map(|t| self.type_level_rec(*t, visited))
                     .max()
                     .unwrap_or(0);
                 let rest_max = rest.map_or(0, |r| self.type_level_rec(r, visited));
-                p_max.max(rest_max).max(self.type_level_rec(*ret, visited))
+                this_max
+                    .max(p_max)
+                    .max(rest_max)
+                    .max(self.type_level_rec(*ret, visited))
             }
             TypeData::Union(ms) | TypeData::Inter(ms) => ms
                 .iter()

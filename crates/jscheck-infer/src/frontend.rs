@@ -41,6 +41,7 @@ fn analyze_html_source(html: &str) -> AnalysisResult {
         combined.bindings.extend(part.bindings);
         combined.hover_entries.extend(part.hover_entries);
         combined.diagnostics.extend(part.diagnostics);
+        combined.type_conflicts.extend(part.type_conflicts);
         combined.fatal_parse_error |= part.fatal_parse_error;
     }
 
@@ -66,6 +67,7 @@ fn analyze_js_slice(
 
     let mut bindings = Vec::new();
     let mut hover_entries = Vec::new();
+    let mut type_conflicts = Vec::new();
 
     if !parsed.fatal_error {
         let semantic_ret = SemanticBuilder::new()
@@ -95,12 +97,14 @@ fn analyze_js_slice(
         };
         bindings = inferred.bindings;
         hover_entries = inferred.hover_entries;
+        type_conflicts = inferred.type_conflicts;
     }
 
     AnalysisResult {
         bindings,
         hover_entries,
         diagnostics,
+        type_conflicts,
         fatal_parse_error: parsed.fatal_error,
     }
 }

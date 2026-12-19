@@ -58,7 +58,7 @@ Goal: Accurately model idiomatic imperative JavaScript without collapsing to `an
 - [x] Local strong updates on unescaped object literals (`const o = {}; o.x = 1; o.y = "a";`).
 - [x] Local strong updates on empty arrays (`const arr = []; arr.push(1);` → `number[]`).
 - [x] Escape detection: downgrade mutated objects/arrays to weak updates (union widening) once shared or captured by escaping closures.
-- [ ] Model `this` as a hidden first parameter on non-arrow functions (`obj.method()` vs detached `const m = obj.method; m()`).
+- [x] Model `this` as a hidden first parameter on non-arrow functions (`obj.method()` vs detached `const m = obj.method; m()`).
 - [ ] Support `class` declarations, constructors, instance fields, inheritance (`extends`), and `instanceof` narrowing.
 - [ ] Model dynamic computed property access (`obj[k]`) safely (exact lookup for literal keys, union/value-type for known-key maps, `Dynamic` fallback otherwise).
 

@@ -16,7 +16,9 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 
-use jscheck_types::{Polarity, Solver, Span, TypeId, TypeScheme, format_type_with_polarity};
+use jscheck_types::{
+    Polarity, Solver, Span, TypeConflict, TypeId, TypeScheme, format_type_with_polarity,
+};
 use oxc_ast::ast::{Expression, Function, Program, PropertyKey};
 use oxc_semantic::{Scoping, SymbolId};
 use oxc_span::GetSpan;
@@ -52,6 +54,7 @@ pub(super) enum Undefinedness {
 pub struct InferredSlice {
     pub bindings: Vec<BindingInfo>,
     pub hover_entries: Vec<(Span, String)>,
+    pub type_conflicts: Vec<TypeConflict>,
 }
 
 /// Infer types for all statements and bindings in a standalone `program`, shifting spans by `base_offset`.
@@ -91,6 +94,7 @@ pub(crate) fn infer_program_with_env<'a>(
         pending_functions: HashMap::new(),
         in_progress_functions: HashMap::new(),
         return_stack: Vec::new(),
+        this_stack: Vec::new(),
         terminated: false,
         hover_types: Vec::new(),
     };
@@ -122,6 +126,8 @@ pub(super) struct InferCtx<'a, 'e> {
     /// Hoisted functions currently being inferred (mapped to their recursion placeholder `TypeId`).
     pub(super) in_progress_functions: HashMap<SymbolId, TypeId>,
     pub(super) return_stack: Vec<ReturnFrame>,
+    /// Stack of `this` type variables for enclosing non-arrow functions/methods.
+    pub(super) this_stack: Vec<TypeId>,
     /// True once control flow in the current path has unconditionally returned or thrown.
     pub(super) terminated: bool,
     pub(super) hover_types: Vec<(Span, TypeId, Polarity)>,
@@ -247,6 +253,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         InferredSlice {
             bindings,
             hover_entries,
+            type_conflicts: self.solver.conflicts().to_vec(),
         }
     }
 }

@@ -643,6 +643,67 @@ const bagRef = bag;
 }
 
 #[test]
+fn models_this_binding_for_methods_arrows_call_and_detached_functions() {
+    assert_inline(
+        r#"
+// Method call binds `this` to the receiver object (TEST_CORPUS §7)
+const counter = {
+  value: 0,
+  inc() {
+    this.value += 1;
+    return this.value;
+  },
+};
+const n = counter.inc();
+//    ^? number
+
+// Standalone function reading `this` shows `this:` constraint and works with `.call(obj)`
+function getName() {
+//       ^? <T>(this: { name: T }) => T
+  return this.name;
+}
+const called = getName.call({ name: "Ada" });
+//    ^? string
+
+// Arrow function captures lexical `this` from enclosing method
+const box = {
+  label: "items",
+  makeGetter() {
+    return () => this.label;
+  },
+};
+const getter = box.makeGetter();
+const lbl = getter();
+//    ^? string
+"#,
+    );
+
+    // Detached method loses `this` (`undefined`), recording an InvalidPropertyAccess conflict!
+    let res = crate::analyze_source(
+        r#"
+const counter = {
+  value: 0,
+  inc() {
+    this.value += 1;
+    return this.value;
+  },
+};
+const detached = counter.inc;
+detached();
+"#,
+        "detached.js",
+    );
+    assert!(
+        res.type_conflicts.iter().any(|c| matches!(
+            &c.reason,
+            jscheck_types::ConflictReason::InvalidPropertyAccess { property } if property == "value"
+        )),
+        "expected InvalidPropertyAccess for `value` on detached `this`, got: {:?}",
+        res.type_conflicts
+    );
+}
+
+#[test]
 fn terminates_cleanly_on_y_combinator_self_application() {
     assert_inline(
         r#"
