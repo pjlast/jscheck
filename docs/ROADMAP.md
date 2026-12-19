@@ -1,0 +1,107 @@
+# Development Roadmap
+
+Each item below is designed to be **one focused vertical slice (roughly 1 commit)** paired with inline regression tests. We prove the core type inference math on standalone JS files *before* adding multi-file resolution or LSP protocol plumbing.
+
+---
+
+## Phase 0: Workspace Bootstrap & Test Harness
+
+Goal: A compiling Rust workspace that parses JS with `oxc_parser`, runs inline `// ^?` and `// @error` expectation tests, and exposes `jscheck inspect`.
+
+- [ ] Initialize Cargo workspace (`jscheck-types`, `jscheck-infer`, `jscheck-cli`) + CI checks (`fmt`, `clippy`, `test`).
+- [ ] Integrate `oxc_parser` + `oxc_semantic` to parse `.js` files with syntax-error recovery.
+- [ ] Build the inline test runner supporting `// ^? <expected type>` hover assertions and `// @error: <substring>` diagnostic assertions.
+- [ ] Implement `jscheck inspect <file>` CLI subcommand printing inferred types for top-level bindings.
+
+---
+
+## Phase 1: Core `Simple-sub` Inferencer (Pure JS + Polymorphism)
+
+Goal: Prove true annotation-free polymorphic inference (`wrap(x) => [x]`, higher-order functions, structural objects) with clean human-readable output.
+
+- [ ] Implement `TypeArena`, `TypeId`, `VarId`, primitive types, and polar `constrain(lhs, rhs)` solver with cycle cache.
+- [ ] Implement type simplification/coalescing and deterministic pretty-printer.
+- [ ] Infer primitive literals, `const`/`let` bindings, and variable references.
+- [ ] Infer array literals and tuple-to-array element unification (`[1, 2]`, `[1, "a"]`).
+- [ ] Infer object literals and static property reads (`obj.foo`), including structural upper-bound constraints on uncalled functions (`u => u.name`).
+- [ ] Implement let-polymorphism (generalization levels + call-site instantiation) for function declarations, function expressions, and arrow functions.
+- [ ] Support closures and higher-order functions (`apply(f, x) => f(x)`, `compose(f, g)`).
+- [ ] Support rest parameters (`...args`), default parameter values, and destructuring (`const { a, b } = obj`, `const [x, y] = arr`).
+
+**Phase 1 Exit Criteria:** `wrap("hi")` infers `string[]`, `wrap(42)` infers `number[]`, uncalled `greet(u)` infers `{ name: ... }` on `u`, and calling `wrap` with one type never pollutes another call site.
+
+---
+
+## Phase 2: Dynamic Operators, Control Flow, & Recursion
+
+Goal: Handle real dynamic JS expressions, branching, narrowing, and guarantee termination on recursive code.
+
+- [ ] Lower function bodies into an intra-procedural CFG with SSA-versioned local bindings and merge (`phi`) unions.
+- [ ] Implement deferred operator constraints: `+` (`add(1, 2) -> number`, `add("a", "b") -> string`), arithmetic (`-`, `*`, `/`, `%`), comparisons, logical operators (`&&`, `||`, `??`), and template literals.
+- [ ] Support `if`/`else`, ternary (`?:`), `switch`, and early `return` / `throw` (`Never` propagation).
+- [ ] Implement control-flow narrowing: `typeof x === "..."`, `x === null` / `x != null`, truthiness checks, `"prop" in obj`, and `Array.isArray(x)`.
+- [ ] Support literal types for discriminants (`kind: "num"`) and correlated union dispatch (`handlers[msg.kind](msg.val)`).
+- [ ] Support loops (`for`, `while`, `for..of`) with fixed-point iteration and widening.
+- [ ] Handle direct and mutual recursion with depth caps and recursive type widening (`μT`), backed by termination stress tests.
+
+**Phase 2 Exit Criteria:** `add(1, 2)` → `number`, `add("a", "b")` → `string`, `typeof` narrowing eliminates impossible branches, and recursive `nest(n)` terminates cleanly without stack overflow.
+
+---
+
+## Phase 3: Mutation, Objects, Prototypes, & `this`
+
+Goal: Accurately model idiomatic imperative JavaScript without collapsing to `any`.
+
+- [ ] Sequential variable reassignment (`let x = 1; x = "hi";` with flow-sensitive local types).
+- [ ] Local strong updates on unescaped object literals (`const o = {}; o.x = 1; o.y = "a";`).
+- [ ] Local strong updates on empty arrays (`const arr = []; arr.push(1);` → `number[]`).
+- [ ] Escape detection: downgrade mutated objects/arrays to weak updates (union widening) once shared or captured by escaping closures.
+- [ ] Model `this` as a hidden first parameter on non-arrow functions (`obj.method()` vs detached `const m = obj.method; m()`).
+- [ ] Support `class` declarations, constructors, instance fields, inheritance (`extends`), and `instanceof` narrowing.
+- [ ] Model dynamic computed property access (`obj[k]`) safely (exact lookup for literal keys, union/value-type for known-key maps, `Dynamic` fallback otherwise).
+
+**Phase 3 Exit Criteria:** Idiomatic imperative JS builders (`const o = {}; ...`) infer crisp object shapes, and detached `this` / mutated alias edge cases stay sound.
+
+---
+
+## Phase 4: Success-Typing Diagnostics & CI Runner
+
+Goal: Make `jscheck check` genuinely useful in CI with zero false-positive noise and clear blame traces.
+
+- [ ] Attach provenance (`Origin { span, reason }`) to types and constraint edges.
+- [ ] Implement Success-Typing error checks:
+  - Calling a guaranteed non-callable value (`number`, `string`, `null`, `undefined`, plain object).
+  - Reading a property on guaranteed `null` or `undefined`.
+  - Provably missing property/method on a closed, non-dynamic object shape.
+  - Provably incompatible `this` context or arity mismatch where required parameters fail downstream.
+- [ ] Render rich terminal diagnostics with primary + secondary provenance labels (e.g., via `ariadne` or `miette`).
+- [ ] Implement `jscheck check <paths>` with exit codes (`0` clean, `1` errors, `2` usage/IO error) and `--format pretty|json`.
+
+**Phase 4 Exit Criteria:** Running `jscheck check` on a multi-pattern test suite catches real bugs with multi-span blame trails and reports **0 false positives** on valid dynamic idioms.
+
+---
+
+## Phase 5: Standard Library & Multi-File Workspaces
+
+Goal: Analyze real multi-file JavaScript projects and common built-in APIs without global re-check slowdowns.
+
+- [ ] Add `jscheck-workspace` using `oxc_resolver` for ESM (`import`/`export`) and CommonJS (`require`/`module.exports`).
+- [ ] Compute compact **Module Export Summaries** so editing a file only re-checks dependents when its exported summary changes.
+- [ ] Model core JS built-ins polymorphically (`Array.prototype.{map,filter,reduce,push,find}`, `String.prototype.*`, `Object.{keys,values,entries,assign}`, `Promise` + `async`/`await`, `Map`, `Set`, `Math`, `JSON`).
+- [ ] Handle dynamic boundaries cleanly (`JSON.parse` → `Dynamic`/`Unknown`, `Proxy`/`eval` → `Dynamic`).
+- [ ] *(Optional stretch)* Ingest `.d.ts` ambient type definitions via `oxc_parser` for Node.js/DOM/npm packages.
+
+**Phase 5 Exit Criteria:** `jscheck check` runs accurately and quickly across a real multi-file JS project with `async`/`await` and standard library methods.
+
+---
+
+## Phase 6: Language Server (`--lsp`)
+
+Goal: Deliver a snappy, modern JS IDE experience directly from the same binary.
+
+- [ ] Add `jscheck-lsp` crate (`tower-lsp` or `lsp-server`) wired to `jscheck --lsp`.
+- [ ] Support `textDocument/didOpen`, `didChange`, `didSave`, `didClose` with live diagnostic publishing.
+- [ ] Implement `textDocument/hover` showing simplified inferred types and function signatures.
+- [ ] Implement `textDocument/definition` and `textDocument/references` using `oxc_semantic` + workspace symbols.
+- [ ] Implement `textDocument/completion` using inferred structural shapes (including inferred upper bounds on uncalled function parameters!).
+- [ ] Benchmark latency on medium-to-large JS repositories; introduce `salsa` memoization if profiling shows cross-file invalidation bottlenecks.
