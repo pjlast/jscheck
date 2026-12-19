@@ -6,7 +6,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use jscheck_infer::{AnalysisResult, Severity, analyze_source};
+use jscheck_infer::{AnalysisResult, Severity};
+use jscheck_workspace::Workspace;
 
 use crate::report::{
     JsonDiagEntry, LineIndex, OutputFormat, write_json_diagnostics, write_pretty_diagnostic,
@@ -133,6 +134,9 @@ fn run_check_command(args: &[String], stdout: &mut impl Write, stderr: &mut impl
     files.sort();
     files.dedup();
 
+    let workspace_root = infer_workspace_root(&raw_paths);
+    let mut workspace = Workspace::new(&workspace_root);
+
     let mut sources: Vec<(String, String, AnalysisResult)> = Vec::with_capacity(files.len());
     for file in &files {
         let source = match fs::read_to_string(file) {
@@ -143,11 +147,32 @@ fn run_check_command(args: &[String], stdout: &mut impl Write, stderr: &mut impl
             }
         };
         let filename = file.to_string_lossy().to_string();
-        let result = analyze_source(&source, &filename);
+        let result = match workspace.analyze_file(file) {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: failed to read `{}`: {err}", file.display());
+                return 2;
+            }
+        };
         sources.push((filename, source, result));
     }
 
     render_check_results(&sources, format, stdout, stderr)
+}
+
+fn infer_workspace_root(raw_paths: &[PathBuf]) -> PathBuf {
+    if raw_paths.len() == 1 {
+        let p = &raw_paths[0];
+        if p.is_dir() {
+            return p.clone();
+        }
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            return parent.to_path_buf();
+        }
+    }
+    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 fn parse_format(val: &str) -> Option<OutputFormat> {
@@ -255,8 +280,20 @@ fn run_inspect_file(path: &Path, stdout: &mut impl Write, stderr: &mut impl Writ
         }
     };
 
+    let root = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut workspace = Workspace::new(root);
+    let result = match workspace.analyze_file(path) {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = writeln!(stderr, "error: failed to read `{}`: {err}", path.display());
+            return 2;
+        }
+    };
+
     let filename = path.to_string_lossy();
-    let result = analyze_source(&source, &filename);
     render_inspect(&source, &filename, &result, stdout, stderr)
 }
 
@@ -292,6 +329,8 @@ fn render_inspect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jscheck_infer::analyze_source;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn renders_bindings_with_line_and_column() {
@@ -418,5 +457,59 @@ mod tests {
         assert!(json.contains("\"severity\":\"error\""));
         assert!(json.contains("\"line\":4"));
         assert!(json.contains("cannot call value of type `number`"));
+    }
+
+    #[test]
+    fn cli_check_and_inspect_resolve_multi_file_js_and_html_scripts() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("jscheck_cli_ws_{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            dir.join("helpers.js"),
+            "function wrap(x) {\n  return [x];\n}\nexport function getPort() {\n  return 8080;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("index.html"),
+            "<!doctype html>\n<html>\n<body>\n  <script src=\"./helpers.js\"></script>\n  <script>\n    const items = wrap(\"hi\");\n  </script>\n</body>\n</html>\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("main.js"),
+            "import { getPort } from \"./helpers.js\";\nconst p = getPort();\np();\n",
+        )
+        .unwrap();
+
+        // 1. `jscheck inspect index.html` resolves `./helpers.js` via `<script src>`!
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let inspect_args = vec![
+            "inspect".to_string(),
+            dir.join("index.html").to_string_lossy().to_string(),
+        ];
+        assert_eq!(run_cli(&inspect_args, &mut out, &mut err), 0);
+        let inspect_out = String::from_utf8(out).unwrap();
+        assert!(inspect_out.contains("items: string[]"), "{inspect_out}");
+
+        // 2. `jscheck check <dir>` catches the cross-file `getPort()()` call error cleanly!
+        let mut check_out = Vec::new();
+        let mut check_err = Vec::new();
+        let check_args = vec!["check".to_string(), dir.to_string_lossy().to_string()];
+        assert_eq!(run_cli(&check_args, &mut check_out, &mut check_err), 1);
+        let err_text = String::from_utf8(check_err).unwrap();
+        assert!(
+            err_text.contains("cannot call value of type `number`"),
+            "{err_text}"
+        );
+        assert!(
+            err_text.contains("Found 1 error(s) in 3 file(s)."),
+            "{err_text}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
