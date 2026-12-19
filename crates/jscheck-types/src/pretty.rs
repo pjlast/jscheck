@@ -16,6 +16,7 @@ enum DisplayType {
     Prim(Prim),
     Var(u32),
     Array(Box<DisplayType>),
+    Promise(Box<DisplayType>),
     Class(String),
     Object(BTreeMap<String, DisplayType>),
     Func {
@@ -91,7 +92,7 @@ fn collect_polarities(
                 }
             }
         }
-        TypeData::Array(elem) => {
+        TypeData::Array(elem) | TypeData::Promise(elem) => {
             collect_polarities(arena, *elem, pol, polarities, visited);
         }
         TypeData::Object {
@@ -162,6 +163,7 @@ impl<'a> Coalescer<'a> {
             TypeData::Never => DisplayType::Never,
             TypeData::Error => DisplayType::Error,
             TypeData::Array(elem) => DisplayType::Array(Box::new(self.coalesce(*elem, pol))),
+            TypeData::Promise(inner) => DisplayType::Promise(Box::new(self.coalesce(*inner, pol))),
             TypeData::Object {
                 fields, class_id, ..
             } => {
@@ -267,6 +269,7 @@ impl<'a> Coalescer<'a> {
 fn simplify(ty: DisplayType) -> DisplayType {
     match ty {
         DisplayType::Array(elem) => DisplayType::Array(Box::new(simplify(*elem))),
+        DisplayType::Promise(inner) => DisplayType::Promise(Box::new(simplify(*inner))),
         DisplayType::Object(fields) => {
             let simplified = fields.into_iter().map(|(k, v)| (k, simplify(v))).collect();
             DisplayType::Object(simplified)
@@ -396,7 +399,7 @@ fn flatten_inter(ty: DisplayType, out: &mut Vec<DisplayType>) {
 fn contains_var(ty: &DisplayType, target: u32) -> bool {
     match ty {
         DisplayType::Var(v) => *v == target,
-        DisplayType::Array(elem) => contains_var(elem, target),
+        DisplayType::Array(elem) | DisplayType::Promise(elem) => contains_var(elem, target),
         DisplayType::Object(fields) => fields.values().any(|v| contains_var(v, target)),
         DisplayType::Func {
             this_ty,
@@ -467,7 +470,9 @@ fn assign_names(
             assign_names(body, names, free_vars, bound_rec);
             bound_rec.remove(var);
         }
-        DisplayType::Array(elem) => assign_names(elem, names, free_vars, bound_rec),
+        DisplayType::Array(elem) | DisplayType::Promise(elem) => {
+            assign_names(elem, names, free_vars, bound_rec)
+        }
         DisplayType::Object(fields) => {
             for v in fields.values() {
                 assign_names(v, names, free_vars, bound_rec);
@@ -531,6 +536,9 @@ fn render(ty: &DisplayType, names: &HashMap<u32, String>, min_prec: u8) -> Strin
         DisplayType::Array(elem) => {
             let inner = render(elem, names, 3);
             format!("{inner}[]")
+        }
+        DisplayType::Promise(inner) => {
+            format!("Promise<{}>", render(inner, names, 0))
         }
         DisplayType::Object(fields) => {
             if fields.is_empty() {

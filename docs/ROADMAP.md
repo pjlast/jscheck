@@ -89,8 +89,8 @@ Goal: Analyze real multi-file JavaScript projects and common built-in APIs witho
 
 - [ ] Add `jscheck-workspace` using `oxc_resolver` for ESM (`import`/`export`), CommonJS (`require`/`module.exports`), and HTML `<script src="...">` script references.
 - [ ] Compute compact **Module Export Summaries** so editing a file only re-checks dependents when its exported summary changes.
-- [ ] Model core JS built-ins polymorphically (`Array.prototype.{map,filter,reduce,push,find}`, `String.prototype.*`, `Object.{keys,values,entries,assign}`, `Promise` + `async`/`await`, `Map`, `Set`, `Math`, `JSON`) plus core browser/DOM globals (`window`, `document`, `HTMLElement`, `Event`, `fetch`, `console`) for HTML scripts.
-- [ ] Handle dynamic boundaries cleanly (`JSON.parse` → `Dynamic`/`Unknown`, `Proxy`/`eval` → `Dynamic`).
+- [x] Model core JS built-ins polymorphically (`Array.prototype.{map,filter,reduce,push,find}`, `String.prototype.*`, `Object.{keys,values,entries,assign}`, `Promise` + `async`/`await`, `Map`, `Set`, `Math`, `JSON`) plus core browser/DOM globals (`window`, `document`, `HTMLElement`, `Event`, `fetch`, `console`) for HTML scripts.
+- [x] Handle dynamic boundaries cleanly (`JSON.parse` → `Dynamic`/`Unknown`, `Proxy`/`eval` → `Dynamic`).
 - [ ] *(Optional stretch)* Ingest `.d.ts` ambient type definitions via `oxc_parser` for Node.js/DOM/npm packages.
 
 **Phase 5 Exit Criteria:** `jscheck check` runs accurately and quickly across a real multi-file JS project with `async`/`await` and standard library methods.

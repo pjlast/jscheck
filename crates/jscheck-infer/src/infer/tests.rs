@@ -976,6 +976,87 @@ const deep = d.anything.nested();
 }
 
 #[test]
+fn infers_stdlib_async_await_promises_dynamic_boundaries_and_dom_globals() {
+    assert_inline(
+        r#"
+// Explicit Dynamic boundaries (TEST_CORPUS §8)
+const raw = JSON.parse('{"a": 1}');
+//    ^? Dynamic
+const nested = raw.anything.deeply.nested;
+// @no-error
+
+const text = JSON.stringify({ a: 1 });
+//    ^? string
+
+const proxied = new Proxy({}, {});
+//    ^? Dynamic
+
+// Math & Object stdlib
+const floored = Math.floor(Math.PI);
+//    ^? number
+const keys = Object.keys({ a: 1, b: 2 });
+//    ^? string[]
+
+// async / await & Promise<T>
+async function loadNumber() {
+  return 42;
+}
+const prom = loadNumber();
+//    ^? Promise<number>
+
+async function doubleLoaded() {
+  const n = await loadNumber();
+  //    ^? number
+  const resolved = await Promise.resolve("ok");
+  //    ^? string
+  return n * 2;
+}
+const doubledProm = doubleLoaded();
+//    ^? Promise<number>
+
+// Map & Set
+const map = new Map();
+map.set("key", 123);
+const got = map.get("key");
+//    ^? number | undefined
+"#,
+    );
+
+    // Browser / DOM globals inside `.html` `<script>` tags
+    assert_inline_html(
+        r#"<!doctype html>
+<html>
+  <body>
+    <button id="save">Save</button>
+    <script>
+      const btn = document.getElementById("save");
+      //    ^? null | HTMLElement
+      if (btn) {
+        const el = btn;
+        //    ^? HTMLElement
+        btn.addEventListener("click", async (ev) => {
+          ev.preventDefault();
+          const res = await fetch("/api/save");
+          //    ^? Response
+          const ok = res.ok;
+          //    ^? boolean
+          const data = await res.json();
+          //    ^? Dynamic
+          const bodyText = await res.text();
+          //    ^? string
+          console.log(ok, data, bodyText);
+        });
+      }
+      const saved = localStorage.getItem("token");
+      //    ^? string | null
+    </script>
+  </body>
+</html>
+"#,
+    );
+}
+
+#[test]
 fn terminates_cleanly_on_y_combinator_self_application() {
     assert_inline(
         r#"

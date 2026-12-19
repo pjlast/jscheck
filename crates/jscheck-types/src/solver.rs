@@ -818,9 +818,10 @@ impl Solver {
                 }
             }
 
-            // Arrays: covariant element flow.
-            (TypeData::Array(e1), TypeData::Array(e2)) => {
-                self.constrain(e1, e2, span);
+            // Arrays and Promises: covariant inner flow.
+            (TypeData::Array(e1), TypeData::Array(e2))
+            | (TypeData::Promise(e1), TypeData::Promise(e2)) => {
+                self.constrain_with_origin(e1, e2, span, origin_span);
             }
 
             // Functions: contravariant `this`, parameters & rest elements; covariant return.
@@ -934,6 +935,19 @@ impl Solver {
                     origin_span,
                     reason: ConflictReason::NotCallable,
                 });
+            }
+
+            // Promise built-in prototype methods (`then`, `catch`, `finally`).
+            (TypeData::Promise(inner), TypeData::Object { fields, .. }) => {
+                for (name, rhs_ty) in fields {
+                    if let Some(member_ty) = self.builtin_promise_member(inner, &name, rhs_ty, span)
+                    {
+                        self.constrain(member_ty, rhs_ty, span);
+                    } else {
+                        let undef = self.arena.undefined();
+                        self.constrain(undef, rhs_ty, span);
+                    }
+                }
             }
 
             // Array built-in prototype properties (`length`, `map`, `filter`, `find`, `join`, etc.).
@@ -1147,6 +1161,14 @@ impl Solver {
                 state.upper_bounds = new_uppers;
                 new_ty
             }
+            TypeData::Promise(inner) => {
+                let new_inner = self.instantiate_rec(inner, scheme_level, at_level, copies);
+                if new_inner == inner {
+                    ty
+                } else {
+                    self.arena.promise(new_inner)
+                }
+            }
             TypeData::Array(elem) => {
                 let new_elem = self.instantiate_rec(elem, scheme_level, at_level, copies);
                 if new_elem == elem {
@@ -1313,6 +1335,10 @@ impl Solver {
                 }
                 new_ty
             }
+            TypeData::Promise(inner) => {
+                let new_inner = self.extrude(inner, pol, target_level, cache);
+                self.arena.promise(new_inner)
+            }
             TypeData::Array(elem) => {
                 let new_elem = self.extrude(elem, pol, target_level, cache);
                 self.arena.array(new_elem)
@@ -1448,6 +1474,42 @@ impl Solver {
         }
     }
 
+    fn builtin_promise_member(
+        &mut self,
+        inner: TypeId,
+        name: &str,
+        rhs_ty: TypeId,
+        span: Span,
+    ) -> Option<TypeId> {
+        let unknown = self.arena.unknown();
+        let level = self.arena.type_level(rhs_ty);
+        match name {
+            "then" => {
+                let (_, next_val) = self.arena.fresh_var(level, span);
+                let on_fulfilled = self.arena.func(vec![inner], next_val);
+                let on_rejected = self.arena.func(vec![unknown], next_val);
+                let out_promise = self.arena.promise(next_val);
+                Some(
+                    self.arena
+                        .func(vec![on_fulfilled, on_rejected], out_promise),
+                )
+            }
+            "catch" => {
+                let (_, fallback) = self.arena.fresh_var(level, span);
+                let on_rejected = self.arena.func(vec![unknown], fallback);
+                let merged = self.arena.union(vec![inner, fallback]);
+                let out_promise = self.arena.promise(merged);
+                Some(self.arena.func(vec![on_rejected], out_promise))
+            }
+            "finally" => {
+                let cb = self.arena.func(vec![], unknown);
+                let out_promise = self.arena.promise(inner);
+                Some(self.arena.func(vec![cb], out_promise))
+            }
+            _ => None,
+        }
+    }
+
     fn builtin_array_member(
         &mut self,
         elem: TypeId,
@@ -1540,7 +1602,10 @@ impl Solver {
                 .any(|&m| self.is_member_compatible_rec(m, rhs, visited)),
             (TypeData::Func { .. }, TypeData::Func { .. }) => true,
             (_, TypeData::Func { .. }) => false,
-            (TypeData::Object { .. } | TypeData::Array(_), TypeData::Object { .. }) => true,
+            (
+                TypeData::Object { .. } | TypeData::Array(_) | TypeData::Promise(_),
+                TypeData::Object { .. },
+            ) => true,
             (TypeData::Prim(prim), TypeData::Object { fields, .. }) => fields
                 .keys()
                 .all(|k| self.has_builtin_prim_member(*prim, k)),
@@ -1617,6 +1682,7 @@ impl Solver {
             (TypeData::LiteralStr(a), TypeData::LiteralStr(b)) => a == b,
             (TypeData::LiteralStr(_), TypeData::Prim(crate::Prim::String)) => true,
             (TypeData::Array(_), TypeData::Array(_)) => true,
+            (TypeData::Promise(_), TypeData::Promise(_)) => true,
             (TypeData::Object { .. }, TypeData::Object { .. }) => true,
             (TypeData::Func { .. }, TypeData::Func { .. }) => true,
             _ => false,

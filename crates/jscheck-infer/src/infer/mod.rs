@@ -68,14 +68,27 @@ pub struct InferredSlice {
     pub type_conflicts: Vec<TypeConflict>,
 }
 
+impl ScriptEnv {
+    pub(crate) fn with_builtins(include_dom: bool) -> Self {
+        let mut env = Self::default();
+        crate::builtins::populate_builtins(
+            &mut env.solver,
+            &mut env.globals,
+            &mut env.global_classes,
+            include_dom,
+        );
+        env
+    }
+}
+
 /// Infer types for all statements and bindings in a standalone `program`, shifting spans by `base_offset`.
 pub fn infer_program<'a>(
     program: &'a Program<'a>,
     scoping: &'a Scoping,
     base_offset: u32,
 ) -> InferredSlice {
-    let mut env = ScriptEnv::default();
-    infer_program_with_env(program, scoping, base_offset, &mut env, false, false)
+    let mut env = ScriptEnv::with_builtins(false);
+    infer_program_with_env(program, scoping, base_offset, &mut env, true, false)
 }
 
 /// Infer types for `program` using a shared [`ScriptEnv`] (used to chain classic HTML `<script>` tags

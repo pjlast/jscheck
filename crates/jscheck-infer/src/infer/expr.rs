@@ -110,7 +110,8 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     self.symbols.insert(sym_id, BindingEntry::Mono(placeholder));
                     Some((sym_id, placeholder, self.shift_raw_span(id.span)))
                 });
-                let fn_ty = self.infer_function_parts(&func.params, func.body.as_deref());
+                let fn_ty =
+                    self.infer_function_parts(&func.params, func.body.as_deref(), func.r#async);
                 if let Some((sym_id, placeholder, id_span)) = self_pre {
                     self.solver.constrain(fn_ty, placeholder, id_span);
                     self.symbols.insert(sym_id, BindingEntry::Mono(fn_ty));
@@ -122,6 +123,10 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             Expression::ClassExpression(class) => self.infer_class(class.as_ref()),
             Expression::CallExpression(call) => self.infer_call_expression(call, span),
             Expression::NewExpression(new_expr) => self.infer_new_expression(new_expr, span),
+            Expression::AwaitExpression(await_expr) => {
+                let inner = self.infer_expression(&await_expr.argument);
+                self.unwrap_promise_type(inner)
+            }
             Expression::BinaryExpression(bin) => self.infer_binary_expression(bin, span),
             Expression::UnaryExpression(unary) => self.infer_unary_expression(unary),
             Expression::LogicalExpression(logical) => self.infer_logical_expression(logical, span),
@@ -171,13 +176,21 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.terminated = prev_terminated;
 
         self.level = outer_level;
-        self.solver.arena.func_with_rest(param_tys, rest_ty, ret_ty)
+        let final_ret = if arrow.r#async {
+            self.solver.arena.promise(ret_ty)
+        } else {
+            ret_ty
+        };
+        self.solver
+            .arena
+            .func_with_rest(param_tys, rest_ty, final_ret)
     }
 
     pub(super) fn infer_function_parts(
         &mut self,
         params: &'a FormalParameters<'a>,
         body: Option<&'a FunctionBody<'a>>,
+        is_async: bool,
     ) -> TypeId {
         let body_span = body
             .map(|b| self.shift_raw_span(b.span))
@@ -205,9 +218,31 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.terminated = prev_terminated;
         self.this_stack.pop();
 
+        let final_ret = if is_async {
+            self.solver.arena.promise(ret_ty)
+        } else {
+            ret_ty
+        };
         self.solver
             .arena
-            .func_full(Some(this_ty), param_tys, rest_ty, ret_ty)
+            .func_full(Some(this_ty), param_tys, rest_ty, final_ret)
+    }
+
+    fn unwrap_promise_type(&mut self, ty: TypeId) -> TypeId {
+        let mut leaves = Vec::new();
+        let mut visited = Vec::new();
+        self.collect_iterable_leaves(ty, &mut leaves, &mut visited);
+        if leaves.is_empty() {
+            return ty;
+        }
+        let mut unwrapped = Vec::new();
+        for leaf in leaves {
+            match *self.solver.arena.get(leaf) {
+                TypeData::Promise(inner) => unwrapped.push(inner),
+                _ => unwrapped.push(leaf),
+            }
+        }
+        self.solver.arena.union(unwrapped)
     }
 
     fn finalize_function_return(&mut self, frame: ReturnFrame, span: Span) {
@@ -864,8 +899,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 ObjectPropertyKind::MethodProperty(method) => {
                     let outer_level = self.level;
                     self.level += 1;
-                    let fn_ty = self
-                        .infer_function_parts(&method.value.params, method.value.body.as_deref());
+                    let fn_ty = self.infer_function_parts(
+                        &method.value.params,
+                        method.value.body.as_deref(),
+                        method.value.r#async,
+                    );
                     self.level = outer_level;
                     if let Some(key_name) = static_property_key(&method.key) {
                         fields.insert(key_name, fn_ty);

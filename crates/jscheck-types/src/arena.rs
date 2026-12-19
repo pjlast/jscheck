@@ -57,6 +57,8 @@ pub enum TypeData {
     Var(VarId),
     /// A JavaScript array type (`T[]`).
     Array(TypeId),
+    /// A JavaScript Promise type (`Promise<T>`).
+    Promise(TypeId),
     /// A structural JavaScript object shape.
     ///
     /// - `open: false` represents a closed producer shape (e.g. an object literal `{ a: 1 }`).
@@ -259,6 +261,10 @@ impl TypeArena {
         self.alloc(TypeData::Array(elem))
     }
 
+    pub fn promise(&mut self, inner: TypeId) -> TypeId {
+        self.alloc(TypeData::Promise(inner))
+    }
+
     pub fn alloc_class(&mut self, name: impl Into<String>, parent: Option<ClassId>) -> ClassId {
         let id = ClassId(u32::try_from(self.classes.len()).expect("ClassArena overflow"));
         self.classes.push(ClassDef {
@@ -388,7 +394,7 @@ impl TypeArena {
         visited.push(id);
         match self.get(id) {
             TypeData::Var(v) => self.var(*v).level,
-            TypeData::Array(elem) => self.type_level_rec(*elem, visited),
+            TypeData::Array(elem) | TypeData::Promise(elem) => self.type_level_rec(*elem, visited),
             TypeData::Object { fields, .. } => fields
                 .values()
                 .map(|t| self.type_level_rec(*t, visited))

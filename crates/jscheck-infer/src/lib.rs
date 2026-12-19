@@ -1,6 +1,7 @@
 //! JavaScript frontend, intra-procedural CFG lowering, constraint generation,
 //! and Success-Typing diagnostics.
 
+mod builtins;
 mod frontend;
 pub mod html;
 mod infer;

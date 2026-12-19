@@ -59,7 +59,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         let Some(sym_id) = func.id.as_ref().and_then(|id| id.symbol_id.get()) else {
             let outer_level = self.level;
             self.level += 1;
-            self.infer_function_parts(&func.params, func.body.as_deref());
+            self.infer_function_parts(&func.params, func.body.as_deref(), func.r#async);
             self.level = outer_level;
             return;
         };
@@ -81,7 +81,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
         let saved_level = self.level;
         self.level = inner_level;
-        let fn_ty = self.infer_function_parts(&func.params, func.body.as_deref());
+        let fn_ty = self.infer_function_parts(&func.params, func.body.as_deref(), func.r#async);
         self.level = saved_level;
 
         self.in_progress_functions.remove(&sym_id);
@@ -609,6 +609,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                             let fn_ty = self.infer_function_parts(
                                 &method.value.params,
                                 method.value.body.as_deref(),
+                                method.value.r#async,
                             );
                             proto_fields.insert(key_name, fn_ty);
                         }

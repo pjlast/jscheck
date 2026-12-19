@@ -23,7 +23,7 @@ pub fn analyze_source(source: &str, filename: &str) -> AnalysisResult {
 fn analyze_html_source(html: &str) -> AnalysisResult {
     let scripts = extract_scripts(html);
     let mut combined = AnalysisResult::default();
-    let mut shared_env = ScriptEnv::default();
+    let mut shared_env = ScriptEnv::with_builtins(true);
 
     for script in scripts {
         let (source_type, read_globals, write_globals) = match script.kind {
