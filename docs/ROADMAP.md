@@ -76,8 +76,8 @@ Goal: Make `jscheck check` genuinely useful in CI with zero false-positive noise
   - Reading a property on guaranteed `null` or `undefined`.
   - Provably missing property/method on a closed, non-dynamic object shape.
   - Provably incompatible `this` context or arity mismatch where required parameters fail downstream.
-- [ ] Render rich terminal diagnostics with primary + secondary provenance labels (e.g., via `ariadne` or `miette`).
-- [ ] Implement `jscheck check <paths>` with exit codes (`0` clean, `1` errors, `2` usage/IO error) and `--format pretty|json`.
+- [x] Render rich terminal diagnostics with primary + secondary provenance labels (e.g., via `ariadne` or `miette`).
+- [x] Implement `jscheck check <paths>` with exit codes (`0` clean, `1` errors, `2` usage/IO error) and `--format pretty|json`.
 
 **Phase 4 Exit Criteria:** Running `jscheck check` on a multi-pattern test suite catches real bugs with multi-span blame trails and reports **0 false positives** on valid dynamic idioms.
 

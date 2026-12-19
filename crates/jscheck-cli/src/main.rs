@@ -1,10 +1,16 @@
+mod report;
+
 use std::env;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use jscheck_infer::{AnalysisResult, Severity, analyze_source};
+
+use crate::report::{
+    JsonDiagEntry, LineIndex, OutputFormat, write_json_diagnostics, write_pretty_diagnostic,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -18,6 +24,7 @@ fn main() -> ExitCode {
 
 fn run_cli(args: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -> u8 {
     match args.first().map(String::as_str) {
+        Some("check") => run_check_command(&args[1..], stdout, stderr),
         Some("inspect") => {
             let Some(path) = args.get(1) else {
                 let _ = writeln!(
@@ -50,9 +57,193 @@ fn run_cli(args: &[String], stdout: &mut impl Write, stderr: &mut impl Write) ->
 fn help_text() -> &'static str {
     "jscheck - dynamic-first JavaScript type inferencer & checker\n\n\
      USAGE:\n    \
-       jscheck inspect <file>   Print inferred types for bindings in a file\n    \
-       jscheck --help           Show this help message\n    \
-       jscheck --version        Show version\n"
+       jscheck check [--format pretty|json] <path>...   Check JS/HTML files for guaranteed errors\n    \
+       jscheck inspect <file>                           Print inferred types for bindings in a file\n    \
+       jscheck --help                                   Show this help message\n    \
+       jscheck --version                                Show version\n"
+}
+
+fn run_check_command(args: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -> u8 {
+    let mut format = OutputFormat::Pretty;
+    let mut raw_paths = Vec::new();
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" => {
+                let Some(val) = args.get(i + 1).map(String::as_str) else {
+                    let _ = writeln!(
+                        stderr,
+                        "error: `--format` requires a value (`pretty` or `json`)"
+                    );
+                    return 2;
+                };
+                match parse_format(val) {
+                    Some(f) => format = f,
+                    None => {
+                        let _ = writeln!(
+                            stderr,
+                            "error: invalid format `{val}` (expected `pretty` or `json`)"
+                        );
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            arg if arg.starts_with("--format=") => {
+                let val = &arg["--format=".len()..];
+                match parse_format(val) {
+                    Some(f) => format = f,
+                    None => {
+                        let _ = writeln!(
+                            stderr,
+                            "error: invalid format `{val}` (expected `pretty` or `json`)"
+                        );
+                        return 2;
+                    }
+                }
+                i += 1;
+            }
+            arg if arg.starts_with('-') => {
+                let _ = writeln!(stderr, "error: unknown option `{arg}`");
+                return 2;
+            }
+            path => {
+                raw_paths.push(PathBuf::from(path));
+                i += 1;
+            }
+        }
+    }
+
+    if raw_paths.is_empty() {
+        let _ = writeln!(
+            stderr,
+            "error: missing file or directory path\n\nusage: jscheck check [--format pretty|json] <path>..."
+        );
+        return 2;
+    }
+
+    let mut files = Vec::new();
+    for path in &raw_paths {
+        if let Err(err) = collect_target_files(path, &mut files) {
+            let _ = writeln!(stderr, "error: failed to read `{}`: {err}", path.display());
+            return 2;
+        }
+    }
+    files.sort();
+    files.dedup();
+
+    let mut sources: Vec<(String, String, AnalysisResult)> = Vec::with_capacity(files.len());
+    for file in &files {
+        let source = match fs::read_to_string(file) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = writeln!(stderr, "error: failed to read `{}`: {err}", file.display());
+                return 2;
+            }
+        };
+        let filename = file.to_string_lossy().to_string();
+        let result = analyze_source(&source, &filename);
+        sources.push((filename, source, result));
+    }
+
+    render_check_results(&sources, format, stdout, stderr)
+}
+
+fn parse_format(val: &str) -> Option<OutputFormat> {
+    match val {
+        "pretty" => Some(OutputFormat::Pretty),
+        "json" => Some(OutputFormat::Json),
+        _ => None,
+    }
+}
+
+fn collect_target_files(path: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    let meta = fs::metadata(path)?;
+    if meta.is_file() {
+        out.push(path.to_path_buf());
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let mut entries: Vec<PathBuf> = fs::read_dir(path)?
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .collect();
+        entries.sort();
+        for entry in entries {
+            let name = entry.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(name, ".git" | "node_modules" | "target" | "dist" | "build") {
+                continue;
+            }
+            if entry.is_dir() {
+                collect_target_files(&entry, out)?;
+            } else if is_supported_source_file(&entry) {
+                out.push(entry);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_supported_source_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    matches!(ext.as_deref(), Some("js" | "mjs" | "cjs" | "html" | "htm"))
+}
+
+fn render_check_results(
+    results: &[(String, String, AnalysisResult)],
+    format: OutputFormat,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> u8 {
+    let indices: Vec<LineIndex<'_>> = results
+        .iter()
+        .map(|(_, src, _)| LineIndex::new(src))
+        .collect();
+
+    let mut error_count = 0usize;
+    let mut json_entries = Vec::new();
+
+    for ((filename, _, result), index) in results.iter().zip(indices.iter()) {
+        for diag in &result.diagnostics {
+            if diag.severity == Severity::Error {
+                error_count += 1;
+            }
+            match format {
+                OutputFormat::Pretty => write_pretty_diagnostic(stderr, filename, index, diag),
+                OutputFormat::Json => json_entries.push(JsonDiagEntry {
+                    filename,
+                    index,
+                    diag,
+                }),
+            }
+        }
+    }
+
+    match format {
+        OutputFormat::Pretty => {
+            if error_count == 0 {
+                let _ = writeln!(
+                    stdout,
+                    "Checked {} file(s): no errors found.",
+                    results.len()
+                );
+            } else {
+                let _ = writeln!(
+                    stderr,
+                    "Found {error_count} error(s) in {} file(s).",
+                    results.len()
+                );
+            }
+        }
+        OutputFormat::Json => {
+            write_json_diagnostics(stdout, &json_entries);
+        }
+    }
+
+    if error_count > 0 { 1 } else { 0 }
 }
 
 fn run_inspect_file(path: &Path, stdout: &mut impl Write, stderr: &mut impl Write) -> u8 {
@@ -76,10 +267,10 @@ fn render_inspect(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> u8 {
-    let line_starts = compute_line_starts(source);
+    let index = LineIndex::new(source);
 
     for binding in &result.bindings {
-        let (line, col) = offset_to_line_col(&line_starts, binding.span.start as usize);
+        let (line, col) = index.line_col(binding.span.start as usize);
         let _ = writeln!(
             stdout,
             "{filename}:{line}:{col}  {}: {}",
@@ -89,37 +280,13 @@ fn render_inspect(
 
     let mut has_errors = false;
     for diag in &result.diagnostics {
-        let (line, col) = offset_to_line_col(&line_starts, diag.span.start as usize);
-        let level = match diag.severity {
-            Severity::Error => {
-                has_errors = true;
-                "error"
-            }
-            Severity::Warning => "warning",
-        };
-        let _ = writeln!(stderr, "{level}: {filename}:{line}:{col}: {}", diag.message);
+        if diag.severity == Severity::Error {
+            has_errors = true;
+        }
+        write_pretty_diagnostic(stderr, filename, &index, diag);
     }
 
     if has_errors { 1 } else { 0 }
-}
-
-fn compute_line_starts(source: &str) -> Vec<usize> {
-    let mut starts = vec![0];
-    for (idx, byte) in source.bytes().enumerate() {
-        if byte == b'\n' {
-            starts.push(idx + 1);
-        }
-    }
-    starts
-}
-
-fn offset_to_line_col(line_starts: &[usize], offset: usize) -> (usize, usize) {
-    let line_idx = match line_starts.binary_search(&offset) {
-        Ok(i) => i,
-        Err(i) => i.saturating_sub(1),
-    };
-    let line_start = line_starts[line_idx];
-    (line_idx + 1, offset.saturating_sub(line_start) + 1)
 }
 
 #[cfg(test)]
@@ -157,7 +324,7 @@ mod tests {
         assert_eq!(code, 1);
 
         let stderr = String::from_utf8(err).unwrap();
-        assert!(stderr.contains("error: bad.js:1:"));
+        assert!(stderr.contains("--> bad.js:1:"));
     }
 
     #[test]
@@ -171,6 +338,15 @@ mod tests {
         let mut err2 = Vec::new();
         let args2 = vec!["inspect".to_string(), "does_not_exist_12345.js".to_string()];
         assert_eq!(run_cli(&args2, &mut out2, &mut err2), 2);
+
+        let mut out3 = Vec::new();
+        let mut err3 = Vec::new();
+        let args3 = vec![
+            "check".to_string(),
+            "--format".to_string(),
+            "xml".to_string(),
+        ];
+        assert_eq!(run_cli(&args3, &mut out3, &mut err3), 2);
     }
 
     #[test]
@@ -186,5 +362,61 @@ mod tests {
 
         let stdout = String::from_utf8(out).unwrap();
         assert_eq!(stdout, "index.html:5:11  msg: string\n");
+    }
+
+    #[test]
+    fn check_pretty_renders_primary_and_secondary_provenance_labels() {
+        let src = "function getPort() {\n  return 8080;\n}\nconst port = getPort();\nport();\n";
+        let res = analyze_source(src, "port.js");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        let code = render_check_results(
+            &[("port.js".to_string(), src.to_string(), res)],
+            OutputFormat::Pretty,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(stderr.contains("error: cannot call value of type `number`"));
+        assert!(stderr.contains("--> port.js:5:1"));
+        assert!(stderr.contains("port();"));
+        assert!(stderr.contains("= note: port.js:2:"));
+        assert!(stderr.contains("value of type `number` originated here"));
+    }
+
+    #[test]
+    fn check_json_emits_structured_diagnostics_and_clean_exit_codes() {
+        let clean_src = "function wrap(x) { return [x]; }\nconst a = wrap('hi');\n";
+        let clean_res = analyze_source(clean_src, "ok.js");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = render_check_results(
+            &[("ok.js".to_string(), clean_src.to_string(), clean_res)],
+            OutputFormat::Json,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0);
+        assert_eq!(String::from_utf8(out).unwrap().trim(), "[\n]");
+
+        let bad_html = "<!doctype html>\n<script>\nconst n = 1;\nn();\n</script>\n";
+        let bad_res = analyze_source(bad_html, "page.html");
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        let code2 = render_check_results(
+            &[("page.html".to_string(), bad_html.to_string(), bad_res)],
+            OutputFormat::Json,
+            &mut out2,
+            &mut err2,
+        );
+        assert_eq!(code2, 1);
+        let json = String::from_utf8(out2).unwrap();
+        assert!(json.contains("\"file\":\"page.html\""));
+        assert!(json.contains("\"severity\":\"error\""));
+        assert!(json.contains("\"line\":4"));
+        assert!(json.contains("cannot call value of type `number`"));
     }
 }

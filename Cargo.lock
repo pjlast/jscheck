@@ -200,6 +200,7 @@ name = "jscheck-cli"
 version = "0.1.0"
 dependencies = [
  "jscheck-infer",
+ "jscheck-types",
 ]
 
 [[package]]

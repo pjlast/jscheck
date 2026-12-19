@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 jscheck-infer = { path = "../jscheck-infer" }
+jscheck-types = { path = "../jscheck-types" }
 
 [lints]
 workspace = true
