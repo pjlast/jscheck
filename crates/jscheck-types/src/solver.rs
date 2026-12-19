@@ -80,7 +80,12 @@ pub enum GuardKind {
     NonNullish,
     NotNull,
     NotUndefined,
-    Typeof { tag: String, positive: bool },
+    Typeof {
+        tag: String,
+        positive: bool,
+    },
+    /// Duck-typing property truthiness check (`if (x && x.isStackTrace)`).
+    HasTruthyProp(String),
 }
 
 /// A deferred type-level constraint attached to type variables that fires lazily
@@ -907,6 +912,32 @@ impl Solver {
                 );
                 if *positive { matches } else { !matches }
             }
+            GuardKind::HasTruthyProp(prop) => match data {
+                TypeData::Object { fields, open, .. } => *open || fields.contains_key(prop),
+                TypeData::Array(_) => matches!(
+                    prop.as_str(),
+                    "length"
+                        | "push"
+                        | "pop"
+                        | "shift"
+                        | "unshift"
+                        | "map"
+                        | "filter"
+                        | "find"
+                        | "forEach"
+                        | "some"
+                        | "every"
+                        | "includes"
+                        | "indexOf"
+                        | "join"
+                        | "slice"
+                        | "concat"
+                ),
+                TypeData::Prim(prim) => self.has_builtin_prim_member(*prim, prop),
+                TypeData::LiteralStr(_) => self.has_builtin_prim_member(Prim::String, prop),
+                TypeData::Dynamic | TypeData::Unknown | TypeData::Error => true,
+                _ => false,
+            },
         }
     }
 
@@ -1284,7 +1315,7 @@ impl Solver {
                 for (name, rhs_ty) in fields {
                     if let Some(member_ty) = self.builtin_prim_member(prim, &name) {
                         self.constrain(member_ty, rhs_ty, span);
-                    } else {
+                    } else if matches!(prim, crate::Prim::Null | crate::Prim::Undefined) {
                         self.conflicts.push(TypeConflict {
                             lhs,
                             rhs,
@@ -1292,6 +1323,13 @@ impl Solver {
                             origin_span,
                             reason: ConflictReason::InvalidPropertyAccess { property: name },
                         });
+                    } else {
+                        // In JavaScript, reading a missing property on a non-nullish primitive
+                        // evaluates to `undefined` without throwing. Flowing `undefined` catches
+                        // real downstream crashes (e.g. calling `(123).toUpperCase()`) while keeping
+                        // idiomatic duck-typing (`if (x && x.isStackTrace)`) free of false positives.
+                        let undef = self.arena.undefined();
+                        self.constrain_with_origin(undef, rhs_ty, span, origin_span);
                     }
                 }
             }
@@ -1301,13 +1339,8 @@ impl Solver {
                     if let Some(member_ty) = self.builtin_prim_member(crate::Prim::String, &name) {
                         self.constrain(member_ty, rhs_ty, span);
                     } else {
-                        self.conflicts.push(TypeConflict {
-                            lhs,
-                            rhs,
-                            span,
-                            origin_span,
-                            reason: ConflictReason::InvalidPropertyAccess { property: name },
-                        });
+                        let undef = self.arena.undefined();
+                        self.constrain_with_origin(undef, rhs_ty, span, origin_span);
                     }
                 }
             }

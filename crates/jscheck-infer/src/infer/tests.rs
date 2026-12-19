@@ -832,7 +832,7 @@ const joined = ["x", "y"].join(",");
 "#,
     );
 
-    // Calling `greet({ name: 123 })` still catches missing `toUpperCase` on `number`!
+    // Calling `greet({ name: 123 })` still catches calling missing `toUpperCase` (`undefined`)!
     let res = crate::analyze_source(
         r#"
 function greet(user) {
@@ -843,11 +843,10 @@ greet({ name: 123 });
         "bad_greet.js",
     );
     assert!(
-        res.type_conflicts.iter().any(|c| matches!(
-            &c.reason,
-            jscheck_types::ConflictReason::InvalidPropertyAccess { property } if property == "toUpperCase"
-        )),
-        "expected InvalidPropertyAccess for `toUpperCase` on number, got: {:?}",
+        res.type_conflicts
+            .iter()
+            .any(|c| matches!(&c.reason, jscheck_types::ConflictReason::NotCallable)),
+        "expected NotCallable when calling missing `toUpperCase` (undefined) on number, got: {:?}",
         res.type_conflicts
     );
 }
@@ -913,7 +912,7 @@ function greet(user) {
   return user.name.toUpperCase();
 }
 greet({ name: 123 });
-// @error: property `toUpperCase` does not exist on `number`
+// @error: cannot call value of type `undefined`
 
 const counter = {
   value: 0,
@@ -955,6 +954,18 @@ function readDyn(obj, key) {
 }
 const d = readDyn({}, "any");
 const deep = d.anything.nested();
+// @no-error
+
+// Idiomatic JS duck-typing on primitives (`if (x && x.isStackTrace)` from Three.js `warn`)
+// MUST produce ZERO errors because reading a missing property on a string evaluates to `undefined`.
+function logMessage(arg) {
+  if (arg && arg.isStackTrace) {
+    return arg.getError("msg");
+  }
+  return String(arg);
+}
+logMessage("hello");
+logMessage(42);
 // @no-error
 "#,
     );

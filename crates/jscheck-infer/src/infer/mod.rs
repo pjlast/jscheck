@@ -561,6 +561,11 @@ fn conflicts_to_diagnostics(
     let mut diagnostics = Vec::new();
 
     for conflict in conflicts {
+        // Never attribute a zero-span conflict originating inside a grafted cross-file summary
+        // to line 1:1 of the importing file.
+        if conflict.span == Span::default() {
+            continue;
+        }
         let lhs_str = format_type(arena, conflict.lhs);
         let message = match &conflict.reason {
             ConflictReason::NotCallable => format!("cannot call value of type `{lhs_str}`"),

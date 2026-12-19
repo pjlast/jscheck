@@ -4,7 +4,7 @@
 //! truthiness (`if (x)` / `if (!x)`), compound `&&`/`||` guards (via De Morgan's law),
 //! `"prop" in obj`, and `Array.isArray(x)`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use jscheck_types::{ClassId, GuardKind, Prim, Solver, Span, TypeData, TypeId};
 use oxc_ast::ast::{BinaryOperator, Expression, LogicalOperator, UnaryOperator};
@@ -111,6 +111,15 @@ fn extract_facts_into(
                 out.push(NarrowFact::Truthy {
                     sym,
                     positive: truthy,
+                });
+            }
+        }
+        Expression::StaticMemberExpression(member) if truthy => {
+            if let Some(sym) = ident_symbol(&member.object, scoping) {
+                out.push(NarrowFact::HasProp {
+                    sym,
+                    prop: member.property.name.as_str().to_string(),
+                    positive: true,
                 });
             }
         }
@@ -475,9 +484,14 @@ fn narrow_unconstrained(
             positive: true,
             ..
         } => {
-            let mut fields = BTreeMap::new();
-            fields.insert(prop.clone(), solver.arena.unknown());
-            solver.arena.object(fields, true)
+            let (_, filtered) = solver.arena.fresh_var(level, span);
+            solver.add_deferred_guard_filter(
+                orig,
+                GuardKind::HasTruthyProp(prop.clone()),
+                filtered,
+                span,
+            );
+            filtered
         }
         _ => orig,
     }
