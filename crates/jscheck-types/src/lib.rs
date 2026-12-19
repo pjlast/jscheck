@@ -7,9 +7,11 @@
 //! See `docs/REFERENCES.md`.
 
 mod arena;
+mod pretty;
 mod solver;
 
 pub use arena::{Prim, TypeArena, TypeData, TypeScheme, VarState};
+pub use pretty::{format_type, format_type_with_polarity};
 pub use solver::{ConflictReason, Polarity, Solver, TypeConflict};
 
 /// Source span (byte offsets into a source file), decoupled from parser lifetimes.
