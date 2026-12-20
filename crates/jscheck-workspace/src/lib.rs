@@ -11,12 +11,13 @@ use std::path::{Component, Path, PathBuf};
 
 use jscheck_infer::html::{ScriptEntry, ScriptKind, extract_html_scripts, is_html_filename};
 use jscheck_infer::{
-    AnalysisResult, AnalyzeOptions, DocumentSymbolInfo, ExportedSymbolInfo, InlayHintInfo,
-    ModuleSummary, OutlineKind, analyze_dts_with_imports, analyze_html_with_ambient,
-    analyze_module_with_ambient, extract_document_symbols, extract_inlay_hints,
-    extract_js_specifiers, extract_module_exports, extract_param_names_at_decl,
-    find_enclosing_call, is_dts_filename, plan_generate_jsdoc_edit, plan_import_edit,
-    plan_organize_imports_edit, split_function_signature,
+    AnalysisResult, AnalyzeOptions, DocumentSymbolInfo, ExportedSymbolInfo, FoldingRangeInfo,
+    InlayHintInfo, ModuleSummary, OutlineKind, SemanticTokenInfo, analyze_dts_with_imports,
+    analyze_html_with_ambient, analyze_module_with_ambient, extract_document_symbols,
+    extract_folding_ranges, extract_inlay_hints, extract_js_specifiers, extract_module_exports,
+    extract_param_names_at_decl, extract_semantic_tokens, find_enclosing_call, is_dts_filename,
+    plan_generate_jsdoc_edit, plan_import_edit, plan_organize_imports_edit,
+    split_function_signature,
 };
 use jscheck_types::{MemberKind, Span, TypeMember};
 use oxc_resolver::{ResolveOptions, Resolver};
@@ -311,9 +312,11 @@ impl Workspace {
             .collect();
         let mut unresolved_names = BTreeSet::new();
         for gref in &res.global_references {
-            if spans_overlap(gref.span, range_start, range_end)
-                && !known_globals.contains(gref.name.as_str())
-            {
+            let is_known = known_globals.contains(gref.name.as_str())
+                || res
+                    .type_at_offset(gref.span.start)
+                    .is_some_and(|(t, _)| t != "unknown" && t != "error");
+            if spans_overlap(gref.span, range_start, range_end) && !is_known {
                 unresolved_names.insert(gref.name.clone());
             }
         }
@@ -743,6 +746,36 @@ impl Workspace {
         }
 
         Vec::new()
+    }
+
+    /// Extract multi-line folding ranges (`textDocument/foldingRange`) for JS, `.d.ts`, or HTML.
+    pub fn folding_ranges(&self, path: impl AsRef<Path>) -> Vec<FoldingRangeInfo> {
+        let norm = normalize_path(path.as_ref(), Some(&self.root));
+        let Ok(source) = self.read_file_content(&norm) else {
+            return Vec::new();
+        };
+        let filename = norm
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file.js");
+        extract_folding_ranges(&source, filename)
+    }
+
+    /// Extract sorted, non-overlapping semantic tokens (`textDocument/semanticTokens/full`).
+    pub fn semantic_tokens(&mut self, path: impl AsRef<Path>) -> Vec<SemanticTokenInfo> {
+        let norm = normalize_path(path.as_ref(), Some(&self.root));
+        let Ok(source) = self.read_file_content(&norm) else {
+            return Vec::new();
+        };
+        let filename = norm
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file.js")
+            .to_string();
+        let Ok(res) = self.analyze_file_ref(&norm) else {
+            return Vec::new();
+        };
+        extract_semantic_tokens(&source, &filename, res)
     }
 
     /// Extract non-noisy inferred type inlay hints within `[range_start, range_end]`.

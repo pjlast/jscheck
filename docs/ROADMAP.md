@@ -105,7 +105,8 @@ Goal: Deliver a snappy, modern JS IDE experience directly from the same binary.
 - [x] Support `textDocument/didOpen`, `didChange`, `didSave`, `didClose` with live diagnostic publishing.
 - [x] Implement `textDocument/hover` showing simplified inferred types and function signatures.
 - [x] Implement `textDocument/definition` and `textDocument/references` using `oxc_semantic` + workspace symbols.
-- [x] Implement `textDocument/completion` using inferred structural shapes (including inferred upper bounds on uncalled function parameters!).
+- [x] Implement `textDocument/completion` using inferred structural shapes (including inferred upper bounds on uncalled function parameters!) plus workspace auto-import completions (`additionalTextEdits`) for JS and HTML `<script type="module">`.
+- [x] Full `gopls`-grade LSP quality-of-life suite: `documentSymbol`, `workspace/symbol`, non-noisy inferred type `inlayHint`, mid-typing `signatureHelp`, read/write `documentHighlight`, safe cross-file `prepareRename` & `rename`, smart `codeAction` (auto-import, optional chaining `?.`, generate JSDoc with inferred types, remove unused imports, `source.organizeImports`), `foldingRange`, and `semanticTokens/full`.
 - [x] Benchmark latency on medium-to-large JS repositories; introduce `salsa` memoization if profiling shows cross-file invalidation bottlenecks. *(Completed in [`docs/BENCHMARKS.md`](./BENCHMARKS.md): profiled on 500-file synthetic + Three.js `src/` & `examples/`, optimized dot-completion 84x and go-to-definition 266x, and deferred `salsa` in favor of our Flow-style summary fingerprint cache.)*
 
 ---

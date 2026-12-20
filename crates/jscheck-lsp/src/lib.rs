@@ -12,7 +12,8 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 
 use jscheck_infer::{
-    Diagnostic as CoreDiagnostic, DocumentSymbolInfo, InlayHintKindInfo, OutlineKind, Severity,
+    Diagnostic as CoreDiagnostic, DocumentSymbolInfo, FoldingRangeKindInfo, InlayHintKindInfo,
+    OutlineKind, Severity,
 };
 use jscheck_workspace::{CodeActionKindInfo, CompletionKind, HighlightKind, Workspace};
 use lsp_server::{Connection, ExtractError, Message, Notification, Request, Response};
@@ -21,22 +22,27 @@ use lsp_types::notification::{
     Notification as LspNotification, PublishDiagnostics,
 };
 use lsp_types::request::{
-    CodeActionRequest, Completion, DocumentHighlightRequest, DocumentSymbolRequest, GotoDefinition,
-    HoverRequest, InlayHintRequest, PrepareRenameRequest, References, Rename,
-    Request as LspRequest, SignatureHelpRequest, WorkspaceSymbolRequest,
+    CodeActionRequest, Completion, DocumentHighlightRequest, DocumentSymbolRequest,
+    FoldingRangeRequest, GotoDefinition, HoverRequest, InlayHintRequest, PrepareRenameRequest,
+    References, Rename, Request as LspRequest, SemanticTokensFullRequest, SignatureHelpRequest,
+    WorkspaceSymbolRequest,
 };
 use lsp_types::{
     CodeAction, CodeActionKind, CodeActionOptions, CodeActionOrCommand,
     CodeActionProviderCapability, CodeActionResponse, CompletionItem, CompletionItemKind,
     CompletionOptions, CompletionResponse, Diagnostic, DiagnosticRelatedInformation,
     DiagnosticSeverity, DocumentHighlight, DocumentHighlightKind, DocumentSymbol,
-    DocumentSymbolResponse, Documentation, GotoDefinitionResponse, Hover, HoverContents,
+    DocumentSymbolResponse, Documentation, FoldingRange, FoldingRangeKind,
+    FoldingRangeProviderCapability, GotoDefinitionResponse, Hover, HoverContents,
     HoverProviderCapability, InitializeParams, InlayHint, InlayHintKind, InlayHintLabel, Location,
     MarkupContent, MarkupKind, OneOf, ParameterInformation, ParameterLabel, PrepareRenameResponse,
-    PublishDiagnosticsParams, RenameOptions, SaveOptions, ServerCapabilities, ServerInfo,
-    SignatureHelp, SignatureHelpOptions, SignatureInformation, SymbolInformation, SymbolKind,
-    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
-    TextDocumentSyncSaveOptions, TextEdit, Uri, WorkspaceEdit, WorkspaceSymbolResponse,
+    PublishDiagnosticsParams, RenameOptions, SaveOptions, SemanticToken, SemanticTokenModifier,
+    SemanticTokenType, SemanticTokens, SemanticTokensFullOptions, SemanticTokensLegend,
+    SemanticTokensOptions, SemanticTokensResult, SemanticTokensServerCapabilities,
+    ServerCapabilities, ServerInfo, SignatureHelp, SignatureHelpOptions, SignatureInformation,
+    SymbolInformation, SymbolKind, TextDocumentSyncCapability, TextDocumentSyncKind,
+    TextDocumentSyncOptions, TextDocumentSyncSaveOptions, TextEdit, Uri, WorkspaceEdit,
+    WorkspaceSymbolResponse,
 };
 
 use crate::position::{LineMap, apply_content_change, path_to_uri, uri_to_path};
@@ -91,6 +97,31 @@ fn build_server_capabilities() -> ServerCapabilities {
         workspace_symbol_provider: Some(OneOf::Left(true)),
         inlay_hint_provider: Some(OneOf::Left(true)),
         document_highlight_provider: Some(OneOf::Left(true)),
+        folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
+        semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
+            SemanticTokensOptions {
+                legend: SemanticTokensLegend {
+                    token_types: vec![
+                        SemanticTokenType::NAMESPACE,
+                        SemanticTokenType::CLASS,
+                        SemanticTokenType::INTERFACE,
+                        SemanticTokenType::PARAMETER,
+                        SemanticTokenType::VARIABLE,
+                        SemanticTokenType::PROPERTY,
+                        SemanticTokenType::FUNCTION,
+                        SemanticTokenType::METHOD,
+                    ],
+                    token_modifiers: vec![
+                        SemanticTokenModifier::DECLARATION,
+                        SemanticTokenModifier::READONLY,
+                        SemanticTokenModifier::DEFAULT_LIBRARY,
+                    ],
+                },
+                full: Some(SemanticTokensFullOptions::Bool(true)),
+                range: None,
+                work_done_progress_options: Default::default(),
+            },
+        )),
         rename_provider: Some(OneOf::Right(RenameOptions {
             prepare_provider: Some(true),
             work_done_progress_options: Default::default(),
@@ -474,6 +505,36 @@ impl LspServer {
                     lsp_server::RequestId::from(0),
                     lsp_server::ErrorCode::InvalidParams as i32,
                     "invalid codeAction params".to_string(),
+                );
+            }
+        };
+
+        let req = match cast_request::<FoldingRangeRequest>(req) {
+            Ok((id, params)) => {
+                let result = self.on_folding_range(&params.text_document.uri);
+                return Response::new_ok(id, result);
+            }
+            Err(ExtractError::MethodMismatch(r)) => r,
+            Err(ExtractError::JsonError { .. }) => {
+                return Response::new_err(
+                    lsp_server::RequestId::from(0),
+                    lsp_server::ErrorCode::InvalidParams as i32,
+                    "invalid foldingRange params".to_string(),
+                );
+            }
+        };
+
+        let req = match cast_request::<SemanticTokensFullRequest>(req) {
+            Ok((id, params)) => {
+                let result = self.on_semantic_tokens_full(&params.text_document.uri);
+                return Response::new_ok(id, result);
+            }
+            Err(ExtractError::MethodMismatch(r)) => r,
+            Err(ExtractError::JsonError { .. }) => {
+                return Response::new_err(
+                    lsp_server::RequestId::from(0),
+                    lsp_server::ErrorCode::InvalidParams as i32,
+                    "invalid semanticTokens params".to_string(),
                 );
             }
         };
@@ -872,6 +933,73 @@ impl LspServer {
         Some(out)
     }
 
+    fn on_folding_range(&self, uri: &Uri) -> Option<Vec<FoldingRange>> {
+        let path = uri_to_path(uri)?;
+        let source = self.workspace.read_file_content(&path).ok()?;
+        let map = LineMap::new(&source);
+        let ranges = self.workspace.folding_ranges(&path);
+        let mut out = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            let start = map.offset_to_position(r.start_offset);
+            let end = map.offset_to_position(r.end_offset);
+            if end.line <= start.line {
+                continue;
+            }
+            out.push(FoldingRange {
+                start_line: start.line,
+                start_character: Some(start.character),
+                end_line: end.line,
+                end_character: Some(end.character),
+                kind: Some(match r.kind {
+                    FoldingRangeKindInfo::Comment => FoldingRangeKind::Comment,
+                    FoldingRangeKindInfo::Imports => FoldingRangeKind::Imports,
+                    FoldingRangeKindInfo::Region => FoldingRangeKind::Region,
+                }),
+                collapsed_text: None,
+            });
+        }
+        Some(out)
+    }
+
+    fn on_semantic_tokens_full(&mut self, uri: &Uri) -> Option<SemanticTokensResult> {
+        let path = uri_to_path(uri)?;
+        let source = self.workspace.read_file_content(&path).ok()?;
+        let map = LineMap::new(&source);
+        let tokens = self.workspace.semantic_tokens(&path);
+        let mut data = Vec::with_capacity(tokens.len());
+        let mut prev_line = 0u32;
+        let mut prev_col = 0u32;
+        for tok in tokens {
+            let range = map.span_to_range(tok.span);
+            if range.start.line != range.end.line {
+                continue;
+            }
+            let len = range.end.character.saturating_sub(range.start.character);
+            if len == 0 {
+                continue;
+            }
+            let delta_line = range.start.line.saturating_sub(prev_line);
+            let delta_start = if delta_line == 0 {
+                range.start.character.saturating_sub(prev_col)
+            } else {
+                range.start.character
+            };
+            data.push(SemanticToken {
+                delta_line,
+                delta_start,
+                length: len,
+                token_type: tok.kind as u32,
+                token_modifiers_bitset: tok.modifiers,
+            });
+            prev_line = range.start.line;
+            prev_col = range.start.character;
+        }
+        Some(SemanticTokensResult::Tokens(SemanticTokens {
+            result_id: None,
+            data,
+        }))
+    }
+
     fn publish_diagnostics_for(
         &mut self,
         connection: &Connection,
@@ -1242,6 +1370,283 @@ mod tests {
 
         // 9. Clean LSP shutdown + exit
         let _ = send_req::<Shutdown>(&client_conn, 6, ());
+        send_notif::<lsp_types::notification::Exit>(&client_conn, ());
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn end_to_end_lsp_session_serves_gopls_quality_of_life_providers() {
+        let (server_conn, client_conn) = Connection::memory();
+        let server_thread = thread::spawn(move || {
+            run_connection(&server_conn).expect("LSP server exited with error");
+        });
+
+        let root_uri = Uri::from_str("file:///qol-workspace").unwrap();
+        let init_res = send_req::<Initialize>(
+            &client_conn,
+            1,
+            InitializeParams {
+                workspace_folders: Some(vec![WorkspaceFolder {
+                    uri: root_uri,
+                    name: "qol-workspace".to_string(),
+                }]),
+                ..InitializeParams::default()
+            },
+        );
+        assert_eq!(init_res["capabilities"]["documentSymbolProvider"], true);
+        assert_eq!(init_res["capabilities"]["workspaceSymbolProvider"], true);
+        assert_eq!(init_res["capabilities"]["inlayHintProvider"], true);
+        assert_eq!(init_res["capabilities"]["documentHighlightProvider"], true);
+        assert_eq!(init_res["capabilities"]["foldingRangeProvider"], true);
+        assert!(init_res["capabilities"]["codeActionProvider"].is_object());
+        assert!(init_res["capabilities"]["semanticTokensProvider"].is_object());
+        send_notif::<Initialized>(&client_conn, InitializedParams {});
+
+        // Open `math.js`
+        let math_uri = Uri::from_str("file:///qol-workspace/math.js").unwrap();
+        let math_src = "/** Adds two numbers. */\nexport function add(a, b) {\n  return a + b;\n}\nexport function unusedFn() {\n  return 0;\n}\n";
+        send_notif::<DidOpenTextDocument>(
+            &client_conn,
+            DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: math_uri.clone(),
+                    language_id: "javascript".to_string(),
+                    version: 1,
+                    text: math_src.to_string(),
+                },
+            },
+        );
+        let _ = recv_diagnostics(&client_conn);
+
+        // Open `app.js`
+        let app_uri = Uri::from_str("file:///qol-workspace/app.js").unwrap();
+        let app_src = "import { unusedFn, add } from \"./math.js\";\nlet total = add(1, 2);\ntotal = add(total, 3);\nconst empty = null;\nconst oops = empty.prop;\nfunction makeLabel(x) {\n  return \"v=\" + x;\n}\n";
+        send_notif::<DidOpenTextDocument>(
+            &client_conn,
+            DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri: app_uri.clone(),
+                    language_id: "javascript".to_string(),
+                    version: 1,
+                    text: app_src.to_string(),
+                },
+            },
+        );
+        let _ = recv_diagnostics(&client_conn);
+
+        // 1. documentSymbol
+        let doc_syms_val = send_req::<DocumentSymbolRequest>(
+            &client_conn,
+            2,
+            lsp_types::DocumentSymbolParams {
+                text_document: TextDocumentIdentifier {
+                    uri: app_uri.clone(),
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            },
+        );
+        let DocumentSymbolResponse::Nested(doc_syms) =
+            serde_json::from_value(doc_syms_val).unwrap()
+        else {
+            panic!("expected nested document symbols");
+        };
+        assert!(doc_syms.iter().any(|s| s.name == "makeLabel"));
+
+        // 2. workspace/symbol
+        let ws_syms_val = send_req::<WorkspaceSymbolRequest>(
+            &client_conn,
+            3,
+            lsp_types::WorkspaceSymbolParams {
+                query: "makeL".to_string(),
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            },
+        );
+        let WorkspaceSymbolResponse::Flat(ws_syms) = serde_json::from_value(ws_syms_val).unwrap()
+        else {
+            panic!("expected flat workspace symbols");
+        };
+        assert!(ws_syms.iter().any(|s| s.name == "makeLabel"));
+
+        // 3. inlayHint
+        let hints_val = send_req::<InlayHintRequest>(
+            &client_conn,
+            4,
+            lsp_types::InlayHintParams {
+                text_document: TextDocumentIdentifier {
+                    uri: app_uri.clone(),
+                },
+                range: lsp_types::Range::new(Position::new(0, 0), Position::new(8, 0)),
+                work_done_progress_params: Default::default(),
+            },
+        );
+        let hints: Vec<InlayHint> = serde_json::from_value(hints_val).unwrap();
+        assert!(
+            hints
+                .iter()
+                .any(|h| matches!(&h.label, InlayHintLabel::String(s) if s == ": number")),
+            "expected `: number` inlay hint on `total`, got: {hints:?}"
+        );
+
+        // 4. signatureHelp inside `add(total, 3)` at col 19 (2nd arg)
+        let sig_val = send_req::<SignatureHelpRequest>(
+            &client_conn,
+            5,
+            lsp_types::SignatureHelpParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier {
+                        uri: app_uri.clone(),
+                    },
+                    position: Position::new(2, 19),
+                },
+                context: None,
+                work_done_progress_params: Default::default(),
+            },
+        );
+        let sig: SignatureHelp = serde_json::from_value(sig_val).unwrap();
+        assert_eq!(sig.active_parameter, Some(1));
+        assert!(sig.signatures[0].label.contains("a:"));
+
+        // 5. documentHighlight on `total` (read + write)
+        let hl_val = send_req::<DocumentHighlightRequest>(
+            &client_conn,
+            6,
+            lsp_types::DocumentHighlightParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier {
+                        uri: app_uri.clone(),
+                    },
+                    position: Position::new(1, 5),
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            },
+        );
+        let highlights: Vec<DocumentHighlight> = serde_json::from_value(hl_val).unwrap();
+        assert_eq!(highlights.len(), 3);
+        assert!(
+            highlights
+                .iter()
+                .any(|h| h.kind == Some(DocumentHighlightKind::WRITE))
+        );
+        assert!(
+            highlights
+                .iter()
+                .any(|h| h.kind == Some(DocumentHighlightKind::READ))
+        );
+
+        // 6. prepareRename & cross-file rename on `add`
+        let prep_val = send_req::<PrepareRenameRequest>(
+            &client_conn,
+            7,
+            TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier {
+                    uri: app_uri.clone(),
+                },
+                position: Position::new(1, 13),
+            },
+        );
+        let PrepareRenameResponse::RangeWithPlaceholder { placeholder, .. } =
+            serde_json::from_value(prep_val).unwrap()
+        else {
+            panic!("expected RangeWithPlaceholder");
+        };
+        assert_eq!(placeholder, "add");
+
+        let ren_val = send_req::<Rename>(
+            &client_conn,
+            8,
+            lsp_types::RenameParams {
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier {
+                        uri: app_uri.clone(),
+                    },
+                    position: Position::new(1, 13),
+                },
+                new_name: "sum".to_string(),
+                work_done_progress_params: Default::default(),
+            },
+        );
+        let edit: WorkspaceEdit = serde_json::from_value(ren_val).unwrap();
+        #[allow(clippy::mutable_key_type)]
+        let changes = edit.changes.expect("expected workspace changes");
+        assert!(changes.contains_key(&math_uri));
+        assert!(changes.contains_key(&app_uri));
+
+        // 7. codeAction: optional chaining `?.` on line 4 (`empty.prop`) + organize imports
+        let ca_val = send_req::<CodeActionRequest>(
+            &client_conn,
+            9,
+            lsp_types::CodeActionParams {
+                text_document: TextDocumentIdentifier {
+                    uri: app_uri.clone(),
+                },
+                range: lsp_types::Range::new(Position::new(4, 13), Position::new(4, 23)),
+                context: lsp_types::CodeActionContext {
+                    diagnostics: Vec::new(),
+                    only: None,
+                    trigger_kind: None,
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            },
+        );
+        let actions: CodeActionResponse = serde_json::from_value(ca_val).unwrap();
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                CodeActionOrCommand::CodeAction(ca) if ca.title.contains("optional chaining")
+            )),
+            "expected optional chaining code action, got: {actions:?}"
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                CodeActionOrCommand::CodeAction(ca)
+                    if ca.kind == Some(CodeActionKind::SOURCE_ORGANIZE_IMPORTS)
+            )),
+            "expected organizeImports code action, got: {actions:?}"
+        );
+
+        // 8. foldingRange
+        let fold_val = send_req::<FoldingRangeRequest>(
+            &client_conn,
+            10,
+            lsp_types::FoldingRangeParams {
+                text_document: TextDocumentIdentifier {
+                    uri: app_uri.clone(),
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            },
+        );
+        let folds: Vec<FoldingRange> = serde_json::from_value(fold_val).unwrap();
+        assert!(!folds.is_empty(), "expected folding ranges for app.js");
+
+        // 9. semanticTokens/full
+        let sem_val = send_req::<SemanticTokensFullRequest>(
+            &client_conn,
+            11,
+            lsp_types::SemanticTokensParams {
+                text_document: TextDocumentIdentifier {
+                    uri: app_uri.clone(),
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            },
+        );
+        let SemanticTokensResult::Tokens(sem_tokens) = serde_json::from_value(sem_val).unwrap()
+        else {
+            panic!("expected full semantic tokens");
+        };
+        assert!(
+            !sem_tokens.data.is_empty(),
+            "expected non-empty semantic tokens for app.js"
+        );
+
+        // Clean shutdown
+        let _ = send_req::<Shutdown>(&client_conn, 12, ());
         send_notif::<lsp_types::notification::Exit>(&client_conn, ());
         server_thread.join().unwrap();
     }

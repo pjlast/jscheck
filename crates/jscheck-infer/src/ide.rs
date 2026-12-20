@@ -16,10 +16,10 @@ use oxc_ast::ast::{
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
-use crate::BindingInfo;
 use crate::frontend::source_type_for_filename;
 use crate::html::{ScriptEntry, ScriptKind, extract_html_scripts, is_html_filename};
 use crate::jsdoc::JsdocIndex;
+use crate::{AnalysisResult, BindingInfo};
 
 /// Category of an outline / workspace symbol.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
@@ -1790,5 +1790,1242 @@ function greet(user) {
                 .expect("sig split");
         assert_eq!(params, vec!["{ a: number, b: string }", "number"]);
         assert_eq!(ret, "string[]");
+    }
+
+    #[test]
+    fn extracts_folding_ranges_and_semantic_tokens_for_js_and_html() {
+        let js = r#"import { a } from "./a.js";
+import { b } from "./b.js";
+
+/* Multi-line
+ * comment block
+ */
+class Counter {
+  inc(step) {
+    const next = step + 1;
+    return Math.max(next, 0);
+  }
+}
+"#;
+        let folds = extract_folding_ranges(js, "app.js");
+        assert!(
+            folds
+                .iter()
+                .any(|f| f.kind == FoldingRangeKindInfo::Imports),
+            "expected Imports fold, got: {folds:?}"
+        );
+        assert!(
+            folds
+                .iter()
+                .any(|f| f.kind == FoldingRangeKindInfo::Comment),
+            "expected Comment fold, got: {folds:?}"
+        );
+        assert!(
+            folds.iter().any(|f| f.kind == FoldingRangeKindInfo::Region),
+            "expected Region fold, got: {folds:?}"
+        );
+
+        let res = analyze_source(js, "app.js");
+        let tokens = extract_semantic_tokens(js, "app.js", &res);
+        assert!(
+            tokens.iter().any(|t| {
+                &js[t.span.start as usize..t.span.end as usize] == "Counter"
+                    && t.kind == SemanticTokenKind::Class
+                    && (t.modifiers & semantic_modifiers::DECLARATION) != 0
+            }),
+            "expected Class declaration token for Counter, got: {tokens:?}"
+        );
+        assert!(
+            tokens.iter().any(|t| {
+                &js[t.span.start as usize..t.span.end as usize] == "step"
+                    && t.kind == SemanticTokenKind::Parameter
+            }),
+            "expected Parameter token for step"
+        );
+        assert!(
+            tokens.iter().any(|t| {
+                &js[t.span.start as usize..t.span.end as usize] == "Math"
+                    && (t.modifiers & semantic_modifiers::DEFAULT_LIBRARY) != 0
+            }),
+            "expected DEFAULT_LIBRARY token for Math"
+        );
+        assert!(
+            tokens.iter().any(|t| {
+                &js[t.span.start as usize..t.span.end as usize] == "max"
+                    && t.kind == SemanticTokenKind::Method
+            }),
+            "expected Method token for Math.max"
+        );
+        // Tokens must be strictly sorted and non-overlapping.
+        for pair in tokens.windows(2) {
+            assert!(
+                pair[0].span.end <= pair[1].span.start,
+                "overlapping semantic tokens: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+}
+
+/// Category of a folding range (`textDocument/foldingRange`).
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
+pub enum FoldingRangeKindInfo {
+    Comment,
+    Imports,
+    Region,
+}
+
+/// A multi-line foldable byte range in the host document.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
+pub struct FoldingRangeInfo {
+    pub start_offset: u32,
+    pub end_offset: u32,
+    pub kind: FoldingRangeKindInfo,
+}
+
+/// Extract multi-line folding ranges for imports, comments, functions, classes, blocks, objects,
+/// arrays, and HTML `<script>` blocks.
+pub fn extract_folding_ranges(source: &str, filename: &str) -> Vec<FoldingRangeInfo> {
+    let mut out = Vec::new();
+    if is_html_filename(filename) {
+        let extracted = extract_html_scripts(source);
+        for entry in extracted.entries {
+            if let ScriptEntry::Inline(script) = entry {
+                if script.content.contains('\n') {
+                    out.push(FoldingRangeInfo {
+                        start_offset: script.base_offset,
+                        end_offset: script.base_offset + script.content.len() as u32,
+                        kind: FoldingRangeKindInfo::Region,
+                    });
+                }
+                let st = match script.kind {
+                    ScriptKind::Classic => SourceType::script(),
+                    ScriptKind::Module => SourceType::mjs(),
+                };
+                collect_js_folding_ranges(script.content, st, script.base_offset, &mut out);
+            }
+        }
+    } else {
+        collect_js_folding_ranges(source, source_type_for_filename(filename), 0, &mut out);
+    }
+
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn push_multiline_fold(
+    slice: &str,
+    raw: oxc_span::Span,
+    base: u32,
+    kind: FoldingRangeKindInfo,
+    out: &mut Vec<FoldingRangeInfo>,
+) {
+    let s = (raw.start as usize).min(slice.len());
+    let e = (raw.end as usize).min(slice.len());
+    if s < e && slice[s..e].contains('\n') {
+        out.push(FoldingRangeInfo {
+            start_offset: raw.start.saturating_add(base),
+            end_offset: raw.end.saturating_add(base),
+            kind,
+        });
+    }
+}
+
+fn collect_js_folding_ranges(
+    slice: &str,
+    source_type: SourceType,
+    base: u32,
+    out: &mut Vec<FoldingRangeInfo>,
+) {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, slice, source_type).parse();
+    if parsed.fatal_error {
+        return;
+    }
+
+    for comment in &parsed.program.comments {
+        push_multiline_fold(
+            slice,
+            comment.span,
+            base,
+            FoldingRangeKindInfo::Comment,
+            out,
+        );
+    }
+
+    // Group contiguous `import` declarations into a single `Imports` fold.
+    let mut imp_run: Option<(u32, u32, usize)> = None;
+    for stmt in &parsed.program.body {
+        if let Statement::ImportDeclaration(imp) = stmt {
+            imp_run = match imp_run {
+                Some((start, _, count)) => Some((start, imp.span.end, count + 1)),
+                None => Some((imp.span.start, imp.span.end, 1)),
+            };
+        } else if let Some((start, end, count)) = imp_run.take()
+            && (count >= 2 || slice[start as usize..end as usize].contains('\n'))
+        {
+            push_multiline_fold(
+                slice,
+                oxc_span::Span::new(start, end),
+                base,
+                FoldingRangeKindInfo::Imports,
+                out,
+            );
+        }
+    }
+    if let Some((start, end, count)) = imp_run
+        && (count >= 2 || slice[start as usize..end as usize].contains('\n'))
+    {
+        push_multiline_fold(
+            slice,
+            oxc_span::Span::new(start, end),
+            base,
+            FoldingRangeKindInfo::Imports,
+            out,
+        );
+    }
+
+    collect_stmt_folds(&parsed.program.body, slice, base, out);
+}
+
+fn collect_stmt_folds(
+    stmts: &[Statement<'_>],
+    slice: &str,
+    base: u32,
+    out: &mut Vec<FoldingRangeInfo>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Statement::BlockStatement(b) => {
+                push_multiline_fold(slice, b.span, base, FoldingRangeKindInfo::Region, out);
+                collect_stmt_folds(&b.body, slice, base, out);
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(body) = &f.body {
+                    push_multiline_fold(slice, body.span, base, FoldingRangeKindInfo::Region, out);
+                    collect_stmt_folds(&body.statements, slice, base, out);
+                }
+            }
+            Statement::ClassDeclaration(c) => {
+                collect_class_folds(c, slice, base, out);
+            }
+            Statement::VariableDeclaration(v) => {
+                for d in &v.declarations {
+                    if let Some(init) = &d.init {
+                        collect_expr_folds(init, slice, base, out);
+                    }
+                }
+            }
+            Statement::ExpressionStatement(e) => {
+                collect_expr_folds(&e.expression, slice, base, out);
+            }
+            Statement::ReturnStatement(r) => {
+                if let Some(arg) = &r.argument {
+                    collect_expr_folds(arg, slice, base, out);
+                }
+            }
+            Statement::IfStatement(i) => {
+                collect_expr_folds(&i.test, slice, base, out);
+                collect_stmt_folds(std::slice::from_ref(&i.consequent), slice, base, out);
+                if let Some(alt) = &i.alternate {
+                    collect_stmt_folds(std::slice::from_ref(alt), slice, base, out);
+                }
+            }
+            Statement::ForStatement(f) => {
+                collect_stmt_folds(std::slice::from_ref(&f.body), slice, base, out);
+            }
+            Statement::ForInStatement(f) => {
+                collect_stmt_folds(std::slice::from_ref(&f.body), slice, base, out);
+            }
+            Statement::ForOfStatement(f) => {
+                collect_stmt_folds(std::slice::from_ref(&f.body), slice, base, out);
+            }
+            Statement::WhileStatement(w) => {
+                collect_stmt_folds(std::slice::from_ref(&w.body), slice, base, out);
+            }
+            Statement::DoWhileStatement(d) => {
+                collect_stmt_folds(std::slice::from_ref(&d.body), slice, base, out);
+            }
+            Statement::SwitchStatement(s) => {
+                push_multiline_fold(slice, s.span, base, FoldingRangeKindInfo::Region, out);
+                for c in &s.cases {
+                    push_multiline_fold(slice, c.span, base, FoldingRangeKindInfo::Region, out);
+                    collect_stmt_folds(&c.consequent, slice, base, out);
+                }
+            }
+            Statement::TryStatement(t) => {
+                push_multiline_fold(slice, t.block.span, base, FoldingRangeKindInfo::Region, out);
+                collect_stmt_folds(&t.block.body, slice, base, out);
+                if let Some(h) = &t.handler {
+                    push_multiline_fold(
+                        slice,
+                        h.body.span,
+                        base,
+                        FoldingRangeKindInfo::Region,
+                        out,
+                    );
+                    collect_stmt_folds(&h.body.body, slice, base, out);
+                }
+                if let Some(fin) = &t.finalizer {
+                    push_multiline_fold(slice, fin.span, base, FoldingRangeKindInfo::Region, out);
+                    collect_stmt_folds(&fin.body, slice, base, out);
+                }
+            }
+            Statement::ExportDeclaration(exp) => match &exp.declaration {
+                Declaration::FunctionDeclaration(f) => {
+                    if let Some(body) = &f.body {
+                        push_multiline_fold(
+                            slice,
+                            body.span,
+                            base,
+                            FoldingRangeKindInfo::Region,
+                            out,
+                        );
+                        collect_stmt_folds(&body.statements, slice, base, out);
+                    }
+                }
+                Declaration::ClassDeclaration(c) => collect_class_folds(c, slice, base, out),
+                Declaration::VariableDeclaration(v) => {
+                    for d in &v.declarations {
+                        if let Some(init) = &d.init {
+                            collect_expr_folds(init, slice, base, out);
+                        }
+                    }
+                }
+                Declaration::TSInterfaceDeclaration(i) => {
+                    push_multiline_fold(slice, i.span, base, FoldingRangeKindInfo::Region, out);
+                }
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    if let Some(body) = &f.body {
+                        push_multiline_fold(
+                            slice,
+                            body.span,
+                            base,
+                            FoldingRangeKindInfo::Region,
+                            out,
+                        );
+                        collect_stmt_folds(&body.statements, slice, base, out);
+                    }
+                }
+                ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    collect_class_folds(c, slice, base, out);
+                }
+                _ => {
+                    if let Some(e) = exp.declaration.as_expression() {
+                        collect_expr_folds(e, slice, base, out);
+                    }
+                }
+            },
+            Statement::TSInterfaceDeclaration(i) => {
+                push_multiline_fold(slice, i.span, base, FoldingRangeKindInfo::Region, out);
+            }
+            Statement::TSNamespaceDeclaration(ns) => {
+                push_multiline_fold(slice, ns.span, base, FoldingRangeKindInfo::Region, out);
+                if let oxc_ast::ast::TSNamespaceDeclarationBody::TSModuleBlock(blk) = &ns.body {
+                    collect_stmt_folds(&blk.body, slice, base, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_class_folds(cls: &Class<'_>, slice: &str, base: u32, out: &mut Vec<FoldingRangeInfo>) {
+    push_multiline_fold(
+        slice,
+        cls.body.span,
+        base,
+        FoldingRangeKindInfo::Region,
+        out,
+    );
+    for elem in &cls.body.body {
+        if let ClassElement::MethodDefinition(m) = elem
+            && let Some(body) = &m.value.body
+        {
+            push_multiline_fold(slice, body.span, base, FoldingRangeKindInfo::Region, out);
+            collect_stmt_folds(&body.statements, slice, base, out);
+        }
+    }
+}
+
+fn collect_expr_folds(
+    expr: &Expression<'_>,
+    slice: &str,
+    base: u32,
+    out: &mut Vec<FoldingRangeInfo>,
+) {
+    match expr {
+        Expression::ObjectExpression(obj) => {
+            push_multiline_fold(slice, obj.span, base, FoldingRangeKindInfo::Region, out);
+            for p in &obj.properties {
+                match p {
+                    ObjectPropertyKind::ObjectProperty(prop) => {
+                        collect_expr_folds(&prop.value, slice, base, out);
+                    }
+                    ObjectPropertyKind::MethodProperty(m) => {
+                        if let Some(body) = &m.value.body {
+                            push_multiline_fold(
+                                slice,
+                                body.span,
+                                base,
+                                FoldingRangeKindInfo::Region,
+                                out,
+                            );
+                            collect_stmt_folds(&body.statements, slice, base, out);
+                        }
+                    }
+                    ObjectPropertyKind::SpreadProperty(s) => {
+                        collect_expr_folds(&s.argument, slice, base, out);
+                    }
+                }
+            }
+        }
+        Expression::ArrayExpression(arr) => {
+            push_multiline_fold(slice, arr.span, base, FoldingRangeKindInfo::Region, out);
+            for el in &arr.elements {
+                if let Some(e) = el.as_expression() {
+                    collect_expr_folds(e, slice, base, out);
+                }
+            }
+        }
+        Expression::ArrowFunctionExpression(a) => match &a.body {
+            oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => {
+                push_multiline_fold(slice, body.span, base, FoldingRangeKindInfo::Region, out);
+                collect_stmt_folds(&body.statements, slice, base, out);
+            }
+            other => {
+                if let Some(e) = other.as_expression() {
+                    collect_expr_folds(e, slice, base, out);
+                }
+            }
+        },
+        Expression::FunctionExpression(f) => {
+            if let Some(body) = &f.body {
+                push_multiline_fold(slice, body.span, base, FoldingRangeKindInfo::Region, out);
+                collect_stmt_folds(&body.statements, slice, base, out);
+            }
+        }
+        Expression::ClassExpression(c) => collect_class_folds(c, slice, base, out),
+        Expression::CallExpression(c) => {
+            collect_expr_folds(&c.callee, slice, base, out);
+            for arg in &c.arguments {
+                if let Some(e) = arg.as_expression() {
+                    collect_expr_folds(e, slice, base, out);
+                }
+            }
+        }
+        Expression::AssignmentExpression(a) => collect_expr_folds(&a.right, slice, base, out),
+        Expression::ParenthesizedExpression(p) => {
+            collect_expr_folds(&p.expression, slice, base, out);
+        }
+        Expression::AwaitExpression(a) => collect_expr_folds(&a.argument, slice, base, out),
+        _ => {}
+    }
+}
+
+/// Semantic token type index (matches the LSP `SemanticTokensLegend` order).
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
+#[repr(u32)]
+pub enum SemanticTokenKind {
+    Namespace = 0,
+    Class = 1,
+    Interface = 2,
+    Parameter = 3,
+    Variable = 4,
+    Property = 5,
+    Function = 6,
+    Method = 7,
+}
+
+/// Bitflag modifiers for semantic tokens (matches the LSP `SemanticTokensLegend` order).
+pub mod semantic_modifiers {
+    pub const DECLARATION: u32 = 1 << 0;
+    pub const READONLY: u32 = 1 << 1;
+    pub const DEFAULT_LIBRARY: u32 = 1 << 2;
+}
+
+/// A single semantic token positioned at an exact UTF-8 byte span in the host document.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
+pub struct SemanticTokenInfo {
+    pub span: Span,
+    pub kind: SemanticTokenKind,
+    pub modifiers: u32,
+}
+
+/// Extract sorted, non-overlapping semantic tokens for JS, `.d.ts`, or HTML `<script>` files
+/// backed by both syntax declarations and inferred semantic types.
+pub fn extract_semantic_tokens(
+    source: &str,
+    filename: &str,
+    res: &AnalysisResult,
+) -> Vec<SemanticTokenInfo> {
+    let type_by_span: HashMap<Span, &str> = res
+        .bindings
+        .iter()
+        .map(|b| (b.span, b.inferred_type.as_str()))
+        .collect();
+    let global_types: HashMap<&str, &str> = res
+        .global_completions
+        .iter()
+        .map(|(n, t)| (n.as_str(), t.as_str()))
+        .collect();
+
+    let mut decl_kinds: HashMap<Span, (SemanticTokenKind, u32)> = HashMap::new();
+    let mut raw_tokens: Vec<SemanticTokenInfo> = Vec::new();
+
+    if is_html_filename(filename) {
+        let extracted = extract_html_scripts(source);
+        for entry in extracted.entries {
+            if let ScriptEntry::Inline(script) = entry {
+                let st = match script.kind {
+                    ScriptKind::Classic => SourceType::script(),
+                    ScriptKind::Module => SourceType::mjs(),
+                };
+                collect_js_semantic_tokens(
+                    script.content,
+                    st,
+                    script.base_offset,
+                    &type_by_span,
+                    &mut decl_kinds,
+                    &mut raw_tokens,
+                );
+            }
+        }
+    } else {
+        collect_js_semantic_tokens(
+            source,
+            source_type_for_filename(filename),
+            0,
+            &type_by_span,
+            &mut decl_kinds,
+            &mut raw_tokens,
+        );
+    }
+
+    // Add reference tokens inheriting their declaration's semantic kind & readonly modifier.
+    for r in &res.references {
+        let (kind, mods) = decl_kinds.get(&r.target_span).copied().unwrap_or_else(|| {
+            let ty = type_by_span.get(&r.target_span).copied().unwrap_or("");
+            (classify_semantic_kind(&r.name, ty), 0)
+        });
+        raw_tokens.push(SemanticTokenInfo {
+            span: r.span,
+            kind,
+            modifiers: mods & !semantic_modifiers::DECLARATION,
+        });
+    }
+
+    // Add default-library global tokens (Math, console, document, fetch, Promise, ...).
+    for g in &res.global_references {
+        let inferred_ty = global_types
+            .get(g.name.as_str())
+            .copied()
+            .or_else(|| res.type_at_offset(g.span.start).map(|(t, _)| t));
+        if let Some(ty) = inferred_ty
+            && ty != "unknown"
+            && ty != "error"
+        {
+            let kind = if matches!(
+                g.name.as_str(),
+                "Math" | "JSON" | "Reflect" | "Intl" | "Atomics" | "console"
+            ) {
+                SemanticTokenKind::Namespace
+            } else {
+                classify_semantic_kind(&g.name, ty)
+            };
+            raw_tokens.push(SemanticTokenInfo {
+                span: g.span,
+                kind,
+                modifiers: semantic_modifiers::DEFAULT_LIBRARY | semantic_modifiers::READONLY,
+            });
+        }
+    }
+
+    // Filter to valid single-line spans, sort deterministically, and drop overlaps.
+    raw_tokens.retain(|t| {
+        let s = t.span.start as usize;
+        let e = t.span.end as usize;
+        s < e && e <= source.len() && !source[s..e].contains('\n')
+    });
+    raw_tokens.sort_by_key(|t| (t.span.start, t.span.end, t.kind));
+
+    let mut out: Vec<SemanticTokenInfo> = Vec::with_capacity(raw_tokens.len());
+    let mut last_end = 0u32;
+    for tok in raw_tokens {
+        if tok.span.start < last_end {
+            continue;
+        }
+        last_end = tok.span.end;
+        out.push(tok);
+    }
+    out
+}
+
+fn classify_semantic_kind(name: &str, ty: &str) -> SemanticTokenKind {
+    if ty.starts_with("class ") || ty.starts_with("new ") {
+        SemanticTokenKind::Class
+    } else if ty.contains("=>") {
+        SemanticTokenKind::Function
+    } else if name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name.chars().any(|c| c.is_ascii_lowercase())
+    {
+        SemanticTokenKind::Class
+    } else {
+        SemanticTokenKind::Variable
+    }
+}
+
+fn collect_js_semantic_tokens(
+    slice: &str,
+    source_type: SourceType,
+    base: u32,
+    type_by_span: &HashMap<Span, &str>,
+    decl_kinds: &mut HashMap<Span, (SemanticTokenKind, u32)>,
+    out: &mut Vec<SemanticTokenInfo>,
+) {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, slice, source_type).parse();
+    if parsed.fatal_error {
+        return;
+    }
+    collect_stmt_sem_tokens(&parsed.program.body, base, type_by_span, decl_kinds, out);
+}
+
+fn record_decl_token(
+    span: Span,
+    kind: SemanticTokenKind,
+    base_mods: u32,
+    decl_kinds: &mut HashMap<Span, (SemanticTokenKind, u32)>,
+    out: &mut Vec<SemanticTokenInfo>,
+) {
+    decl_kinds.insert(span, (kind, base_mods));
+    out.push(SemanticTokenInfo {
+        span,
+        kind,
+        modifiers: base_mods | semantic_modifiers::DECLARATION,
+    });
+}
+
+fn collect_param_sem_tokens(
+    params: &oxc_ast::ast::FormalParameters<'_>,
+    base: u32,
+    decl_kinds: &mut HashMap<Span, (SemanticTokenKind, u32)>,
+    out: &mut Vec<SemanticTokenInfo>,
+) {
+    for item in &params.items {
+        collect_binding_pattern_sem_tokens(
+            &item.pattern,
+            SemanticTokenKind::Parameter,
+            0,
+            base,
+            decl_kinds,
+            out,
+        );
+    }
+    if let Some(rest) = &params.rest {
+        collect_binding_pattern_sem_tokens(
+            &rest.rest.argument,
+            SemanticTokenKind::Parameter,
+            0,
+            base,
+            decl_kinds,
+            out,
+        );
+    }
+}
+
+fn collect_binding_pattern_sem_tokens(
+    pat: &BindingPattern<'_>,
+    kind: SemanticTokenKind,
+    base_mods: u32,
+    base: u32,
+    decl_kinds: &mut HashMap<Span, (SemanticTokenKind, u32)>,
+    out: &mut Vec<SemanticTokenInfo>,
+) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => {
+            record_decl_token(shift(id.span, base), kind, base_mods, decl_kinds, out);
+        }
+        BindingPattern::AssignmentPattern(a) => {
+            collect_binding_pattern_sem_tokens(&a.left, kind, base_mods, base, decl_kinds, out);
+        }
+        BindingPattern::ObjectPattern(o) => {
+            for p in &o.properties {
+                collect_binding_pattern_sem_tokens(
+                    &p.value, kind, base_mods, base, decl_kinds, out,
+                );
+            }
+            if let Some(r) = &o.rest {
+                collect_binding_pattern_sem_tokens(
+                    &r.argument,
+                    kind,
+                    base_mods,
+                    base,
+                    decl_kinds,
+                    out,
+                );
+            }
+        }
+        BindingPattern::ArrayPattern(a) => {
+            for el in &a.elements {
+                if let Some(pat) = el.as_binding_pattern() {
+                    collect_binding_pattern_sem_tokens(pat, kind, base_mods, base, decl_kinds, out);
+                }
+            }
+            if let Some(r) = &a.rest {
+                collect_binding_pattern_sem_tokens(
+                    &r.argument,
+                    kind,
+                    base_mods,
+                    base,
+                    decl_kinds,
+                    out,
+                );
+            }
+        }
+    }
+}
+
+fn collect_stmt_sem_tokens(
+    stmts: &[Statement<'_>],
+    base: u32,
+    type_by_span: &HashMap<Span, &str>,
+    decl_kinds: &mut HashMap<Span, (SemanticTokenKind, u32)>,
+    out: &mut Vec<SemanticTokenInfo>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Statement::ImportDeclaration(imp) => {
+                if let Some(specs) = &imp.specifiers {
+                    for s in specs {
+                        let (id_span, name, is_ns) = match s {
+                            ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
+                                (shift(d.local.span, base), d.local.name.as_str(), false)
+                            }
+                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(n) => {
+                                (shift(n.local.span, base), n.local.name.as_str(), true)
+                            }
+                            ImportDeclarationSpecifier::ImportSpecifier(named) => (
+                                shift(named.local.span, base),
+                                named.local.name.as_str(),
+                                false,
+                            ),
+                        };
+                        let kind = if is_ns {
+                            SemanticTokenKind::Namespace
+                        } else {
+                            let ty = type_by_span.get(&id_span).copied().unwrap_or("");
+                            classify_semantic_kind(name, ty)
+                        };
+                        record_decl_token(
+                            id_span,
+                            kind,
+                            semantic_modifiers::READONLY,
+                            decl_kinds,
+                            out,
+                        );
+                    }
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    record_decl_token(
+                        shift(id.span, base),
+                        SemanticTokenKind::Function,
+                        semantic_modifiers::READONLY,
+                        decl_kinds,
+                        out,
+                    );
+                }
+                collect_param_sem_tokens(&f.params, base, decl_kinds, out);
+                if let Some(body) = &f.body {
+                    collect_stmt_sem_tokens(&body.statements, base, type_by_span, decl_kinds, out);
+                }
+            }
+            Statement::ClassDeclaration(c) => {
+                collect_class_sem_tokens(c, base, type_by_span, decl_kinds, out);
+            }
+            Statement::VariableDeclaration(v) => {
+                collect_var_sem_tokens(v, base, type_by_span, decl_kinds, out);
+            }
+            Statement::ExpressionStatement(e) => {
+                collect_expr_sem_tokens(&e.expression, base, type_by_span, decl_kinds, out);
+            }
+            Statement::ReturnStatement(r) => {
+                if let Some(arg) = &r.argument {
+                    collect_expr_sem_tokens(arg, base, type_by_span, decl_kinds, out);
+                }
+            }
+            Statement::BlockStatement(b) => {
+                collect_stmt_sem_tokens(&b.body, base, type_by_span, decl_kinds, out);
+            }
+            Statement::IfStatement(i) => {
+                collect_expr_sem_tokens(&i.test, base, type_by_span, decl_kinds, out);
+                collect_stmt_sem_tokens(
+                    std::slice::from_ref(&i.consequent),
+                    base,
+                    type_by_span,
+                    decl_kinds,
+                    out,
+                );
+                if let Some(alt) = &i.alternate {
+                    collect_stmt_sem_tokens(
+                        std::slice::from_ref(alt),
+                        base,
+                        type_by_span,
+                        decl_kinds,
+                        out,
+                    );
+                }
+            }
+            Statement::ForStatement(f) => {
+                if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(v)) = &f.init {
+                    collect_var_sem_tokens(v, base, type_by_span, decl_kinds, out);
+                }
+                if let Some(t) = &f.test {
+                    collect_expr_sem_tokens(t, base, type_by_span, decl_kinds, out);
+                }
+                if let Some(u) = &f.update {
+                    collect_expr_sem_tokens(u, base, type_by_span, decl_kinds, out);
+                }
+                collect_stmt_sem_tokens(
+                    std::slice::from_ref(&f.body),
+                    base,
+                    type_by_span,
+                    decl_kinds,
+                    out,
+                );
+            }
+            Statement::ForOfStatement(f) => {
+                if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(v) = &f.left {
+                    collect_var_sem_tokens(v, base, type_by_span, decl_kinds, out);
+                }
+                collect_expr_sem_tokens(&f.right, base, type_by_span, decl_kinds, out);
+                collect_stmt_sem_tokens(
+                    std::slice::from_ref(&f.body),
+                    base,
+                    type_by_span,
+                    decl_kinds,
+                    out,
+                );
+            }
+            Statement::ForInStatement(f) => {
+                if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(v) = &f.left {
+                    collect_var_sem_tokens(v, base, type_by_span, decl_kinds, out);
+                }
+                collect_expr_sem_tokens(&f.right, base, type_by_span, decl_kinds, out);
+                collect_stmt_sem_tokens(
+                    std::slice::from_ref(&f.body),
+                    base,
+                    type_by_span,
+                    decl_kinds,
+                    out,
+                );
+            }
+            Statement::WhileStatement(w) => {
+                collect_expr_sem_tokens(&w.test, base, type_by_span, decl_kinds, out);
+                collect_stmt_sem_tokens(
+                    std::slice::from_ref(&w.body),
+                    base,
+                    type_by_span,
+                    decl_kinds,
+                    out,
+                );
+            }
+            Statement::TryStatement(t) => {
+                collect_stmt_sem_tokens(&t.block.body, base, type_by_span, decl_kinds, out);
+                if let Some(h) = &t.handler {
+                    if let Some(p) = &h.param {
+                        collect_binding_pattern_sem_tokens(
+                            &p.pattern,
+                            SemanticTokenKind::Variable,
+                            0,
+                            base,
+                            decl_kinds,
+                            out,
+                        );
+                    }
+                    collect_stmt_sem_tokens(&h.body.body, base, type_by_span, decl_kinds, out);
+                }
+                if let Some(fin) = &t.finalizer {
+                    collect_stmt_sem_tokens(&fin.body, base, type_by_span, decl_kinds, out);
+                }
+            }
+            Statement::SwitchStatement(s) => {
+                collect_expr_sem_tokens(&s.discriminant, base, type_by_span, decl_kinds, out);
+                for c in &s.cases {
+                    if let Some(t) = &c.test {
+                        collect_expr_sem_tokens(t, base, type_by_span, decl_kinds, out);
+                    }
+                    collect_stmt_sem_tokens(&c.consequent, base, type_by_span, decl_kinds, out);
+                }
+            }
+            Statement::ExportDeclaration(exp) => match &exp.declaration {
+                Declaration::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        record_decl_token(
+                            shift(id.span, base),
+                            SemanticTokenKind::Function,
+                            semantic_modifiers::READONLY,
+                            decl_kinds,
+                            out,
+                        );
+                    }
+                    collect_param_sem_tokens(&f.params, base, decl_kinds, out);
+                    if let Some(body) = &f.body {
+                        collect_stmt_sem_tokens(
+                            &body.statements,
+                            base,
+                            type_by_span,
+                            decl_kinds,
+                            out,
+                        );
+                    }
+                }
+                Declaration::ClassDeclaration(c) => {
+                    collect_class_sem_tokens(c, base, type_by_span, decl_kinds, out);
+                }
+                Declaration::VariableDeclaration(v) => {
+                    collect_var_sem_tokens(v, base, type_by_span, decl_kinds, out);
+                }
+                Declaration::TSInterfaceDeclaration(i) => {
+                    record_decl_token(
+                        shift(i.id.span, base),
+                        SemanticTokenKind::Interface,
+                        semantic_modifiers::READONLY,
+                        decl_kinds,
+                        out,
+                    );
+                }
+                Declaration::TSTypeAliasDeclaration(a) => {
+                    record_decl_token(
+                        shift(a.id.span, base),
+                        SemanticTokenKind::Interface,
+                        semantic_modifiers::READONLY,
+                        decl_kinds,
+                        out,
+                    );
+                }
+                Declaration::TSNamespaceDeclaration(ns) => {
+                    record_decl_token(
+                        shift(ns.id.span, base),
+                        SemanticTokenKind::Namespace,
+                        semantic_modifiers::READONLY,
+                        decl_kinds,
+                        out,
+                    );
+                }
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        record_decl_token(
+                            shift(id.span, base),
+                            SemanticTokenKind::Function,
+                            semantic_modifiers::READONLY,
+                            decl_kinds,
+                            out,
+                        );
+                    }
+                    collect_param_sem_tokens(&f.params, base, decl_kinds, out);
+                    if let Some(body) = &f.body {
+                        collect_stmt_sem_tokens(
+                            &body.statements,
+                            base,
+                            type_by_span,
+                            decl_kinds,
+                            out,
+                        );
+                    }
+                }
+                ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    collect_class_sem_tokens(c, base, type_by_span, decl_kinds, out);
+                }
+                _ => {
+                    if let Some(e) = exp.declaration.as_expression() {
+                        collect_expr_sem_tokens(e, base, type_by_span, decl_kinds, out);
+                    }
+                }
+            },
+            Statement::TSInterfaceDeclaration(i) => {
+                record_decl_token(
+                    shift(i.id.span, base),
+                    SemanticTokenKind::Interface,
+                    semantic_modifiers::READONLY,
+                    decl_kinds,
+                    out,
+                );
+            }
+            Statement::TSTypeAliasDeclaration(a) => {
+                record_decl_token(
+                    shift(a.id.span, base),
+                    SemanticTokenKind::Interface,
+                    semantic_modifiers::READONLY,
+                    decl_kinds,
+                    out,
+                );
+            }
+            Statement::TSNamespaceDeclaration(ns) => {
+                record_decl_token(
+                    shift(ns.id.span, base),
+                    SemanticTokenKind::Namespace,
+                    semantic_modifiers::READONLY,
+                    decl_kinds,
+                    out,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_class_sem_tokens(
+    cls: &Class<'_>,
+    base: u32,
+    type_by_span: &HashMap<Span, &str>,
+    decl_kinds: &mut HashMap<Span, (SemanticTokenKind, u32)>,
+    out: &mut Vec<SemanticTokenInfo>,
+) {
+    if let Some(id) = &cls.id {
+        record_decl_token(
+            shift(id.span, base),
+            SemanticTokenKind::Class,
+            semantic_modifiers::READONLY,
+            decl_kinds,
+            out,
+        );
+    }
+    for elem in &cls.body.body {
+        match elem {
+            ClassElement::MethodDefinition(m) => {
+                if let PropertyKey::StaticIdentifier(id) = &m.key {
+                    out.push(SemanticTokenInfo {
+                        span: shift(id.span, base),
+                        kind: SemanticTokenKind::Method,
+                        modifiers: semantic_modifiers::DECLARATION,
+                    });
+                }
+                collect_param_sem_tokens(&m.value.params, base, decl_kinds, out);
+                if let Some(body) = &m.value.body {
+                    collect_stmt_sem_tokens(&body.statements, base, type_by_span, decl_kinds, out);
+                }
+            }
+            ClassElement::PropertyDefinition(p) => {
+                if let PropertyKey::StaticIdentifier(id) = &p.key {
+                    out.push(SemanticTokenInfo {
+                        span: shift(id.span, base),
+                        kind: SemanticTokenKind::Property,
+                        modifiers: semantic_modifiers::DECLARATION,
+                    });
+                }
+                if let Some(v) = &p.value {
+                    collect_expr_sem_tokens(v, base, type_by_span, decl_kinds, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_var_sem_tokens(
+    v: &oxc_ast::ast::VariableDeclaration<'_>,
+    base: u32,
+    type_by_span: &HashMap<Span, &str>,
+    decl_kinds: &mut HashMap<Span, (SemanticTokenKind, u32)>,
+    out: &mut Vec<SemanticTokenInfo>,
+) {
+    let base_mods = if v.kind == VariableDeclarationKind::Const {
+        semantic_modifiers::READONLY
+    } else {
+        0
+    };
+    for d in &v.declarations {
+        if let BindingPattern::BindingIdentifier(id) = &d.id {
+            let sp = shift(id.span, base);
+            let kind = match &d.init {
+                Some(
+                    Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_),
+                ) => SemanticTokenKind::Function,
+                Some(Expression::ClassExpression(_)) => SemanticTokenKind::Class,
+                _ => {
+                    let ty = type_by_span.get(&sp).copied().unwrap_or("");
+                    classify_semantic_kind(id.name.as_str(), ty)
+                }
+            };
+            record_decl_token(sp, kind, base_mods, decl_kinds, out);
+        } else {
+            collect_binding_pattern_sem_tokens(
+                &d.id,
+                SemanticTokenKind::Variable,
+                base_mods,
+                base,
+                decl_kinds,
+                out,
+            );
+        }
+        if let Some(init) = &d.init {
+            collect_expr_sem_tokens(init, base, type_by_span, decl_kinds, out);
+        }
+    }
+}
+
+fn collect_expr_sem_tokens(
+    expr: &Expression<'_>,
+    base: u32,
+    type_by_span: &HashMap<Span, &str>,
+    decl_kinds: &mut HashMap<Span, (SemanticTokenKind, u32)>,
+    out: &mut Vec<SemanticTokenInfo>,
+) {
+    match expr {
+        Expression::CallExpression(c) => {
+            if let Expression::StaticMemberExpression(m) = &c.callee {
+                collect_expr_sem_tokens(&m.object, base, type_by_span, decl_kinds, out);
+                out.push(SemanticTokenInfo {
+                    span: shift(m.property.span, base),
+                    kind: SemanticTokenKind::Method,
+                    modifiers: 0,
+                });
+            } else {
+                collect_expr_sem_tokens(&c.callee, base, type_by_span, decl_kinds, out);
+            }
+            for arg in &c.arguments {
+                if let Some(e) = arg.as_expression() {
+                    collect_expr_sem_tokens(e, base, type_by_span, decl_kinds, out);
+                }
+            }
+        }
+        Expression::NewExpression(n) => {
+            collect_expr_sem_tokens(&n.callee, base, type_by_span, decl_kinds, out);
+            for arg in &n.arguments {
+                if let Some(e) = arg.as_expression() {
+                    collect_expr_sem_tokens(e, base, type_by_span, decl_kinds, out);
+                }
+            }
+        }
+        Expression::StaticMemberExpression(m) => {
+            collect_expr_sem_tokens(&m.object, base, type_by_span, decl_kinds, out);
+            out.push(SemanticTokenInfo {
+                span: shift(m.property.span, base),
+                kind: SemanticTokenKind::Property,
+                modifiers: 0,
+            });
+        }
+        Expression::ComputedMemberExpression(m) => {
+            collect_expr_sem_tokens(&m.object, base, type_by_span, decl_kinds, out);
+            collect_expr_sem_tokens(&m.expression, base, type_by_span, decl_kinds, out);
+        }
+        Expression::ObjectExpression(obj) => {
+            for p in &obj.properties {
+                match p {
+                    ObjectPropertyKind::ObjectProperty(prop) => {
+                        if let PropertyKey::StaticIdentifier(id) = &prop.key {
+                            let kind = if matches!(
+                                prop.value,
+                                Expression::ArrowFunctionExpression(_)
+                                    | Expression::FunctionExpression(_)
+                            ) {
+                                SemanticTokenKind::Method
+                            } else {
+                                SemanticTokenKind::Property
+                            };
+                            out.push(SemanticTokenInfo {
+                                span: shift(id.span, base),
+                                kind,
+                                modifiers: semantic_modifiers::DECLARATION,
+                            });
+                        }
+                        collect_expr_sem_tokens(&prop.value, base, type_by_span, decl_kinds, out);
+                    }
+                    ObjectPropertyKind::MethodProperty(m) => {
+                        if let PropertyKey::StaticIdentifier(id) = &m.key {
+                            out.push(SemanticTokenInfo {
+                                span: shift(id.span, base),
+                                kind: SemanticTokenKind::Method,
+                                modifiers: semantic_modifiers::DECLARATION,
+                            });
+                        }
+                        collect_param_sem_tokens(&m.value.params, base, decl_kinds, out);
+                        if let Some(body) = &m.value.body {
+                            collect_stmt_sem_tokens(
+                                &body.statements,
+                                base,
+                                type_by_span,
+                                decl_kinds,
+                                out,
+                            );
+                        }
+                    }
+                    ObjectPropertyKind::SpreadProperty(s) => {
+                        collect_expr_sem_tokens(&s.argument, base, type_by_span, decl_kinds, out);
+                    }
+                }
+            }
+        }
+        Expression::ArrayExpression(arr) => {
+            for el in &arr.elements {
+                if let Some(e) = el.as_expression() {
+                    collect_expr_sem_tokens(e, base, type_by_span, decl_kinds, out);
+                }
+            }
+        }
+        Expression::ArrowFunctionExpression(a) => {
+            collect_param_sem_tokens(&a.params, base, decl_kinds, out);
+            match &a.body {
+                oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => {
+                    collect_stmt_sem_tokens(&body.statements, base, type_by_span, decl_kinds, out);
+                }
+                other => {
+                    if let Some(e) = other.as_expression() {
+                        collect_expr_sem_tokens(e, base, type_by_span, decl_kinds, out);
+                    }
+                }
+            }
+        }
+        Expression::FunctionExpression(f) => {
+            collect_param_sem_tokens(&f.params, base, decl_kinds, out);
+            if let Some(body) = &f.body {
+                collect_stmt_sem_tokens(&body.statements, base, type_by_span, decl_kinds, out);
+            }
+        }
+        Expression::ClassExpression(c) => {
+            collect_class_sem_tokens(c, base, type_by_span, decl_kinds, out);
+        }
+        Expression::BinaryExpression(b) => {
+            collect_expr_sem_tokens(&b.left, base, type_by_span, decl_kinds, out);
+            collect_expr_sem_tokens(&b.right, base, type_by_span, decl_kinds, out);
+        }
+        Expression::LogicalExpression(l) => {
+            collect_expr_sem_tokens(&l.left, base, type_by_span, decl_kinds, out);
+            collect_expr_sem_tokens(&l.right, base, type_by_span, decl_kinds, out);
+        }
+        Expression::ConditionalExpression(c) => {
+            collect_expr_sem_tokens(&c.test, base, type_by_span, decl_kinds, out);
+            collect_expr_sem_tokens(&c.consequent, base, type_by_span, decl_kinds, out);
+            collect_expr_sem_tokens(&c.alternate, base, type_by_span, decl_kinds, out);
+        }
+        Expression::AssignmentExpression(a) => {
+            collect_expr_sem_tokens(&a.right, base, type_by_span, decl_kinds, out);
+        }
+        Expression::UnaryExpression(u) => {
+            collect_expr_sem_tokens(&u.argument, base, type_by_span, decl_kinds, out);
+        }
+        Expression::ParenthesizedExpression(p) => {
+            collect_expr_sem_tokens(&p.expression, base, type_by_span, decl_kinds, out);
+        }
+        Expression::AwaitExpression(a) => {
+            collect_expr_sem_tokens(&a.argument, base, type_by_span, decl_kinds, out);
+        }
+        Expression::TemplateLiteral(t) => {
+            for e in &t.expressions {
+                collect_expr_sem_tokens(e, base, type_by_span, decl_kinds, out);
+            }
+        }
+        _ => {}
     }
 }
