@@ -263,6 +263,24 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             return self.infer_super_call(call, span);
         }
 
+        // Detect `Object.defineProperty(this, ...)` / `Object.defineProperties(this, ...)` /
+        // `Object.assign(this, ...)` inside a class constructor -> mark instance shape open.
+        if self.ctor_this_fields.is_some()
+            && let Expression::StaticMemberExpression(member) = &call.callee
+            && matches!(
+                member.property.name.as_str(),
+                "defineProperty" | "defineProperties" | "assign"
+            )
+            && matches!(&member.object, Expression::Identifier(id) if id.name.as_str() == "Object")
+            && call
+                .arguments
+                .first()
+                .and_then(|a| a.as_expression())
+                .is_some_and(|e| matches!(e, Expression::ThisExpression(_)))
+        {
+            self.ctor_this_open = true;
+        }
+
         // Handle CommonJS `require("...")` calls.
         if let Expression::Identifier(ident) = &call.callee
             && ident.name.as_str() == "require"
@@ -472,6 +490,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             }
         }
         let Some(super_scheme) = self.super_ctor_scheme else {
+            self.ctor_this_open = true;
             return self.solver.arena.unknown();
         };
         let parent_ctor = self.solver.instantiate(super_scheme, self.level);
@@ -483,14 +502,22 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         let mut parent_objs = Vec::new();
         let mut visited = Vec::new();
         self.collect_iterable_leaves(ret_ty, &mut parent_objs, &mut visited);
+        let mut saw_concrete_obj = false;
         for obj in parent_objs {
-            if let TypeData::Object { fields, .. } = self.solver.arena.get(obj).clone()
-                && let Some(ctor_fields) = self.ctor_this_fields.as_mut()
-            {
-                for (k, v) in fields {
-                    ctor_fields.insert(k, v);
+            if let TypeData::Object { fields, open, .. } = self.solver.arena.get(obj).clone() {
+                saw_concrete_obj = true;
+                if open {
+                    self.ctor_this_open = true;
+                }
+                if let Some(ctor_fields) = self.ctor_this_fields.as_mut() {
+                    for (k, v) in fields {
+                        ctor_fields.insert(k, v);
+                    }
                 }
             }
+        }
+        if !saw_concrete_obj {
+            self.ctor_this_open = true;
         }
         ret_ty
     }

@@ -651,6 +651,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
         // Infer constructor body (if present) collecting `this.prop = ...` and `super(...)`.
         let prev_ctor_fields = self.ctor_this_fields.replace(proto_fields.clone());
+        let prev_ctor_open = std::mem::replace(&mut self.ctor_this_open, false);
         let prev_super_ctor = std::mem::replace(
             &mut self.super_ctor_scheme,
             parent_meta.as_ref().map(|m| m.ctor_scheme),
@@ -692,12 +693,16 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         };
 
         let instance_fields = self.ctor_this_fields.take().unwrap_or_default();
+        let ctor_opened = std::mem::replace(&mut self.ctor_this_open, prev_ctor_open);
         self.ctor_this_fields = prev_ctor_fields;
         self.super_ctor_scheme = prev_super_ctor;
 
-        // If this class extends an unresolved/external superclass (or inherits from an open
-        // superclass), keep instances open so inherited properties never falsely flow `undefined`.
-        let instance_open = (class.heritage.is_some() && parent_meta.is_none())
+        // If this class extends an unresolved/external superclass, inherits from an open
+        // superclass, or dynamically attaches properties to `this` (`Object.defineProperty`,
+        // `Object.defineProperties`, `Object.assign`, or widened `super()`), keep instances open
+        // so inherited/dynamic properties never falsely flow `undefined`.
+        let instance_open = ctor_opened
+            || (class.heritage.is_some() && parent_meta.is_none())
             || parent_meta.as_ref().is_some_and(|m| m.open);
 
         let instance_ty =

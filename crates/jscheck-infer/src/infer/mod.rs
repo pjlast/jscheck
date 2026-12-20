@@ -180,6 +180,7 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
         this_stack: Vec::new(),
         loop_depth: 0,
         ctor_this_fields: None,
+        ctor_this_open: false,
         super_ctor_scheme: None,
         terminated: false,
         hover_types: Vec::new(),
@@ -234,6 +235,9 @@ pub(super) struct InferCtx<'a, 'e> {
     pub(super) loop_depth: u32,
     /// Instance fields accumulated by `this.prop = val` and `super(...)` inside a class constructor.
     pub(super) ctor_this_fields: Option<BTreeMap<String, TypeId>>,
+    /// True if the current constructor dynamically defines properties on `this`
+    /// (`Object.defineProperty(this, ...)`, `Object.assign(this, ...)`, or unresolved `super()`).
+    pub(super) ctor_this_open: bool,
     /// Superclass constructor scheme when currently inferring a subclass constructor.
     pub(super) super_ctor_scheme: Option<TypeScheme>,
     /// True once control flow in the current path has unconditionally returned or thrown.
