@@ -58,6 +58,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             Expression::Identifier(ident) => {
                 let ref_id = ident.reference_id();
                 if let Some(sym_id) = self.scoping.get_reference(ref_id).symbol_id() {
+                    if let Some(&hint_ty) = self.jsdoc_param_hints.get(&sym_id) {
+                        self.hover_types.push((span, hint_ty, Polarity::Positive));
+                    }
                     self.lookup_symbol(sym_id)
                 } else if ident.name.as_str() == "undefined" {
                     self.solver.arena.undefined()

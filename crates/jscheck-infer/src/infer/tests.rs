@@ -1551,6 +1551,29 @@ const numId = id(99);
 /** @type {number} */
 const realStr = "hello";
 //    ^? string
+
+// Passing `null` to a function whose stale JSDoc says `@param {User}` (without `| null`)
+// MUST emit zero false-positive errors when the body guards or doesn't crash on `null`:
+/** @param {User} maybeUser */
+function handleOptional(maybeUser) {
+  if (maybeUser) return maybeUser.name;
+  return "none";
+}
+const optRes = handleOptional(null);
+//    ^? string
+
+// Refining a `Proxy` / `Dynamic` boundary with `@type {BaseNode}` keeps the shape open so
+// dynamic Proxy properties (like Three.js TSL `.xyz` swizzles) produce zero false positives:
+class BaseNode {
+  constructor() {
+    this.kind = "node";
+  }
+}
+/** @type {BaseNode} */
+const proxied = new Proxy({}, {});
+const nodeKind = proxied.kind;
+//    ^? string
+proxied.xyz.mul(2);
 // @no-error
 "#,
     );

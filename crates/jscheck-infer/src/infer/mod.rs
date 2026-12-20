@@ -179,6 +179,7 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
         module_imports,
         jsdoc,
         jsdoc_aliases: BTreeMap::new(),
+        jsdoc_param_hints: HashMap::new(),
         read_globals,
         write_globals,
         scoping,
@@ -234,6 +235,9 @@ pub(super) struct InferCtx<'a, 'e> {
     pub(super) jsdoc: &'a JsdocIndex,
     /// Pre-lowered `@typedef` aliases in this source slice.
     pub(super) jsdoc_aliases: BTreeMap<String, TypeId>,
+    /// Advisory JSDoc `@param {T}` hints per parameter `SymbolId` (used for hover & completion
+    /// without injecting synthetic `upper_bounds` that could trigger false errors on stale JSDoc).
+    pub(super) jsdoc_param_hints: HashMap<SymbolId, TypeId>,
     pub(super) read_globals: bool,
     pub(super) write_globals: bool,
     pub(super) scoping: &'a Scoping,
@@ -585,7 +589,36 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             }
         }
 
-        crate::dts::lower_ts_type_str(self.solver, raw, self.level, &aliases, &classes)
+        let lowered =
+            crate::dts::lower_ts_type_str(self.solver, raw, self.level, &aliases, &classes)?;
+        Some(self.open_jsdoc_object_shape(lowered))
+    }
+
+    /// Keep JSDoc-supplied object/class shapes `open: true` so refining `Dynamic`/`Proxy`
+    /// boundaries (e.g. Three.js TSL `@type {AttributeNode<vec3>}`) gives exact hover,
+    /// completion, and known-field crash checking without false missing-property errors.
+    fn open_jsdoc_object_shape(&mut self, ty: TypeId) -> TypeId {
+        match self.solver.arena.get(ty).clone() {
+            TypeData::Object {
+                fields,
+                open: false,
+                class_id,
+            } => {
+                if let Some(cid) = class_id {
+                    self.solver.arena.class_instance_open(fields, cid, true)
+                } else {
+                    self.solver.arena.object(fields, true)
+                }
+            }
+            TypeData::Union(ms) => {
+                let opened: Vec<TypeId> = ms
+                    .into_iter()
+                    .map(|m| self.open_jsdoc_object_shape(m))
+                    .collect();
+                self.solver.arena.union(opened)
+            }
+            _ => ty,
+        }
     }
 
     /// Returns `true` if `ty` represents an opaque/unrefined runtime boundary where a JSDoc
@@ -627,20 +660,23 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
     }
 
-    /// Attach concrete non-vague JSDoc `@param {T} name` hints as open upper bounds on parameter
-    /// variables so uncalled functions get rich hover & dot-completion without breaking call-site
-    /// polymorphism or emitting false-positive errors on stale JSDoc.
+    /// Record concrete non-vague JSDoc `@param {T} name` hints as advisory IDE metadata (for
+    /// hover & dot-completion) without pushing synthetic `upper_bounds` into the solver so stale
+    /// JSDoc comments never cause false-positive hard errors when callers pass `null`/`undefined`.
     pub(super) fn apply_jsdoc_param_hints(
         &mut self,
         params: &'a FormalParameters<'a>,
-        param_tys: &[TypeId],
+        _param_tys: &[TypeId],
         block: &JsdocBlock,
     ) {
         if block.params.is_empty() {
             return;
         }
-        for (item, &pty) in params.items.iter().zip(param_tys.iter()) {
+        for item in &params.items {
             let BindingPattern::BindingIdentifier(id) = &item.pattern else {
+                continue;
+            };
+            let Some(sym_id) = id.symbol_id.get() else {
                 continue;
             };
             let pname = id.name.as_str();
@@ -653,27 +689,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             let Some(hint_ty) = self.resolve_jsdoc_type(ty_str) else {
                 continue;
             };
-            let opened = self.open_object_for_param_hint(hint_ty);
-            if let TypeData::Var(v) = *self.solver.arena.get(pty) {
-                self.solver.arena.var_mut(v).upper_bounds.push(opened);
-            }
-        }
-    }
-
-    fn open_object_for_param_hint(&mut self, ty: TypeId) -> TypeId {
-        match self.solver.arena.get(ty).clone() {
-            TypeData::Object {
-                fields,
-                open: false,
-                class_id,
-            } => {
-                if let Some(cid) = class_id {
-                    self.solver.arena.class_instance_open(fields, cid, true)
-                } else {
-                    self.solver.arena.object(fields, true)
-                }
-            }
-            _ => ty,
+            self.jsdoc_param_hints.insert(sym_id, hint_ty);
         }
     }
 
@@ -734,16 +750,34 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     .or_else(|| self.declared_symbols.get(&symbol_id))
                     .copied();
 
+                let param_hint = self.jsdoc_param_hints.get(&symbol_id).copied();
                 let inferred_type = match entry_opt {
                     Some(BindingEntry::Mono(ty)) => {
                         if options.collect_members && options.member_offset.is_none() {
-                            let members = collect_type_members(&self.solver.arena, ty);
+                            let mut members = collect_type_members(&self.solver.arena, ty);
+                            if members.is_empty()
+                                && let Some(ht) = param_hint
+                            {
+                                members = collect_type_members(&self.solver.arena, ht);
+                            }
                             if !members.is_empty() {
                                 member_entries.push((span, members));
                             }
                         }
                         if options.collect_hovers || options.collect_bindings {
-                            format_type_with_polarity(&self.solver.arena, ty, polarity)
+                            let rendered =
+                                format_type_with_polarity(&self.solver.arena, ty, polarity);
+                            if rendered == "unknown"
+                                && let Some(ht) = param_hint
+                            {
+                                format_type_with_polarity(
+                                    &self.solver.arena,
+                                    ht,
+                                    Polarity::Positive,
+                                )
+                            } else {
+                                rendered
+                            }
                         } else {
                             String::new()
                         }
@@ -801,6 +835,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                             BindingEntry::Poly(scheme) => scheme.body,
                         };
                         candidates.push((span, ty));
+                    }
+                    if let Some(&hint_ty) = self.jsdoc_param_hints.get(&symbol_id) {
+                        candidates.push((span, hint_ty));
                     }
                 }
             }
