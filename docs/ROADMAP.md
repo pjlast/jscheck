@@ -91,7 +91,7 @@ Goal: Analyze real multi-file JavaScript projects and common built-in APIs witho
 - [x] Compute compact **Module Export Summaries** so editing a file only re-checks dependents when its exported summary changes.
 - [x] Model core JS built-ins polymorphically (`Array.prototype.{map,filter,reduce,push,find}`, `String.prototype.*`, `Object.{keys,values,entries,assign}`, `Promise` + `async`/`await`, `Map`, `Set`, `Math`, `JSON`) plus core browser/DOM globals (`window`, `document`, `HTMLElement`, `Event`, `fetch`, `console`) for HTML scripts.
 - [x] Handle dynamic boundaries cleanly (`JSON.parse` → `Dynamic`/`Unknown`, `Proxy`/`eval` → `Dynamic`).
-- [ ] *(Optional stretch)* Ingest `.d.ts` ambient type definitions via `oxc_parser` for Node.js/DOM/npm packages.
+- [x] *(Optional stretch)* Ingest `.d.ts` ambient type definitions via `oxc_parser` for Node.js/DOM/npm packages. *(Completed in Phase 7.)*
 
 **Phase 5 Exit Criteria:** `jscheck check` runs accurately and quickly across a real multi-file JS project with `async`/`await` and standard library methods.
 
@@ -125,7 +125,8 @@ Goal: Bridge real-world Web/DOM APIs, `node_modules` packages, CDN scripts, and 
 
 Items discovered during full-repo benchmarking against Three.js (`src/` + `examples/`):
 
-- [ ] **ES5 `.prototype` methods:** Model `Fn.prototype.method = function () { ... }` assignments on constructor functions (e.g. `new TWEEN.Tween(...).to(...)`).
+- [x] **ES5 `.prototype` methods:** Model `Fn.prototype.method = function () { ... }` assignments on constructor functions (e.g. `new TWEEN.Tween(...).to(...)`).
 - [ ] **Nested & branch-scoped object literal strong updates:** Extend local strong updates beyond top-level `obj.prop = val` to handle nested paths (`data.data.attributes[k] = ...`) and conditional property initialization (`if (...) { object.children = []; object.children.push(...); }`).
 - [ ] **Branch-assigned default narrowing:** Track non-null refinement across `if (!end) end = start;` default-initialization patterns.
 - [ ] **Per-export fingerprints & lazy early-cutoff invalidation:** Reduce transitive re-checks on hub-module signature edits (e.g. adding an unused export to `Vector3.js`) without eagerly evicting unchanged intermediate summaries (or adopt `salsa` if monorepo scale warrants it).
+- [ ] **Automated performance regression gates:** Encode deterministic work-count assertions (`analysis_runs`, `invalidated == 1`) into `cargo test` and add a `--check` latency-budget mode to `bench_workspace` for CI.

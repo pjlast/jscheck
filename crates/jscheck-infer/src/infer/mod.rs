@@ -14,7 +14,7 @@ mod stmt;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jscheck_types::{
     ClassId, ConflictReason, GraftMap, Polarity, Prim, Solver, Span, TypeConflict, TypeData,
@@ -36,6 +36,14 @@ use crate::{BindingInfo, Diagnostic, ImportLink};
 pub(crate) enum BindingEntry {
     Mono(TypeId),
     Poly(TypeScheme),
+}
+
+/// Identifies an ES5 constructor target for `.prototype` method attachments
+/// (`Fn.prototype.method = ...` or `NS.Fn.prototype.method = ...`).
+#[derive(Clone, Eq, PartialEq, Hash, Debug)]
+pub(super) enum ProtoKey {
+    Sym(SymbolId),
+    Member(SymbolId, String),
 }
 
 /// Metadata recorded for a class declaration to support `extends`, `super()`, and `instanceof`.
@@ -194,6 +202,9 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
         ctor_this_fields: None,
         ctor_this_open: false,
         super_ctor_scheme: None,
+        active_fn_this_props: None,
+        es5_ctor_this_props: HashMap::new(),
+        es5_prototypes: HashMap::new(),
         terminated: false,
         hover_types: Vec::new(),
         exported_named: BTreeMap::new(),
@@ -263,6 +274,14 @@ pub(super) struct InferCtx<'a, 'e> {
     pub(super) ctor_this_open: bool,
     /// Superclass constructor scheme when currently inferring a subclass constructor.
     pub(super) super_ctor_scheme: Option<TypeScheme>,
+    /// Property names written via `this.prop = ...` inside the currently inferred regular function
+    /// (used for ES5 constructor instantiation via `new Fn(...)`).
+    pub(super) active_fn_this_props: Option<BTreeSet<String>>,
+    /// Maps a regular function's `TypeId` to the property names written to `this` inside its body.
+    pub(super) es5_ctor_this_props: HashMap<TypeId, BTreeSet<String>>,
+    /// ES5 `.prototype` methods/fields attached via `Fn.prototype.m = ...`, `Fn.prototype = { ... }`,
+    /// or `Object.assign(Fn.prototype, { ... })`.
+    pub(super) es5_prototypes: HashMap<ProtoKey, BTreeMap<String, TypeScheme>>,
     /// True once control flow in the current path has unconditionally returned or thrown.
     pub(super) terminated: bool,
     pub(super) hover_types: Vec<(Span, TypeId, Polarity)>,

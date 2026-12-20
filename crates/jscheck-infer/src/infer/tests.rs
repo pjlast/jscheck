@@ -1590,3 +1590,79 @@ const w = canvas.width;
     assert_eq!(ty_of("url"), "string");
     assert_eq!(ty_of("w"), "number");
 }
+
+#[test]
+fn supports_es5_prototype_methods_and_constructor_instantiation() {
+    assert_inline(
+        r#"
+// 1. Classic ES5 constructor + `.prototype.method` + method chaining (`return this`) + polymorphism:
+function Box(v) {
+  this.value = v;
+}
+Box.prototype.get = function () {
+  return this.value;
+};
+Box.prototype.self = function () {
+  return this;
+};
+
+const nBox = new Box(42);
+const nVal = nBox.self().get();
+//    ^? number
+
+const sBox = new Box("hello");
+const sVal = sBox.get();
+//    ^? string
+
+// 2. Whole-prototype object literal & `Object.assign(Fn.prototype, ...)`:
+function Counter(start) {
+  this.count = start;
+}
+Counter.prototype = {
+  read() {
+    return this.count;
+  },
+};
+Object.assign(Counter.prototype, {
+  label() {
+    return "counter";
+  },
+});
+const ctr = new Counter(10);
+const ctrVal = ctr.read();
+//    ^? number
+const ctrLbl = ctr.label();
+//    ^? string
+
+// 3. Namespace-qualified ES5 constructor (`TWEEN.Tween.prototype.to = ...`):
+const TWEEN = {};
+TWEEN.Tween = function (target) {
+  this._target = target;
+};
+TWEEN.Tween.prototype.to = function (props, dur) {
+  return this;
+};
+TWEEN.Tween.prototype.start = function () {
+  return this;
+};
+const tw = new TWEEN.Tween({ x: 0 }).to({ x: 10 }, 500).start();
+// @no-error
+"#,
+    );
+
+    // Calling a non-callable value returned from an ES5 prototype method still catches the crash!
+    assert_inline(
+        r#"
+function Holder(v) {
+  this.v = v;
+}
+Holder.prototype.get = function () {
+  return this.v;
+};
+const h = new Holder(123);
+const out = h.get();
+out();
+// ^ @error: cannot call value of type `number`
+"#,
+    );
+}

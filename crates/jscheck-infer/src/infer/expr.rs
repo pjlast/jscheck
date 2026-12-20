@@ -1,8 +1,8 @@
 //! Expression inference: literals, functions, calls, operators, arrays, objects, and assignments.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use jscheck_types::{GraftMap, Polarity, Span, TypeData, TypeId};
+use jscheck_types::{GraftMap, Polarity, Span, TypeData, TypeId, TypeScheme};
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression,
     AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator,
@@ -15,7 +15,8 @@ use crate::jsdoc::JsdocBlock;
 use crate::narrow::extract_facts;
 
 use super::{
-    BindingEntry, InferCtx, ReturnFrame, Undefinedness, static_property_key, static_string_key,
+    BindingEntry, InferCtx, ProtoKey, ReturnFrame, Undefinedness, static_property_key,
+    static_string_key,
 };
 
 impl<'a, 'e> InferCtx<'a, 'e> {
@@ -253,6 +254,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
         let prev_terminated = self.terminated;
         self.terminated = false;
+        let prev_fn_this_props = if self.ctor_this_fields.is_none() {
+            self.active_fn_this_props.replace(BTreeSet::new())
+        } else {
+            None
+        };
         if let Some(body) = body {
             self.return_stack.push(ReturnFrame {
                 ret_ty,
@@ -265,6 +271,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             let undef = self.solver.arena.undefined();
             self.solver.constrain(undef, ret_ty, body_span);
         }
+        let collected_this_props = if self.ctor_this_fields.is_none() {
+            std::mem::replace(&mut self.active_fn_this_props, prev_fn_this_props)
+        } else {
+            None
+        };
         self.terminated = prev_terminated;
         self.this_stack.pop();
 
@@ -275,9 +286,16 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         } else {
             ret_ty
         };
-        self.solver
+        let fn_ty = self
+            .solver
             .arena
-            .func_full(Some(this_ty), param_tys, rest_ty, final_ret)
+            .func_full(Some(this_ty), param_tys, rest_ty, final_ret);
+        if let Some(props) = collected_this_props
+            && !props.is_empty()
+        {
+            self.es5_ctor_this_props.insert(fn_ty, props);
+        }
+        fn_ty
     }
 
     fn unwrap_promise_type(&mut self, ty: TypeId) -> TypeId {
@@ -331,6 +349,25 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 .is_some_and(|e| matches!(e, Expression::ThisExpression(_)))
         {
             self.ctor_this_open = true;
+        }
+
+        // Detect `Object.assign(Fn.prototype, src1, ...)` for ES5 prototype method attachment.
+        if let Expression::StaticMemberExpression(member) = &call.callee
+            && member.property.name.as_str() == "assign"
+            && matches!(&member.object, Expression::Identifier(id) if id.name.as_str() == "Object")
+            && let Some(first_expr) = call.arguments.first().and_then(|a| a.as_expression())
+            && let Expression::StaticMemberExpression(proto_mem) = first_expr
+            && proto_mem.property.name.as_str() == "prototype"
+            && let Some(proto_key) = self.resolve_proto_key(&proto_mem.object)
+        {
+            let target_ty = self.infer_expression(first_expr);
+            for arg in call.arguments.iter().skip(1) {
+                if let Some(src_expr) = arg.as_expression() {
+                    let src_ty = self.infer_expression(src_expr);
+                    self.record_es5_prototype_object(proto_key.clone(), src_ty);
+                }
+            }
+            return target_ty;
         }
 
         // Handle CommonJS `require("...")` calls.
@@ -542,12 +579,63 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             }
         }
 
-        let (_, ret_ty) = self.solver.arena.fresh_var(self.level, span);
-        let call_expect = self
-            .solver
-            .arena
-            .func_full(None, arg_tys, spread_elem, ret_ty);
-        self.solver.constrain(callee_ty, call_expect, span);
+        // Check whether `new Callee(...)` targets an ES5 constructor function (with `.prototype`
+        // methods, `this.prop = ...` writes, or void return) rather than an ES6 class/builtin.
+        let mut proto_fields = BTreeMap::new();
+        let mut this_prop_names = BTreeSet::new();
+        let mut has_es5_proto = false;
+
+        if let Some(proto_key) = self.resolve_proto_key(&new_expr.callee)
+            && let Some(proto_map) = self.es5_prototypes.get(&proto_key).cloned()
+        {
+            has_es5_proto = !proto_map.is_empty();
+            for (k, scheme) in proto_map {
+                let inst_m = self.solver.instantiate(scheme, self.level);
+                proto_fields.insert(k, inst_m);
+            }
+        }
+        let mut callee_proto_fields = BTreeMap::new();
+        self.collect_type_prototype_fields(callee_ty, &mut callee_proto_fields);
+        if !callee_proto_fields.is_empty() {
+            has_es5_proto = true;
+            for (k, v) in callee_proto_fields {
+                proto_fields.entry(k).or_insert(v);
+            }
+        }
+        self.collect_es5_this_props(&new_expr.callee, callee_ty, &mut this_prop_names);
+
+        let is_void_fn = self.callee_always_returns_undefined(callee_ty);
+        let result_ty = if has_es5_proto || !this_prop_names.is_empty() || is_void_fn {
+            let mut inst_fields = BTreeMap::new();
+            for prop_name in this_prop_names {
+                let (_, cell_ty) = self.solver.arena.fresh_var(self.level, span);
+                inst_fields.insert(prop_name, cell_ty);
+            }
+            for (k, v) in proto_fields {
+                inst_fields.insert(k, v);
+            }
+            let inst_obj = self.solver.arena.object(inst_fields, true);
+            let (_, ret_ty) = self.solver.arena.fresh_var(self.level, span);
+            let call_expect =
+                self.solver
+                    .arena
+                    .func_full(Some(inst_obj), arg_tys, spread_elem, ret_ty);
+            self.solver.constrain(callee_ty, call_expect, span);
+
+            let mut visited = Vec::new();
+            match self.classify_nullishness(ret_ty, &mut visited) {
+                Undefinedness::Never => ret_ty,
+                Undefinedness::Always | Undefinedness::Maybe => inst_obj,
+            }
+        } else {
+            let (_, ret_ty) = self.solver.arena.fresh_var(self.level, span);
+            let call_expect = self
+                .solver
+                .arena
+                .func_full(None, arg_tys, spread_elem, ret_ty);
+            self.solver.constrain(callee_ty, call_expect, span);
+            ret_ty
+        };
 
         // Any call at an enclosing scope (e.g. `init();`) may have mutated outer `let`/`var`
         // variables written inside nested functions: promote their live bindings to their shared
@@ -565,7 +653,216 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             }
         }
 
-        ret_ty
+        result_ty
+    }
+
+    fn resolve_proto_key(&self, expr: &Expression<'_>) -> Option<ProtoKey> {
+        match expr {
+            Expression::Identifier(id) => self
+                .scoping
+                .get_reference(id.reference_id())
+                .symbol_id()
+                .map(ProtoKey::Sym),
+            Expression::StaticMemberExpression(mem) => {
+                if let Expression::Identifier(ns_id) = &mem.object {
+                    self.scoping
+                        .get_reference(ns_id.reference_id())
+                        .symbol_id()
+                        .map(|sym| ProtoKey::Member(sym, mem.property.name.as_str().to_string()))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn record_es5_prototype_member(&mut self, key: ProtoKey, prop_name: String, val_ty: TypeId) {
+        let scheme = TypeScheme {
+            level: self.level,
+            body: val_ty,
+        };
+        self.es5_prototypes
+            .entry(key.clone())
+            .or_default()
+            .insert(prop_name, scheme);
+        self.sync_es5_prototype_export(&key);
+    }
+
+    fn record_es5_prototype_object(&mut self, key: ProtoKey, obj_ty: TypeId) {
+        let mut fields = BTreeMap::new();
+        let mut visited = Vec::new();
+        self.collect_object_fields_for_proto(obj_ty, &mut fields, &mut visited);
+        if fields.is_empty() {
+            return;
+        }
+        let entry = self.es5_prototypes.entry(key.clone()).or_default();
+        for (k, v) in fields {
+            entry.insert(
+                k,
+                TypeScheme {
+                    level: self.level,
+                    body: v,
+                },
+            );
+        }
+        self.sync_es5_prototype_export(&key);
+    }
+
+    /// Keep exported / global ES5 constructor bindings annotated with `{ prototype: { ... } }`
+    /// so cross-file importers of ES5 constructors observe their `.prototype` methods!
+    fn sync_es5_prototype_export(&mut self, key: &ProtoKey) {
+        let ProtoKey::Sym(sym_id) = *key else {
+            return;
+        };
+        let Some(proto_map) = self.es5_prototypes.get(key) else {
+            return;
+        };
+        let mut proto_fields = BTreeMap::new();
+        for (k, scheme) in proto_map {
+            proto_fields.insert(k.clone(), scheme.body);
+        }
+        let proto_obj = self.solver.arena.object(proto_fields, true);
+        let mut wrapper_fields = BTreeMap::new();
+        wrapper_fields.insert("prototype".to_string(), proto_obj);
+        let wrapper = self.solver.arena.object(wrapper_fields, true);
+
+        let name = self.scoping.symbol_name(sym_id).to_string();
+        let update_entry = |solver: &mut jscheck_types::Solver, entry: BindingEntry| match entry {
+            BindingEntry::Mono(ty) => {
+                let base = strip_prototype_wrapper(&solver.arena, ty);
+                BindingEntry::Mono(solver.arena.inter(vec![base, wrapper]))
+            }
+            BindingEntry::Poly(scheme) => {
+                let base = strip_prototype_wrapper(&solver.arena, scheme.body);
+                BindingEntry::Poly(TypeScheme {
+                    level: scheme.level,
+                    body: solver.arena.inter(vec![base, wrapper]),
+                })
+            }
+        };
+
+        if let Some(&existing) = self.exported_named.get(&name) {
+            let updated = update_entry(self.solver, existing);
+            self.exported_named.insert(name.clone(), updated);
+        }
+        if let Some(&existing) = self.user_globals.get(&name) {
+            let updated = update_entry(self.solver, existing);
+            self.user_globals.insert(name.clone(), updated);
+            if self.write_globals {
+                self.globals.insert(name, updated);
+            }
+        }
+    }
+
+    fn collect_object_fields_for_proto(
+        &self,
+        ty: TypeId,
+        out: &mut BTreeMap<String, TypeId>,
+        visited: &mut Vec<TypeId>,
+    ) {
+        if visited.contains(&ty) {
+            return;
+        }
+        visited.push(ty);
+        match self.solver.arena.get(ty) {
+            TypeData::Object { fields, .. } => {
+                for (k, &v) in fields {
+                    out.insert(k.clone(), v);
+                }
+            }
+            TypeData::Var(v) => {
+                for &lb in &self.solver.arena.var(*v).lower_bounds {
+                    self.collect_object_fields_for_proto(lb, out, visited);
+                }
+            }
+            TypeData::Inter(ms) => {
+                for &m in ms {
+                    self.collect_object_fields_for_proto(m, out, visited);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_type_prototype_fields(&self, callee_ty: TypeId, out: &mut BTreeMap<String, TypeId>) {
+        let mut visited = Vec::new();
+        self.collect_type_prototype_fields_rec(callee_ty, out, &mut visited);
+    }
+
+    fn collect_type_prototype_fields_rec(
+        &self,
+        ty: TypeId,
+        out: &mut BTreeMap<String, TypeId>,
+        visited: &mut Vec<TypeId>,
+    ) {
+        if visited.contains(&ty) {
+            return;
+        }
+        visited.push(ty);
+        match self.solver.arena.get(ty) {
+            TypeData::Object { fields, .. } => {
+                if let Some(&proto_ty) = fields.get("prototype") {
+                    let mut inner_vis = Vec::new();
+                    self.collect_object_fields_for_proto(proto_ty, out, &mut inner_vis);
+                }
+            }
+            TypeData::Inter(ms) => {
+                for &m in ms {
+                    self.collect_type_prototype_fields_rec(m, out, visited);
+                }
+            }
+            TypeData::Var(v) => {
+                for &lb in &self.solver.arena.var(*v).lower_bounds {
+                    self.collect_type_prototype_fields_rec(lb, out, visited);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_es5_this_props(
+        &self,
+        callee_expr: &Expression<'_>,
+        callee_ty: TypeId,
+        out: &mut BTreeSet<String>,
+    ) {
+        if let Some(props) = self.es5_ctor_this_props.get(&callee_ty) {
+            out.extend(props.iter().cloned());
+        }
+        if let Expression::Identifier(id) = callee_expr
+            && let Some(sym_id) = self.scoping.get_reference(id.reference_id()).symbol_id()
+            && let Some(entry) = self
+                .symbols
+                .get(&sym_id)
+                .or_else(|| self.hoisted_schemes.get(&sym_id))
+        {
+            let body_ty = match *entry {
+                BindingEntry::Mono(t) => t,
+                BindingEntry::Poly(s) => s.body,
+            };
+            if let Some(props) = self.es5_ctor_this_props.get(&body_ty) {
+                out.extend(props.iter().cloned());
+            }
+        }
+        if let TypeData::Var(v) = self.solver.arena.get(callee_ty) {
+            for &lb in &self.solver.arena.var(*v).lower_bounds {
+                if let Some(props) = self.es5_ctor_this_props.get(&lb) {
+                    out.extend(props.iter().cloned());
+                }
+            }
+        }
+    }
+
+    fn callee_always_returns_undefined(&self, callee_ty: TypeId) -> bool {
+        match self.solver.arena.get(callee_ty) {
+            TypeData::Func { ret, .. } => {
+                let mut visited = Vec::new();
+                self.classify_nullishness(*ret, &mut visited) == Undefinedness::Always
+            }
+            TypeData::Inter(ms) => ms.iter().any(|&m| self.callee_always_returns_undefined(m)),
+            _ => false,
+        }
     }
 
     fn infer_super_call(&mut self, call: &'a CallExpression<'a>, span: Span) -> TypeId {
@@ -965,6 +1262,31 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     return new_ty;
                 }
 
+                // Inside a regular function, record `this.prop = val` property names so
+                // ES5 constructor calls (`new Fn(...)`) allocate cells for those fields.
+                if matches!(member.object, Expression::ThisExpression(_))
+                    && let Some(props) = self.active_fn_this_props.as_mut()
+                {
+                    props.insert(prop_name.clone());
+                }
+
+                // ES5 prototype method attachment: `Fn.prototype.method = ...` or `NS.Fn.prototype.method = ...`.
+                if let Expression::StaticMemberExpression(inner_mem) = &member.object
+                    && inner_mem.property.name.as_str() == "prototype"
+                    && let Some(proto_key) = self.resolve_proto_key(&inner_mem.object)
+                {
+                    self.record_es5_prototype_member(proto_key, prop_name, new_ty);
+                    return new_ty;
+                }
+
+                // ES5 whole-prototype assignment: `Fn.prototype = { ... }`.
+                if prop_name == "prototype"
+                    && let Some(proto_key) = self.resolve_proto_key(&member.object)
+                {
+                    self.record_es5_prototype_object(proto_key, new_ty);
+                    return new_ty;
+                }
+
                 // Local strong update if mutating an unescaped local closed object literal.
                 if let Expression::Identifier(obj_ident) = &member.object
                     && let Some(sym_id) = self
@@ -1235,4 +1557,13 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
         None
     }
+}
+
+fn strip_prototype_wrapper(arena: &jscheck_types::TypeArena, ty: TypeId) -> TypeId {
+    if let TypeData::Inter(ms) = arena.get(ty)
+        && let Some(&first) = ms.first()
+    {
+        return first;
+    }
+    ty
 }
