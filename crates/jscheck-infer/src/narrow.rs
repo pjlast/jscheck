@@ -36,6 +36,22 @@ pub(crate) enum NarrowFact {
         prop: String,
         positive: bool,
     },
+    PropTruthy {
+        sym: SymbolId,
+        prop: String,
+        positive: bool,
+    },
+    PropNullCheck {
+        sym: SymbolId,
+        prop: String,
+        include_undefined: bool,
+        positive: bool,
+    },
+    PropUndefinedCheck {
+        sym: SymbolId,
+        prop: String,
+        positive: bool,
+    },
     IsArray {
         sym: SymbolId,
         positive: bool,
@@ -61,6 +77,9 @@ impl NarrowFact {
             | Self::UndefinedCheck { sym, .. }
             | Self::Truthy { sym, .. }
             | Self::HasProp { sym, .. }
+            | Self::PropTruthy { sym, .. }
+            | Self::PropNullCheck { sym, .. }
+            | Self::PropUndefinedCheck { sym, .. }
             | Self::IsArray { sym, .. }
             | Self::PropEqualsStr { sym, .. }
             | Self::InstanceOf { sym, .. } => *sym,
@@ -114,12 +133,12 @@ fn extract_facts_into(
                 });
             }
         }
-        Expression::StaticMemberExpression(member) if truthy => {
+        Expression::StaticMemberExpression(member) => {
             if let Some(sym) = ident_symbol(&member.object, scoping) {
-                out.push(NarrowFact::HasProp {
+                out.push(NarrowFact::PropTruthy {
                     sym,
                     prop: member.property.name.as_str().to_string(),
-                    positive: true,
+                    positive: truthy,
                 });
             }
         }
@@ -156,6 +175,19 @@ fn extract_facts_into(
                                 )
                             })
                     {
+                        out.push(fact);
+                        return;
+                    }
+
+                    // Check `obj.prop === null` / `obj.prop != null` / `obj.prop === undefined` (both sides).
+                    if let Some(fact) = extract_prop_nullish_pair(
+                        &bin.left, &bin.right, scoping, is_loose, positive,
+                    )
+                    .or_else(|| {
+                        extract_prop_nullish_pair(
+                            &bin.right, &bin.left, scoping, is_loose, positive,
+                        )
+                    }) {
                         out.push(fact);
                         return;
                     }
@@ -266,6 +298,51 @@ fn extract_nullish_pair(
     }
 }
 
+fn extract_prop_nullish_pair(
+    member_side: &Expression<'_>,
+    lit_side: &Expression<'_>,
+    scoping: &Scoping,
+    is_loose: bool,
+    positive: bool,
+) -> Option<NarrowFact> {
+    let Expression::StaticMemberExpression(member) = member_side else {
+        return None;
+    };
+    let sym = ident_symbol(&member.object, scoping)?;
+    let prop = member.property.name.as_str().to_string();
+    match lit_side {
+        Expression::NullLiteral(_) => Some(NarrowFact::PropNullCheck {
+            sym,
+            prop,
+            include_undefined: is_loose,
+            positive,
+        }),
+        Expression::Identifier(id)
+            if id.name.as_str() == "undefined"
+                && scoping
+                    .get_reference(id.reference_id())
+                    .symbol_id()
+                    .is_none() =>
+        {
+            if is_loose {
+                Some(NarrowFact::PropNullCheck {
+                    sym,
+                    prop,
+                    include_undefined: true,
+                    positive,
+                })
+            } else {
+                Some(NarrowFact::PropUndefinedCheck {
+                    sym,
+                    prop,
+                    positive,
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
 fn extract_prop_eq_str(
     member_side: &Expression<'_>,
     lit_side: &Expression<'_>,
@@ -325,16 +402,135 @@ pub(crate) fn narrow_type(
         return ty;
     }
 
+    // Property truthiness/nullish narrowing refines the specific field inside each `Object`
+    // leaf (e.g. `if (obj.list !== null)` or `if (!obj.list) obj.list = [];`) and eliminates
+    // any object variant whose refined property becomes `Never`!
+    if matches!(
+        fact,
+        NarrowFact::PropTruthy { .. }
+            | NarrowFact::PropNullCheck { .. }
+            | NarrowFact::PropUndefinedCheck { .. }
+    ) {
+        let mut refined_leaves = Vec::new();
+        for leaf in leaves {
+            if let Some(refined) =
+                refine_object_prop_leaf(solver, leaf, fact, class_ids, level, span)
+            {
+                refined_leaves.push(refined);
+            }
+        }
+        if refined_leaves.is_empty() && has_unconstrained {
+            return narrow_unconstrained(solver, ty, fact, level, span);
+        }
+        return solver.arena.union(refined_leaves);
+    }
+
     let kept: Vec<TypeId> = leaves
         .into_iter()
         .filter(|&leaf| leaf_matches_fact(solver, leaf, fact, class_ids))
         .collect();
 
-    if kept.is_empty() && has_unconstrained {
-        narrow_unconstrained(solver, ty, fact, level, span)
-    } else {
-        solver.arena.union(kept)
+    if has_unconstrained {
+        if kept.is_empty() {
+            return narrow_unconstrained(solver, ty, fact, level, span);
+        }
+        // Preserve both already-known matching leaves and future call-site values flowing
+        // through unconstrained `Var`s via a lazy `GuardFilter`.
+        let guarded = narrow_unconstrained(solver, ty, fact, level, span);
+        if guarded != ty {
+            return guarded;
+        }
     }
+
+    solver.arena.union(kept)
+}
+
+fn refine_object_prop_leaf(
+    solver: &mut Solver,
+    leaf: TypeId,
+    fact: &NarrowFact,
+    class_ids: &HashMap<SymbolId, ClassId>,
+    level: u32,
+    span: Span,
+) -> Option<TypeId> {
+    let (prop, prop_fact, positive) = match fact {
+        NarrowFact::PropTruthy {
+            sym,
+            prop,
+            positive,
+        } => (
+            prop.as_str(),
+            NarrowFact::Truthy {
+                sym: *sym,
+                positive: *positive,
+            },
+            *positive,
+        ),
+        NarrowFact::PropNullCheck {
+            sym,
+            prop,
+            include_undefined,
+            positive,
+        } => (
+            prop.as_str(),
+            NarrowFact::NullCheck {
+                sym: *sym,
+                include_undefined: *include_undefined,
+                positive: *positive,
+            },
+            *positive,
+        ),
+        NarrowFact::PropUndefinedCheck {
+            sym,
+            prop,
+            positive,
+        } => (
+            prop.as_str(),
+            NarrowFact::UndefinedCheck {
+                sym: *sym,
+                positive: *positive,
+            },
+            *positive,
+        ),
+        _ => return Some(leaf),
+    };
+
+    let TypeData::Object {
+        mut fields,
+        open,
+        class_id,
+    } = solver.arena.get(leaf).clone()
+    else {
+        return (!positive).then_some(leaf);
+    };
+
+    let Some(&field_ty) = fields.get(prop) else {
+        if open {
+            return Some(leaf);
+        }
+        // On a closed object missing `prop`, `obj.prop` is guaranteed `undefined`.
+        let undef = solver.arena.undefined();
+        let refined = narrow_type(solver, undef, &prop_fact, class_ids, level, span);
+        return if matches!(solver.arena.get(refined), TypeData::Never) {
+            None
+        } else {
+            Some(leaf)
+        };
+    };
+
+    let refined_field = narrow_type(solver, field_ty, &prop_fact, class_ids, level, span);
+    if matches!(solver.arena.get(refined_field), TypeData::Never) {
+        return None;
+    }
+    if refined_field == field_ty {
+        return Some(leaf);
+    }
+    fields.insert(prop.to_string(), refined_field);
+    Some(solver.arena.alloc(TypeData::Object {
+        fields,
+        open,
+        class_id,
+    }))
 }
 
 /// Collect concrete union/lower-bound leaves of `ty`. Returns `true` if an unconstrained
@@ -483,6 +679,11 @@ fn narrow_unconstrained(
             prop,
             positive: true,
             ..
+        }
+        | NarrowFact::PropTruthy {
+            prop,
+            positive: true,
+            ..
         } => {
             let (_, filtered) = solver.arena.fresh_var(level, span);
             solver.add_deferred_guard_filter(
@@ -550,7 +751,10 @@ fn leaf_matches_fact(
                 )
             }
         }
-        NarrowFact::HasProp { prop, positive, .. } => match data {
+        NarrowFact::HasProp { prop, positive, .. }
+        | NarrowFact::PropTruthy { prop, positive, .. }
+        | NarrowFact::PropNullCheck { prop, positive, .. }
+        | NarrowFact::PropUndefinedCheck { prop, positive, .. } => match data {
             TypeData::Object { fields, open, .. } => {
                 if fields.contains_key(prop) {
                     *positive

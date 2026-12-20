@@ -237,6 +237,13 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     span,
                 );
                 if narrowed != current_ty {
+                    if matches!(self.solver.arena.get(narrowed), TypeData::Never)
+                        && !matches!(self.solver.arena.get(current_ty), TypeData::Never)
+                    {
+                        // Contradictory guard (e.g. `else` of `if (!x)` when `x` is provably `null`):
+                        // mark this branch unreachable so post-branch SSA merges use only the live branch.
+                        self.terminated = true;
+                    }
                     self.symbols.insert(sym, BindingEntry::Mono(narrowed));
                 }
             }

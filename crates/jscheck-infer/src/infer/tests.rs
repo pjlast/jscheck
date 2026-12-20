@@ -1707,3 +1707,63 @@ const indices = buildGeo("position");
 "#,
     );
 }
+
+#[test]
+fn supports_branch_assigned_default_and_property_nullish_narrowing() {
+    assert_inline(
+        r#"
+// 1. Parameter default assignment `if (!end) end = start;` across nullish & valid calls:
+function pickEnd(start, end) {
+  if (!end) end = start;
+  return end.x;
+}
+const p1 = pickEnd({ x: 10 }, null);
+//    ^? number
+const p2 = pickEnd({ x: 10 }, { x: 20 });
+//    ^? number
+
+// 2. Unreachable else branch when `if (!x)` is guaranteed true propagates sibling assignments:
+let target = null;
+let sibling = null;
+if (!target) {
+  target = { x: 1 };
+  sibling = { ok: "yes" };
+}
+const tx = target.x;
+//    ^? number
+const sok = sibling.ok;
+//    ^? string
+
+// 3. Property nullish/truthiness narrowing (`if (!obj.list) obj.list = [];` & `if (obj.user !== null)`):
+const holder = { list: null };
+if (!holder.list) {
+  holder.list = [];
+}
+holder.list.push(7);
+const firstItem = holder.list[0];
+//    ^? number
+
+function greetUser(flag) {
+  const rec = flag ? { user: { name: "Ada" } } : { user: null };
+  if (rec.user !== null) {
+    return rec.user.name;
+  }
+  return "anon";
+}
+const gn = greetUser(true);
+//    ^? string
+
+// 4. Nullish / logical-or default assignments (`??=` / `||=`):
+let fallback = null;
+fallback ??= { count: 5 };
+const fc = fallback.count;
+//    ^? number
+
+let opt = undefined;
+opt ||= { label: "default" };
+const ol = opt.label;
+//    ^? string
+// @no-error
+"#,
+    );
+}

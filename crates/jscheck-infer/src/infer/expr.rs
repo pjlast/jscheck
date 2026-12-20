@@ -1205,9 +1205,22 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             | AssignmentOperator::BitwiseOR
             | AssignmentOperator::BitwiseXOR
             | AssignmentOperator::BitwiseAnd => self.solver.arena.number(),
-            AssignmentOperator::LogicalAnd
-            | AssignmentOperator::LogicalOr
-            | AssignmentOperator::LogicalNullish => {
+            AssignmentOperator::LogicalOr | AssignmentOperator::LogicalNullish => {
+                let lhs_ty = self.read_assignment_target(&assign.left);
+                let mut visited = Vec::new();
+                match self.classify_nullishness(lhs_ty, &mut visited) {
+                    Undefinedness::Always => rhs_ty,
+                    Undefinedness::Never => lhs_ty,
+                    Undefinedness::Maybe => {
+                        let (_, out) = self.solver.arena.fresh_var(self.level, span);
+                        let non_nullish = self.strip_nullish(lhs_ty);
+                        self.solver.constrain(non_nullish, out, span);
+                        self.solver.constrain(rhs_ty, out, span);
+                        out
+                    }
+                }
+            }
+            AssignmentOperator::LogicalAnd => {
                 let lhs_ty = self.read_assignment_target(&assign.left);
                 let (_, out) = self.solver.arena.fresh_var(self.level, span);
                 self.solver.constrain(lhs_ty, out, span);
