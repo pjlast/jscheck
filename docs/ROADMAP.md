@@ -107,3 +107,13 @@ Goal: Deliver a snappy, modern JS IDE experience directly from the same binary.
 - [x] Implement `textDocument/definition` and `textDocument/references` using `oxc_semantic` + workspace symbols.
 - [x] Implement `textDocument/completion` using inferred structural shapes (including inferred upper bounds on uncalled function parameters!).
 - [ ] Benchmark latency on medium-to-large JS repositories; introduce `salsa` memoization if profiling shows cross-file invalidation bottlenecks.
+
+---
+
+## Post-Phase-6 Polish Backlog (Real-World Corpus Findings)
+
+Items discovered during full-repo benchmarking against Three.js (`src/` + `examples/`):
+
+- [ ] **ES5 `.prototype` methods:** Model `Fn.prototype.method = function () { ... }` assignments on constructor functions (e.g. `new TWEEN.Tween(...).to(...)`).
+- [ ] **Nested & branch-scoped object literal strong updates:** Extend local strong updates beyond top-level `obj.prop = val` to handle nested paths (`data.data.attributes[k] = ...`) and conditional property initialization (`if (...) { object.children = []; object.children.push(...); }`).
+- [ ] **Branch-assigned default narrowing:** Track non-null refinement across `if (!end) end = start;` default-initialization patterns.

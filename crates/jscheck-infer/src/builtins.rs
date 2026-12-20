@@ -364,8 +364,20 @@ fn populate_dom_globals(
     elem_fields.insert("focus".to_string(), fn_to_undef);
     elem_fields.insert("blur".to_string(), fn_to_undef);
     elem_fields.insert("click".to_string(), fn_to_undef);
+    elem_fields.insert("width".to_string(), num);
+    elem_fields.insert("height".to_string(), num);
+    elem_fields.insert("clientWidth".to_string(), num);
+    elem_fields.insert("clientHeight".to_string(), num);
+    elem_fields.insert(
+        "getContext".to_string(),
+        solver.arena.func_with_rest(vec![], Some(unknown), dynamic),
+    );
 
-    let elem_inst = solver.arena.class_instance(elem_fields, elem_cid);
+    // Keep `HTMLElement` open so tag-specific DOM APIs (`HTMLCanvasElement`, `HTMLVideoElement`,
+    // `HTMLInputElement`, custom elements) never trigger false-positive `undefined` errors.
+    let elem_inst = solver
+        .arena
+        .class_instance_open(elem_fields, elem_cid, true);
     solver.constrain(elem_inst, elem_self_var, span);
 
     // Storage (`localStorage` / `sessionStorage`)

@@ -1010,6 +1010,24 @@ function initMesh() {
 }
 initMesh();
 mesh.dispose();
+
+// Short-circuit narrowing inside `&&` and `||`:
+function checkTarget(rt) {
+  if (rt !== null && rt.width > 0) {
+    return rt.width;
+  }
+  return 0;
+}
+checkTarget(null);
+checkTarget({ width: 512 });
+
+function orGuard(rt) {
+  if (!rt || rt.width > 0) {
+    return true;
+  }
+  return false;
+}
+orGuard(null);
 // @no-error
 "#,
     );
@@ -1150,6 +1168,11 @@ const got = map.get("key");
       }
       const saved = localStorage.getItem("token");
       //    ^? string | null
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d");
+      //    ^? Dynamic
+      const w = canvas.width;
+      //    ^? number
     </script>
   </body>
 </html>

@@ -724,7 +724,35 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         span: Span,
     ) -> TypeId {
         let lhs = self.infer_expression(&logical.left);
-        let rhs = self.infer_expression(&logical.right);
+        // Short-circuit narrowing: the RHS of `a && b` only runs when `a` is truthy,
+        // and the RHS of `a || b` only runs when `a` is falsy.
+        let rhs = match logical.operator {
+            LogicalOperator::And => {
+                let facts = extract_facts(&logical.left, self.scoping, true);
+                if facts.is_empty() {
+                    self.infer_expression(&logical.right)
+                } else {
+                    let base_symbols = self.symbols.clone();
+                    self.apply_narrow_facts(&facts, span);
+                    let r = self.infer_expression(&logical.right);
+                    self.symbols = base_symbols;
+                    r
+                }
+            }
+            LogicalOperator::Or => {
+                let facts = extract_facts(&logical.left, self.scoping, false);
+                if facts.is_empty() {
+                    self.infer_expression(&logical.right)
+                } else {
+                    let base_symbols = self.symbols.clone();
+                    self.apply_narrow_facts(&facts, span);
+                    let r = self.infer_expression(&logical.right);
+                    self.symbols = base_symbols;
+                    r
+                }
+            }
+            LogicalOperator::Coalesce => self.infer_expression(&logical.right),
+        };
         match logical.operator {
             LogicalOperator::Coalesce => {
                 let mut visited = Vec::new();
