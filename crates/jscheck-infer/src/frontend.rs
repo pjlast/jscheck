@@ -19,8 +19,17 @@ pub struct AnalyzeOptions {
     pub include_dom: bool,
     /// Materialize per-binding/expression hover strings and `oxc_semantic` reference tables.
     pub collect_hovers: bool,
-    /// Materialize per-expression structural member lists (only needed for dot-completion).
+    /// Materialize binding info (`bindings`) even when full hover/reference tables are skipped.
+    pub collect_bindings: bool,
+    /// Materialize per-expression structural member lists for every expression.
     pub collect_members: bool,
+    /// Targeted byte offset for single-expression dot-completion (`collect_type_members` runs
+    /// only on the narrowest expression covering this offset instead of the whole file).
+    pub member_offset: Option<u32>,
+    /// Materialize in-scope global completion entries (needed for identifier completion).
+    pub collect_globals: bool,
+    /// Build and fingerprint a compacted [`ModuleSummary`] (skipped for ephemeral queries).
+    pub collect_summary: bool,
 }
 
 impl AnalyzeOptions {
@@ -29,7 +38,11 @@ impl AnalyzeOptions {
         Self {
             include_dom,
             collect_hovers: false,
+            collect_bindings: false,
             collect_members: false,
+            member_offset: None,
+            collect_globals: false,
+            collect_summary: true,
         }
     }
 
@@ -38,16 +51,53 @@ impl AnalyzeOptions {
         Self {
             include_dom,
             collect_hovers: true,
+            collect_bindings: true,
             collect_members: false,
+            member_offset: None,
+            collect_globals: false,
+            collect_summary: true,
         }
     }
 
-    /// Completion mode (includes structural member tables for dot-completion).
+    /// Full completion mode (includes structural member tables for all expressions).
     pub const fn completion(include_dom: bool) -> Self {
         Self {
             include_dom,
             collect_hovers: true,
+            collect_bindings: true,
             collect_members: true,
+            member_offset: None,
+            collect_globals: true,
+            collect_summary: false,
+        }
+    }
+
+    /// Targeted dot-completion mode: runs `collect_type_members` only for the narrowest
+    /// expression covering `offset`, skipping hover formatting, semantic node tables,
+    /// global completion formatting, and summary compaction.
+    pub const fn dot_completion(include_dom: bool, offset: u32) -> Self {
+        Self {
+            include_dom,
+            collect_hovers: false,
+            collect_bindings: false,
+            collect_members: false,
+            member_offset: Some(offset),
+            collect_globals: false,
+            collect_summary: false,
+        }
+    }
+
+    /// Identifier-completion mode: collects local bindings and in-scope globals without
+    /// structural member tables, semantic node references, or summary compaction.
+    pub const fn ident_completion(include_dom: bool) -> Self {
+        Self {
+            include_dom,
+            collect_hovers: false,
+            collect_bindings: true,
+            collect_members: false,
+            member_offset: None,
+            collect_globals: true,
+            collect_summary: false,
         }
     }
 }
@@ -144,6 +194,12 @@ pub fn analyze_html_with_options(
                 // External module scripts have isolated scopes and do not pollute document globals.
             }
             ScriptEntry::Inline(script) => {
+                // For targeted dot-completion, stop once we pass the script containing the cursor.
+                if let Some(target_offset) = options.member_offset
+                    && script.base_offset > target_offset
+                {
+                    break;
+                }
                 let (source_type, read_globals, write_globals) = match script.kind {
                     ScriptKind::Classic => (SourceType::script(), true, true),
                     ScriptKind::Module => (SourceType::mjs(), true, false),
@@ -284,8 +340,7 @@ fn analyze_js_slice(
             read_globals,
             write_globals,
             imports,
-            options.collect_hovers,
-            options.collect_members,
+            options,
         );
         bindings = inferred.bindings;
         hover_entries = inferred.hover_entries;

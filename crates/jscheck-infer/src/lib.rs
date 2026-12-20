@@ -238,4 +238,35 @@ const after = "still here";
         assert_eq!(ty, "string");
         assert_eq!(&src[span.start as usize..span.end as usize], "greeting");
     }
+
+    #[test]
+    fn dot_completion_options_only_collect_single_target_expression() {
+        let src = r#"
+const a = { alpha: 1, beta: 2 };
+const b = { gamma: 3, delta: 4 };
+const c = { epsilon: 5 };
+a.alpha;
+b.gamma;
+"#;
+        let offset = u32::try_from(src.find("b.gamma").unwrap()).unwrap();
+        let empty = std::collections::HashMap::new();
+        let (res, summary) = analyze_module_with_options(
+            src,
+            "test.js",
+            &empty,
+            AnalyzeOptions::dot_completion(false, offset),
+        );
+        assert_eq!(
+            res.member_entries.len(),
+            1,
+            "dot_completion should only materialize members for the targeted offset"
+        );
+        assert!(res.hover_entries.is_empty());
+        assert!(summary.fingerprint.is_empty());
+        let members = res
+            .members_at_offset(offset)
+            .expect("expected members for b");
+        let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["delta", "gamma"]);
+    }
 }

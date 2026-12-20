@@ -24,6 +24,7 @@ use oxc_ast::ast::{Expression, Function, ModuleExportName, Program, PropertyKey}
 use oxc_semantic::{Scoping, SymbolId};
 use oxc_span::GetSpan;
 
+use crate::frontend::AnalyzeOptions;
 use crate::module::ModuleSummary;
 use crate::{BindingInfo, Diagnostic, ImportLink};
 
@@ -151,8 +152,7 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
     read_globals: bool,
     write_globals: bool,
     module_imports: &'m HashMap<String, &'m ModuleSummary>,
-    collect_hovers: bool,
-    collect_members: bool,
+    options: AnalyzeOptions,
 ) -> InferredSlice {
     let conflict_start = env.solver.conflicts().len();
     let mut ctx = InferCtx {
@@ -199,7 +199,7 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
     };
 
     ctx.infer_statements(&program.body);
-    ctx.finish(collect_hovers, collect_members)
+    ctx.finish(options)
 }
 
 pub(super) struct InferCtx<'a, 'e> {
@@ -468,12 +468,14 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
     }
 
-    fn finish(self, collect_hovers: bool, collect_members: bool) -> InferredSlice {
+    fn finish(self, options: AnalyzeOptions) -> InferredSlice {
         let mut bindings = Vec::new();
         let mut hover_entries = Vec::new();
         let mut member_entries = Vec::new();
 
-        if collect_hovers || collect_members {
+        let need_symbols =
+            options.collect_hovers || options.collect_bindings || options.collect_members;
+        if need_symbols {
             for symbol_id in self.scoping.symbol_ids() {
                 let name = self.scoping.symbol_name(symbol_id).to_string();
                 let span = self.shift_raw_span(self.scoping.symbol_span(symbol_id));
@@ -493,26 +495,26 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
                 let inferred_type = match entry_opt {
                     Some(BindingEntry::Mono(ty)) => {
-                        if collect_members {
+                        if options.collect_members && options.member_offset.is_none() {
                             let members = collect_type_members(&self.solver.arena, ty);
                             if !members.is_empty() {
                                 member_entries.push((span, members));
                             }
                         }
-                        if collect_hovers {
+                        if options.collect_hovers || options.collect_bindings {
                             format_type_with_polarity(&self.solver.arena, ty, polarity)
                         } else {
                             String::new()
                         }
                     }
                     Some(BindingEntry::Poly(scheme)) => {
-                        if collect_members {
+                        if options.collect_members && options.member_offset.is_none() {
                             let members = collect_type_members(&self.solver.arena, scheme.body);
                             if !members.is_empty() {
                                 member_entries.push((span, members));
                             }
                         }
-                        if collect_hovers {
+                        if options.collect_hovers || options.collect_bindings {
                             format_type_with_polarity(
                                 &self.solver.arena,
                                 scheme.body,
@@ -525,8 +527,10 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     None => "unknown".to_string(),
                 };
 
-                if collect_hovers {
+                if options.collect_hovers {
                     hover_entries.push((span, inferred_type.clone()));
+                }
+                if options.collect_hovers || options.collect_bindings {
                     bindings.push(BindingInfo {
                         name,
                         span,
@@ -535,13 +539,53 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     });
                 }
             }
+        }
 
+        if let Some(target_offset) = options.member_offset {
+            // Targeted dot-completion: only inspect the handful of spans covering `target_offset`,
+            // sorted narrowest-first, stopping at the first non-empty structural member list.
+            let mut candidates: Vec<(Span, TypeId)> = Vec::new();
+            for symbol_id in self.scoping.symbol_ids() {
+                let span = self.shift_raw_span(self.scoping.symbol_span(symbol_id));
+                if span.start <= target_offset && target_offset < span.end {
+                    let entry_opt = self
+                        .symbols
+                        .get(&symbol_id)
+                        .or_else(|| self.declared_symbols.get(&symbol_id))
+                        .copied();
+                    if let Some(entry) = entry_opt {
+                        let ty = match entry {
+                            BindingEntry::Mono(ty) => ty,
+                            BindingEntry::Poly(scheme) => scheme.body,
+                        };
+                        candidates.push((span, ty));
+                    }
+                }
+            }
+            for &(span, ty, _) in &self.hover_types {
+                if span.start <= target_offset && target_offset < span.end {
+                    candidates.push((span, ty));
+                }
+            }
+            candidates.sort_by_key(|(span, _)| {
+                (span.end.saturating_sub(span.start), span.start, span.end)
+            });
+            for (span, ty) in candidates {
+                let members = collect_type_members(&self.solver.arena, ty);
+                if !members.is_empty() {
+                    member_entries.push((span, members));
+                    break;
+                }
+            }
+        }
+
+        if options.collect_hovers || (options.collect_members && options.member_offset.is_none()) {
             for (span, ty, pol) in self.hover_types {
-                if collect_hovers {
+                if options.collect_hovers {
                     let rendered = format_type_with_polarity(&self.solver.arena, ty, pol);
                     hover_entries.push((span, rendered));
                 }
-                if collect_members {
+                if options.collect_members && options.member_offset.is_none() {
                     let members = collect_type_members(&self.solver.arena, ty);
                     if !members.is_empty() {
                         member_entries.push((span, members));
@@ -551,7 +595,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
 
         let mut global_comp_map: BTreeMap<String, String> = BTreeMap::new();
-        if collect_members && self.read_globals {
+        if (options.collect_globals || options.collect_members) && self.read_globals {
             for (name, &entry) in self.globals.iter() {
                 let ty = match entry {
                     BindingEntry::Mono(t) => t,
@@ -565,29 +609,37 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
         let global_completions: Vec<(String, String)> = global_comp_map.into_iter().collect();
 
-        let mutable_cell_vars: HashSet<VarId> =
-            self.mutable_cells.values().map(|&(v, _)| v).collect();
-        let type_conflicts = self.solver.conflicts()[self.conflict_start..].to_vec();
-        let diagnostics =
-            conflicts_to_diagnostics(self.solver, &type_conflicts, &mutable_cell_vars);
+        let (diagnostics, type_conflicts) = if options.collect_summary || options.collect_hovers {
+            let mutable_cell_vars: HashSet<VarId> =
+                self.mutable_cells.values().map(|&(v, _)| v).collect();
+            let type_conflicts = self.solver.conflicts()[self.conflict_start..].to_vec();
+            let diagnostics =
+                conflicts_to_diagnostics(self.solver, &type_conflicts, &mutable_cell_vars);
+            (diagnostics, type_conflicts)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
-        let mut all_classes = self.user_classes;
-        for (k, v) in self.exported_classes {
-            all_classes.insert(k, v);
-        }
-
-        let summary = ModuleSummary::compact_from(
-            self.solver,
-            &self.exported_named,
-            self.exported_default,
-            &self.cjs_named,
-            &self.user_globals,
-            &all_classes,
-            self.default_class,
-            self.class_meta,
-            self.export_spans,
-            self.global_spans,
-        );
+        let summary = if options.collect_summary {
+            let mut all_classes = self.user_classes;
+            for (k, v) in self.exported_classes {
+                all_classes.insert(k, v);
+            }
+            ModuleSummary::compact_from(
+                self.solver,
+                &self.exported_named,
+                self.exported_default,
+                &self.cjs_named,
+                &self.user_globals,
+                &all_classes,
+                self.default_class,
+                self.class_meta,
+                self.export_spans,
+                self.global_spans,
+            )
+        } else {
+            ModuleSummary::default()
+        };
 
         InferredSlice {
             bindings,
