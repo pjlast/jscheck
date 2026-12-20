@@ -106,7 +106,7 @@ Goal: Deliver a snappy, modern JS IDE experience directly from the same binary.
 - [x] Implement `textDocument/hover` showing simplified inferred types and function signatures.
 - [x] Implement `textDocument/definition` and `textDocument/references` using `oxc_semantic` + workspace symbols.
 - [x] Implement `textDocument/completion` using inferred structural shapes (including inferred upper bounds on uncalled function parameters!).
-- [ ] Benchmark latency on medium-to-large JS repositories; introduce `salsa` memoization if profiling shows cross-file invalidation bottlenecks.
+- [x] Benchmark latency on medium-to-large JS repositories; introduce `salsa` memoization if profiling shows cross-file invalidation bottlenecks. *(Completed in [`docs/BENCHMARKS.md`](./BENCHMARKS.md): profiled on 500-file synthetic + Three.js `src/` & `examples/`, optimized dot-completion 84x and go-to-definition 266x, and deferred `salsa` in favor of our Flow-style summary fingerprint cache.)*
 
 ---
 
@@ -117,3 +117,4 @@ Items discovered during full-repo benchmarking against Three.js (`src/` + `examp
 - [ ] **ES5 `.prototype` methods:** Model `Fn.prototype.method = function () { ... }` assignments on constructor functions (e.g. `new TWEEN.Tween(...).to(...)`).
 - [ ] **Nested & branch-scoped object literal strong updates:** Extend local strong updates beyond top-level `obj.prop = val` to handle nested paths (`data.data.attributes[k] = ...`) and conditional property initialization (`if (...) { object.children = []; object.children.push(...); }`).
 - [ ] **Branch-assigned default narrowing:** Track non-null refinement across `if (!end) end = start;` default-initialization patterns.
+- [ ] **Per-export fingerprints & lazy early-cutoff invalidation:** Reduce transitive re-checks on hub-module signature edits (e.g. adding an unused export to `Vector3.js`) without eagerly evicting unchanged intermediate summaries (or adopt `salsa` if monorepo scale warrants it).
