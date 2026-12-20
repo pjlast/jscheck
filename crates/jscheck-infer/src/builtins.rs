@@ -108,9 +108,11 @@ pub(crate) fn populate_builtins(
     obj_fields.insert("fromEntries".to_string(), fn_to_dyn);
     obj_fields.insert("hasOwn".to_string(), fn_to_bool);
     let obj_global = solver.arena.object(obj_fields, true);
-    insert_poly(globals, "Object", obj_global);
+    let obj_ctor = solver.arena.func_with_rest(vec![], Some(unknown), dynamic);
+    let obj_inter = solver.arena.inter(vec![obj_ctor, obj_global]);
+    insert_poly(globals, "Object", obj_inter);
 
-    // Array static methods
+    // Array constructor + static methods
     let mut arr_fields = BTreeMap::new();
     arr_fields.insert("isArray".to_string(), fn_to_bool);
     arr_fields.insert(
@@ -126,9 +128,13 @@ pub(crate) fn populate_builtins(
         solver.arena.func_with_rest(vec![], Some(of_t), of_arr),
     );
     let arr_global = solver.arena.object(arr_fields, true);
-    insert_poly(globals, "Array", arr_global);
+    let arr_ctor = solver
+        .arena
+        .func_with_rest(vec![], Some(unknown), unknown_arr);
+    let arr_inter = solver.arena.inter(vec![arr_ctor, arr_global]);
+    insert_poly(globals, "Array", arr_inter);
 
-    // Promise static methods (`Promise.resolve`, `Promise.reject`, `Promise.all`)
+    // Promise constructor + static methods (`new Promise(...)`, `Promise.resolve`, `Promise.reject`, `Promise.all`)
     let (_, res_t) = solver.arena.fresh_var(1, span);
     let prom_res_t = solver.arena.promise(res_t);
     let resolve_fn = solver.arena.func(vec![res_t], prom_res_t);
@@ -148,7 +154,11 @@ pub(crate) fn populate_builtins(
         solver.arena.func(vec![unknown], prom_unknown),
     );
     let promise_global = solver.arena.object(promise_fields, true);
-    insert_poly(globals, "Promise", promise_global);
+    let promise_ctor = solver
+        .arena
+        .func_with_rest(vec![], Some(unknown), prom_unknown);
+    let promise_inter = solver.arena.inter(vec![promise_ctor, promise_global]);
+    insert_poly(globals, "Promise", promise_inter);
 
     // Error class
     let error_cid = solver.arena.alloc_class("Error", None);

@@ -1316,8 +1316,8 @@ impl Solver {
             (TypeData::Inter(members), _) => {
                 let mut matched = false;
                 for m in &members {
-                    if self.is_structurally_compatible(*m, rhs) {
-                        self.constrain(*m, rhs, span);
+                    if self.is_member_compatible_with_consumer(*m, rhs) {
+                        self.constrain_with_origin(*m, rhs, span, origin_span);
                         matched = true;
                         break;
                     }

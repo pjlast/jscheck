@@ -781,7 +781,27 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     self.mark_expr_escaped(expr);
                     self.infer_expression(expr)
                 }
-                None => self.solver.arena.undefined(),
+                None => {
+                    // Late-initialized `let x;` that is assigned later (e.g. inside `init()`):
+                    // allocate a mutable cell var so closures capturing `x` receive the assigned
+                    // value instead of falsely assuming `x` is permanently `undefined`.
+                    let has_later_write = match &declarator.id {
+                        BindingPattern::BindingIdentifier(ident) => {
+                            ident.symbol_id.get().is_some_and(|sym| {
+                                self.scoping
+                                    .get_resolved_references(sym)
+                                    .any(|r| r.is_write())
+                            })
+                        }
+                        _ => false,
+                    };
+                    if has_later_write {
+                        let span = self.shift_raw_span(declarator.span);
+                        self.solver.arena.fresh_var(outer_level, span).1
+                    } else {
+                        self.solver.arena.undefined()
+                    }
+                }
             };
             self.level = outer_level;
 

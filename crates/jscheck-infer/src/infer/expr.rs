@@ -783,7 +783,18 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 self.mark_expr_escaped(&assign.right);
                 let ref_id = ident.reference_id();
                 if let Some(sym_id) = self.scoping.get_reference(ref_id).symbol_id() {
-                    self.record_symbol(sym_id, BindingEntry::Mono(new_ty));
+                    // If mutating an outer-level cell variable (e.g. `let camera; function init() { camera = ... }`),
+                    // flow the assigned value into that cell so sibling closures observe it!
+                    if let Some(&decl_level) = self.symbol_levels.get(&sym_id)
+                        && self.level > decl_level
+                        && let Some(BindingEntry::Mono(prev_ty)) =
+                            self.symbols.get(&sym_id).copied()
+                        && matches!(self.solver.arena.get(prev_ty), TypeData::Var(_))
+                    {
+                        self.solver.constrain(new_ty, prev_ty, span);
+                    } else {
+                        self.record_symbol(sym_id, BindingEntry::Mono(new_ty));
+                    }
                     self.hover_types.push((
                         self.shift_raw_span(ident.span),
                         new_ty,

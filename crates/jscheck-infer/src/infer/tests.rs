@@ -967,6 +967,22 @@ function logMessage(arg) {
 logMessage("hello");
 logMessage(42);
 // @no-error
+
+// Callable built-in constructors with static namespaces (`new Array`, `new Promise`, `Object`)
+// AND late-initialized `let` variables populated by `init()` before callbacks run:
+const buf = new Array(10);
+const isArr = Array.isArray(buf);
+const p = new Promise((resolve) => resolve(1));
+const p2 = Promise.resolve(42);
+let camera;
+const readCam = () => camera.x;
+function initCam() {
+  camera = { x: 1 };
+}
+initCam();
+const camX = readCam();
+//    ^? number
+// @no-error
 "#,
     );
 
