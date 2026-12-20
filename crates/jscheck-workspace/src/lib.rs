@@ -13,7 +13,8 @@ use jscheck_infer::html::{ScriptEntry, ScriptKind, extract_html_scripts, is_html
 use jscheck_infer::{
     AnalysisResult, AnalyzeOptions, DocumentSymbolInfo, InlayHintInfo, ModuleSummary, OutlineKind,
     analyze_dts_with_imports, analyze_html_with_ambient, analyze_module_with_ambient,
-    extract_document_symbols, extract_inlay_hints, extract_js_specifiers, is_dts_filename,
+    extract_document_symbols, extract_inlay_hints, extract_js_specifiers,
+    extract_param_names_at_decl, find_enclosing_call, is_dts_filename, split_function_signature,
 };
 use jscheck_types::{MemberKind, Span, TypeMember};
 use oxc_resolver::{ResolveOptions, Resolver};
@@ -33,6 +34,29 @@ pub enum CompletionKind {
     Method,
     Property,
     Variable,
+}
+
+/// Signature help metadata for an active call site (`textDocument/signatureHelp`).
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct SignatureHelpInfo {
+    pub label: String,
+    pub doc: Option<String>,
+    pub parameters: Vec<String>,
+    pub active_parameter: u32,
+}
+
+/// Kind of same-file symbol highlight (`textDocument/documentHighlight`).
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
+pub enum HighlightKind {
+    Read,
+    Write,
+}
+
+/// A single same-file symbol highlight occurrence.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
+pub struct HighlightEntry {
+    pub span: Span,
+    pub kind: HighlightKind,
 }
 
 /// Flat workspace symbol search result for `workspace/symbol`.
@@ -220,6 +244,169 @@ impl Workspace {
             return Ok(content.clone());
         }
         fs::read_to_string(&norm)
+    }
+
+    /// Compute signature help for an active call site enclosing `offset` (works mid-typing
+    /// on unclosed calls like `add(1, |`, combining inferred types, parameter names, and JSDoc).
+    pub fn signature_help_at(
+        &mut self,
+        path: impl AsRef<Path>,
+        offset: u32,
+    ) -> Option<SignatureHelpInfo> {
+        let norm = normalize_path(path.as_ref(), Some(&self.root));
+        let source = self.read_file_content(&norm).ok()?;
+        let call_ctx = find_enclosing_call(&source, offset)?;
+
+        // Try direct hover lookup on the callee; if an unclosed `(` caused a parse error,
+        // ephemerally blank `open_paren..cursor` with spaces so the callee still type-checks!
+        let mut patched_src_opt: Option<String> = None;
+        let mut patched_decl_span: Option<Span> = None;
+        let hover = self
+            .hover_info_at(&norm, call_ctx.callee_offset)
+            .filter(|h| h.ty.contains("=>"))
+            .or_else(|| {
+                let mut patched = source.clone().into_bytes();
+                let start = (call_ctx.open_paren as usize).min(patched.len());
+                let end = (offset as usize).min(patched.len());
+                for b in &mut patched[start..end] {
+                    *b = b' ';
+                }
+                let patched_str = String::from_utf8(patched).ok()?;
+                let is_html = is_html_filename(norm.to_string_lossy().as_ref());
+                let res =
+                    self.analyze_ephemeral(&norm, &patched_str, AnalyzeOptions::ide(is_html))?;
+                let (ty, span) = res.type_at_offset(call_ctx.callee_offset)?;
+                let doc = res
+                    .doc_for_offset(call_ctx.callee_offset)
+                    .map(str::to_string);
+                patched_decl_span = res
+                    .reference_at_offset(call_ctx.callee_offset)
+                    .map(|r| r.target_span);
+                patched_src_opt = Some(patched_str);
+                Some(HoverInfo {
+                    ty: ty.to_string(),
+                    span,
+                    doc,
+                })
+            })?;
+
+        let (param_types, ret_type) = split_function_signature(&hover.ty)?;
+
+        // Enrich with real source parameter names from the callee's declaration if available.
+        let param_names = self
+            .goto_definition(&norm, call_ctx.callee_offset)
+            .and_then(|loc| {
+                let target_src = self.read_file_content(&loc.path).ok()?;
+                let target_name = loc
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file.js");
+                extract_param_names_at_decl(&target_src, target_name, loc.span)
+            })
+            .or_else(|| {
+                let decl_span = patched_decl_span?;
+                let patched_str = patched_src_opt.as_deref()?;
+                let fname = norm
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file.js");
+                extract_param_names_at_decl(patched_str, fname, decl_span)
+            });
+
+        let parameters: Vec<String> = if let Some(names) = param_names
+            && !names.is_empty()
+        {
+            let count = names.len().max(param_types.len());
+            (0..count)
+                .map(|i| match (names.get(i), param_types.get(i)) {
+                    (Some(n), Some(t)) => format!("{n}: {t}"),
+                    (Some(n), None) => n.clone(),
+                    (None, Some(t)) => t.clone(),
+                    (None, None) => String::new(),
+                })
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            param_types
+        };
+
+        let label = format!("({}) => {ret_type}", parameters.join(", "));
+        let active = if parameters.is_empty() {
+            0
+        } else {
+            call_ctx
+                .active_parameter
+                .min(u32::try_from(parameters.len().saturating_sub(1)).unwrap_or(0))
+        };
+
+        Some(SignatureHelpInfo {
+            label,
+            doc: hover.doc,
+            parameters,
+            active_parameter: active,
+        })
+    }
+
+    /// Highlight all same-file read/write occurrences of the symbol under `offset`.
+    pub fn document_highlights_at(
+        &mut self,
+        path: impl AsRef<Path>,
+        offset: u32,
+    ) -> Vec<HighlightEntry> {
+        let norm = normalize_path(path.as_ref(), Some(&self.root));
+        let Ok(res) = self.analyze_file_ref(&norm) else {
+            return Vec::new();
+        };
+
+        // 1. Resolved local lexical symbol (declaration + all local references).
+        let target_decl = res
+            .reference_at_offset(offset)
+            .map(|r| r.target_span)
+            .or_else(|| {
+                res.bindings
+                    .iter()
+                    .find(|b| b.span.start <= offset && offset < b.span.end)
+                    .map(|b| b.span)
+            });
+
+        if let Some(decl_span) = target_decl {
+            let mut set = BTreeSet::new();
+            set.insert(HighlightEntry {
+                span: decl_span,
+                kind: HighlightKind::Write,
+            });
+            for r in &res.references {
+                if r.target_span == decl_span {
+                    set.insert(HighlightEntry {
+                        span: r.span,
+                        kind: if r.is_write {
+                            HighlightKind::Write
+                        } else {
+                            HighlightKind::Read
+                        },
+                    });
+                }
+            }
+            return set.into_iter().collect();
+        }
+
+        // 2. Unbound global identifier (highlight all same-name global occurrences in this file).
+        if let Some(gref) = res.global_reference_at_offset(offset) {
+            let name = gref.name.as_str();
+            let mut set = BTreeSet::new();
+            for g in &res.global_references {
+                if g.name == name {
+                    set.insert(HighlightEntry {
+                        span: g.span,
+                        kind: HighlightKind::Read,
+                    });
+                }
+            }
+            return set.into_iter().collect();
+        }
+
+        Vec::new()
     }
 
     /// Extract non-noisy inferred type inlay hints within `[range_start, range_end]`.
@@ -2056,5 +2243,38 @@ function inspectAccount(acct) {
         let acct_labels: Vec<&str> = acct_comps.iter().map(|c| c.label.as_str()).collect();
         assert!(acct_labels.contains(&"id"), "got: {acct_comps:?}");
         assert!(acct_labels.contains(&"email"), "got: {acct_comps:?}");
+    }
+
+    #[test]
+    fn provides_signature_help_and_read_write_document_highlights() {
+        let mut ws = Workspace::new("/sig-proj");
+        let src = r#"
+/** Multiplies two numbers. */
+function mul(a, b) {
+  return a * b;
+}
+let total = mul(2, 3);
+total = mul(total, 
+"#;
+        let path = ws.set_overlay("calc.js", src);
+
+        // Signature help right after `mul(total, ` (mid-typing unclosed call, active param = 1!)
+        let cursor = src.len() as u32;
+        let sig = ws
+            .signature_help_at(&path, cursor)
+            .expect("expected signature help");
+        assert_eq!(sig.active_parameter, 1);
+        assert!(sig.label.contains("a:"), "got: {}", sig.label);
+        assert!(sig.label.contains("b:"), "got: {}", sig.label);
+        assert_eq!(sig.doc.as_deref(), Some("Multiplies two numbers."));
+
+        // Document highlights on `total` distinguish write vs read!
+        let clean_src = src.replace("total = mul(total, \n", "total = mul(total, 4);\n");
+        ws.update_file(&path, &clean_src);
+        let total_off = clean_src.find("total = mul(2").unwrap() as u32;
+        let hl = ws.document_highlights_at(&path, total_off);
+        assert_eq!(hl.len(), 3, "expected 3 occurrences of total, got: {hl:?}");
+        assert!(hl.iter().any(|h| h.kind == HighlightKind::Write));
+        assert!(hl.iter().any(|h| h.kind == HighlightKind::Read));
     }
 }

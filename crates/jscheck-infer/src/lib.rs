@@ -23,8 +23,9 @@ pub use frontend::{
     analyze_source,
 };
 pub use ide::{
-    DocumentSymbolInfo, InlayHintInfo, InlayHintKindInfo, OutlineKind, extract_document_symbols,
-    extract_inlay_hints,
+    CallContext, DocumentSymbolInfo, InlayHintInfo, InlayHintKindInfo, OutlineKind,
+    extract_document_symbols, extract_inlay_hints, extract_param_names_at_decl,
+    find_enclosing_call, split_function_signature,
 };
 pub use module::{ModuleSummary, extract_js_specifiers};
 
@@ -87,6 +88,7 @@ pub struct SymbolReference {
     pub name: String,
     pub span: Span,
     pub target_span: Span,
+    pub is_write: bool,
 }
 
 /// An unbound identifier reference that may resolve to an earlier classic `<script>` global

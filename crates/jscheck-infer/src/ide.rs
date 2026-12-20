@@ -43,6 +43,316 @@ pub struct DocumentSymbolInfo {
     pub children: Vec<DocumentSymbolInfo>,
 }
 
+/// Enclosing call site context for `textDocument/signatureHelp`.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct CallContext {
+    /// Byte offset of the `(` opening this call.
+    pub open_paren: u32,
+    /// Byte offset of the last byte of the callee expression immediately before `(`.
+    pub callee_offset: u32,
+    /// Zero-based active parameter index (count of top-level commas before the cursor).
+    pub active_parameter: u32,
+}
+
+/// Find the innermost unclosed call `(` enclosing `cursor` (handling strings, nested calls,
+/// arrays, and object literals even when the call is incomplete mid-typing).
+pub fn find_enclosing_call(source: &str, cursor: u32) -> Option<CallContext> {
+    let end = (cursor as usize).min(source.len());
+    let bytes = source.as_bytes();
+    let mut paren_depth: i32 = 0;
+    let mut bracket_depth: i32 = 0;
+    let mut brace_depth: i32 = 0;
+    let mut commas: u32 = 0;
+    let mut i = end;
+
+    while i > 0 {
+        i -= 1;
+        let b = bytes[i];
+        // Skip backwards over string literals (`'...'`, `"..."`, `` `...` ``).
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let quote = b;
+            while i > 0 {
+                i -= 1;
+                if bytes[i] == quote {
+                    let mut backslashes = 0usize;
+                    let mut k = i;
+                    while k > 0 && bytes[k - 1] == b'\\' {
+                        backslashes += 1;
+                        k -= 1;
+                    }
+                    if backslashes.is_multiple_of(2) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        match b {
+            b')' => paren_depth += 1,
+            b']' => bracket_depth += 1,
+            b'}' => brace_depth += 1,
+            b'[' => bracket_depth -= 1,
+            b'{' => {
+                if brace_depth == 0 {
+                    // Exited an enclosing block without finding a call paren.
+                    return None;
+                }
+                brace_depth -= 1;
+            }
+            b',' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                commas += 1;
+            }
+            b'(' => {
+                if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+                    let open_paren = u32::try_from(i).ok()?;
+                    let mut c = i;
+                    while c > 0 && bytes[c - 1].is_ascii_whitespace() {
+                        c -= 1;
+                    }
+                    if c == 0 {
+                        return None;
+                    }
+                    // Skip control-flow keywords (`if (`, `for (`, `while (`, `switch (`, `catch (`).
+                    let mut word_start = c;
+                    while word_start > 0
+                        && (bytes[word_start - 1].is_ascii_alphanumeric()
+                            || bytes[word_start - 1] == b'_'
+                            || bytes[word_start - 1] == b'$')
+                    {
+                        word_start -= 1;
+                    }
+                    let word = &source[word_start..c];
+                    if matches!(
+                        word,
+                        "if" | "for" | "while" | "switch" | "catch" | "return" | "typeof" | "void"
+                    ) {
+                        return None;
+                    }
+                    return Some(CallContext {
+                        open_paren,
+                        callee_offset: u32::try_from(c - 1).ok()?,
+                        active_parameter: commas,
+                    });
+                }
+                paren_depth -= 1;
+            }
+            b';' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Split a rendered `jscheck` function type signature (e.g. `(number, string) => boolean` or
+/// `'a => 'a[]`) into `(params, return_type)`.
+pub fn split_function_signature(sig: &str) -> Option<(Vec<String>, String)> {
+    let trimmed = sig.trim();
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0usize;
+    let mut arrow_pos = None;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'(' | b'{' | b'[' | b'<' => depth += 1,
+            b')' | b'}' | b']' | b'>' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 && bytes[i + 1] == b'>' => {
+                arrow_pos = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let arrow = arrow_pos?;
+    let lhs = trimmed[..arrow].trim();
+    let rhs = trimmed[arrow + 2..].trim().to_string();
+
+    let inner = lhs
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(lhs)
+        .trim();
+
+    if inner.is_empty() {
+        return Some((Vec::new(), rhs));
+    }
+
+    let mut params = Vec::new();
+    let mut start = 0usize;
+    let mut d = 0usize;
+    for (idx, b) in inner.bytes().enumerate() {
+        match b {
+            b'(' | b'{' | b'[' | b'<' => d += 1,
+            b')' | b'}' | b']' | b'>' => d = d.saturating_sub(1),
+            b',' if d == 0 => {
+                let piece = inner[start..idx].trim();
+                if !piece.is_empty() {
+                    params.push(piece.to_string());
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = inner[start..].trim();
+    if !last.is_empty() {
+        params.push(last.to_string());
+    }
+    Some((params, rhs))
+}
+
+/// Extract parameter names for a function declaration whose identifier or body spans `decl_span`.
+pub fn extract_param_names_at_decl(
+    source: &str,
+    filename: &str,
+    decl_span: Span,
+) -> Option<Vec<String>> {
+    if is_html_filename(filename) {
+        let extracted = extract_html_scripts(source);
+        for entry in extracted.entries {
+            if let ScriptEntry::Inline(script) = entry
+                && decl_span.start >= script.base_offset
+                && decl_span.start <= script.base_offset + script.content.len() as u32
+            {
+                let st = match script.kind {
+                    ScriptKind::Classic => SourceType::script(),
+                    ScriptKind::Module => SourceType::mjs(),
+                };
+                if let Some(names) =
+                    find_js_param_names(script.content, st, script.base_offset, decl_span)
+                {
+                    return Some(names);
+                }
+            }
+        }
+        return None;
+    }
+    let st = source_type_for_filename(filename);
+    find_js_param_names(source, st, 0, decl_span)
+}
+
+fn find_js_param_names(
+    source: &str,
+    source_type: SourceType,
+    base: u32,
+    decl_span: Span,
+) -> Option<Vec<String>> {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, source_type).parse();
+    if parsed.fatal_error {
+        return None;
+    }
+    find_param_names_in_stmts(&parsed.program.body, base, decl_span)
+}
+
+fn format_formal_param_names(params: &oxc_ast::ast::FormalParameters<'_>) -> Vec<String> {
+    let mut names = Vec::new();
+    for item in &params.items {
+        let name = match &item.pattern {
+            BindingPattern::BindingIdentifier(id) => id.name.as_str().to_string(),
+            BindingPattern::AssignmentPattern(assign) => match &assign.left {
+                BindingPattern::BindingIdentifier(id) => format!("{}?", id.name.as_str()),
+                _ => "arg?".to_string(),
+            },
+            BindingPattern::ObjectPattern(_) => "options".to_string(),
+            BindingPattern::ArrayPattern(_) => "items".to_string(),
+        };
+        names.push(name);
+    }
+    if let Some(rest) = &params.rest {
+        let rname = match &rest.rest.argument {
+            BindingPattern::BindingIdentifier(id) => format!("...{}", id.name.as_str()),
+            _ => "...args".to_string(),
+        };
+        names.push(rname);
+    }
+    names
+}
+
+fn find_param_names_in_stmts(
+    stmts: &[Statement<'_>],
+    base: u32,
+    decl_span: Span,
+) -> Option<Vec<String>> {
+    for stmt in stmts {
+        match stmt {
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id
+                    && shift(id.span, base) == decl_span
+                {
+                    return Some(format_formal_param_names(&f.params));
+                }
+                if let Some(body) = &f.body
+                    && let Some(found) =
+                        find_param_names_in_stmts(&body.statements, base, decl_span)
+                {
+                    return Some(found);
+                }
+            }
+            Statement::VariableDeclaration(v) => {
+                for d in &v.declarations {
+                    if let BindingPattern::BindingIdentifier(id) = &d.id
+                        && shift(id.span, base) == decl_span
+                        && let Some(init) = &d.init
+                    {
+                        match init {
+                            Expression::ArrowFunctionExpression(a) => {
+                                return Some(format_formal_param_names(&a.params));
+                            }
+                            Expression::FunctionExpression(f) => {
+                                return Some(format_formal_param_names(&f.params));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Statement::ExportDeclaration(exp) => match &exp.declaration {
+                Declaration::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id
+                        && shift(id.span, base) == decl_span
+                    {
+                        return Some(format_formal_param_names(&f.params));
+                    }
+                }
+                Declaration::VariableDeclaration(v) => {
+                    for d in &v.declarations {
+                        if let BindingPattern::BindingIdentifier(id) = &d.id
+                            && shift(id.span, base) == decl_span
+                            && let Some(init) = &d.init
+                        {
+                            match init {
+                                Expression::ArrowFunctionExpression(a) => {
+                                    return Some(format_formal_param_names(&a.params));
+                                }
+                                Expression::FunctionExpression(f) => {
+                                    return Some(format_formal_param_names(&f.params));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(exp) => {
+                if let ExportDefaultDeclarationKind::FunctionDeclaration(f) = &exp.declaration
+                    && (shift(f.span, base) == decl_span
+                        || f.id
+                            .as_ref()
+                            .is_some_and(|id| shift(id.span, base) == decl_span))
+                {
+                    return Some(format_formal_param_names(&f.params));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Kind of an inline editor inlay hint (`textDocument/inlayHint`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum InlayHintKindInfo {
@@ -836,5 +1146,19 @@ function greet(user) {
             hints.iter().any(|h| h.label.contains("name")),
             "expected structural hint on `user`, got: {hints:?}"
         );
+    }
+
+    #[test]
+    fn finds_enclosing_call_and_splits_function_signatures() {
+        let src = "outer(inner(1, 2), foo, ";
+        let ctx = find_enclosing_call(src, src.len() as u32).expect("call ctx");
+        assert_eq!(ctx.active_parameter, 2);
+        assert_eq!(&src[..=ctx.callee_offset as usize], "outer");
+
+        let (params, ret) =
+            split_function_signature("({ a: number, b: string }, number) => string[]")
+                .expect("sig split");
+        assert_eq!(params, vec!["{ a: number, b: string }", "number"]);
+        assert_eq!(ret, "string[]");
     }
 }

@@ -14,23 +14,26 @@ use std::path::{Path, PathBuf};
 use jscheck_infer::{
     Diagnostic as CoreDiagnostic, DocumentSymbolInfo, InlayHintKindInfo, OutlineKind, Severity,
 };
-use jscheck_workspace::{CompletionKind, Workspace};
+use jscheck_workspace::{CompletionKind, HighlightKind, Workspace};
 use lsp_server::{Connection, ExtractError, Message, Notification, Request, Response};
 use lsp_types::notification::{
     DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
     Notification as LspNotification, PublishDiagnostics,
 };
 use lsp_types::request::{
-    Completion, DocumentSymbolRequest, GotoDefinition, HoverRequest, InlayHintRequest, References,
-    Request as LspRequest, WorkspaceSymbolRequest,
+    Completion, DocumentHighlightRequest, DocumentSymbolRequest, GotoDefinition, HoverRequest,
+    InlayHintRequest, References, Request as LspRequest, SignatureHelpRequest,
+    WorkspaceSymbolRequest,
 };
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionOptions, CompletionResponse, Diagnostic,
-    DiagnosticRelatedInformation, DiagnosticSeverity, DocumentSymbol, DocumentSymbolResponse,
-    GotoDefinitionResponse, Hover, HoverContents, HoverProviderCapability, InitializeParams,
-    InlayHint, InlayHintKind, InlayHintLabel, Location, MarkupContent, MarkupKind, OneOf,
-    PublishDiagnosticsParams, SaveOptions, ServerCapabilities, ServerInfo, SymbolInformation,
-    SymbolKind, TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
+    DiagnosticRelatedInformation, DiagnosticSeverity, DocumentHighlight, DocumentHighlightKind,
+    DocumentSymbol, DocumentSymbolResponse, Documentation, GotoDefinitionResponse, Hover,
+    HoverContents, HoverProviderCapability, InitializeParams, InlayHint, InlayHintKind,
+    InlayHintLabel, Location, MarkupContent, MarkupKind, OneOf, ParameterInformation,
+    ParameterLabel, PublishDiagnosticsParams, SaveOptions, ServerCapabilities, ServerInfo,
+    SignatureHelp, SignatureHelpOptions, SignatureInformation, SymbolInformation, SymbolKind,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
     TextDocumentSyncSaveOptions, Uri, WorkspaceSymbolResponse,
 };
 
@@ -85,6 +88,12 @@ fn build_server_capabilities() -> ServerCapabilities {
         document_symbol_provider: Some(OneOf::Left(true)),
         workspace_symbol_provider: Some(OneOf::Left(true)),
         inlay_hint_provider: Some(OneOf::Left(true)),
+        document_highlight_provider: Some(OneOf::Left(true)),
+        signature_help_provider: Some(SignatureHelpOptions {
+            trigger_characters: Some(vec!["(".to_string(), ",".to_string()]),
+            retrigger_characters: Some(vec![",".to_string()]),
+            work_done_progress_options: Default::default(),
+        }),
         completion_provider: Some(CompletionOptions {
             trigger_characters: Some(vec![".".to_string()]),
             ..CompletionOptions::default()
@@ -357,6 +366,42 @@ impl LspServer {
             }
         };
 
+        let req = match cast_request::<SignatureHelpRequest>(req) {
+            Ok((id, params)) => {
+                let result = self.on_signature_help(
+                    &params.text_document_position_params.text_document.uri,
+                    params.text_document_position_params.position,
+                );
+                return Response::new_ok(id, result);
+            }
+            Err(ExtractError::MethodMismatch(r)) => r,
+            Err(ExtractError::JsonError { .. }) => {
+                return Response::new_err(
+                    lsp_server::RequestId::from(0),
+                    lsp_server::ErrorCode::InvalidParams as i32,
+                    "invalid signatureHelp params".to_string(),
+                );
+            }
+        };
+
+        let req = match cast_request::<DocumentHighlightRequest>(req) {
+            Ok((id, params)) => {
+                let result = self.on_document_highlight(
+                    &params.text_document_position_params.text_document.uri,
+                    params.text_document_position_params.position,
+                );
+                return Response::new_ok(id, result);
+            }
+            Err(ExtractError::MethodMismatch(r)) => r,
+            Err(ExtractError::JsonError { .. }) => {
+                return Response::new_err(
+                    lsp_server::RequestId::from(0),
+                    lsp_server::ErrorCode::InvalidParams as i32,
+                    "invalid documentHighlight params".to_string(),
+                );
+            }
+        };
+
         Response::new_err(
             req.id,
             lsp_server::ErrorCode::MethodNotFound as i32,
@@ -549,6 +594,67 @@ impl LspServer {
             })
             .collect();
         Some(out)
+    }
+
+    fn on_signature_help(
+        &mut self,
+        uri: &Uri,
+        position: lsp_types::Position,
+    ) -> Option<SignatureHelp> {
+        let path = uri_to_path(uri)?;
+        let source = self.workspace.read_file_content(&path).ok()?;
+        let map = LineMap::new(&source);
+        let offset = map.position_to_offset(position);
+        let info = self.workspace.signature_help_at(&path, offset)?;
+
+        let params: Vec<ParameterInformation> = info
+            .parameters
+            .into_iter()
+            .map(|p| ParameterInformation {
+                label: ParameterLabel::Simple(p),
+                documentation: None,
+            })
+            .collect();
+
+        Some(SignatureHelp {
+            signatures: vec![SignatureInformation {
+                label: info.label,
+                documentation: info.doc.map(|d| {
+                    Documentation::MarkupContent(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: d,
+                    })
+                }),
+                parameters: Some(params),
+                active_parameter: Some(info.active_parameter),
+            }],
+            active_signature: Some(0),
+            active_parameter: Some(info.active_parameter),
+        })
+    }
+
+    fn on_document_highlight(
+        &mut self,
+        uri: &Uri,
+        position: lsp_types::Position,
+    ) -> Option<Vec<DocumentHighlight>> {
+        let path = uri_to_path(uri)?;
+        let source = self.workspace.read_file_content(&path).ok()?;
+        let map = LineMap::new(&source);
+        let offset = map.position_to_offset(position);
+        let entries = self.workspace.document_highlights_at(&path, offset);
+        Some(
+            entries
+                .into_iter()
+                .map(|h| DocumentHighlight {
+                    range: map.span_to_range(h.span),
+                    kind: Some(match h.kind {
+                        HighlightKind::Read => DocumentHighlightKind::READ,
+                        HighlightKind::Write => DocumentHighlightKind::WRITE,
+                    }),
+                })
+                .collect(),
+        )
     }
 
     fn publish_diagnostics_for(

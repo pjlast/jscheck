@@ -277,6 +277,7 @@ pub fn analyze_html_with_ambient(
                 name: gref.name,
                 span: gref.span,
                 target_span,
+                is_write: false,
             });
         } else {
             remaining_globals.push(gref);
@@ -347,6 +348,7 @@ fn analyze_js_slice(
                         name: name.clone(),
                         span: ref_span,
                         target_span,
+                        is_write: reference.is_write(),
                     });
                 }
             }
