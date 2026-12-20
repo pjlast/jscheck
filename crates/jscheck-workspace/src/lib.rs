@@ -36,6 +36,13 @@ pub enum CompletionKind {
     Variable,
 }
 
+/// A single byte-span replacement edit produced by rename or code actions.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
+pub struct TextReplacement {
+    pub span: Span,
+    pub new_text: String,
+}
+
 /// Signature help metadata for an active call site (`textDocument/signatureHelp`).
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub struct SignatureHelpInfo {
@@ -244,6 +251,149 @@ impl Workspace {
             return Ok(content.clone());
         }
         fs::read_to_string(&norm)
+    }
+
+    /// Validate that the symbol under `offset` can be safely renamed, returning its exact
+    /// identifier span and current name. Rejects built-ins, keywords, and `node_modules`/`.d.ts`.
+    pub fn prepare_rename(
+        &mut self,
+        path: impl AsRef<Path>,
+        offset: u32,
+    ) -> Option<(Span, String)> {
+        let norm = normalize_path(path.as_ref(), Some(&self.root));
+        if is_external_or_readonly_path(&norm) {
+            return None;
+        }
+        let (ident_span, ident_name, is_aliased_local) = {
+            let res = self.analyze_file_ref(&norm).ok()?;
+            if let Some(r) = res.reference_at_offset(offset) {
+                let aliased = res
+                    .import_link_for_decl(r.target_span)
+                    .is_some_and(|l| l.imported_name.as_deref().is_some_and(|imp| imp != r.name));
+                (r.span, r.name.clone(), aliased)
+            } else if let Some(b) = res
+                .bindings
+                .iter()
+                .find(|b| b.span.start <= offset && offset < b.span.end)
+            {
+                let aliased = res
+                    .import_link_for_decl(b.span)
+                    .is_some_and(|l| l.imported_name.as_deref().is_some_and(|imp| imp != b.name));
+                (b.span, b.name.clone(), aliased)
+            } else {
+                let g = res.global_reference_at_offset(offset)?;
+                (g.span, g.name.clone(), false)
+            }
+        };
+
+        if !is_aliased_local {
+            let target = self.goto_definition(&norm, offset)?;
+            if is_external_or_readonly_path(&target.path) {
+                return None;
+            }
+        }
+
+        Some((ident_span, ident_name))
+    }
+
+    /// Safely rename the local or cross-file workspace symbol at `offset` to `new_name`.
+    pub fn rename_symbol(
+        &mut self,
+        path: impl AsRef<Path>,
+        offset: u32,
+        new_name: &str,
+    ) -> Result<BTreeMap<PathBuf, Vec<TextReplacement>>, String> {
+        if !is_valid_js_identifier(new_name) {
+            return Err(format!("`{new_name}` is not a valid JavaScript identifier"));
+        }
+        let norm = normalize_path(path.as_ref(), Some(&self.root));
+        let Some((_, old_name)) = self.prepare_rename(&norm, offset) else {
+            return Err("symbol cannot be renamed".to_string());
+        };
+
+        // Check if cursor is on an aliased import (`import { foo as bar }`): rename only local alias!
+        let local_alias_decl = {
+            let res = self
+                .analyze_file_ref(&norm)
+                .map_err(|e| format!("failed to analyze file: {e}"))?;
+            let decl = res
+                .reference_at_offset(offset)
+                .map(|r| r.target_span)
+                .or_else(|| {
+                    res.bindings
+                        .iter()
+                        .find(|b| b.span.start <= offset && offset < b.span.end)
+                        .map(|b| b.span)
+                });
+            decl.filter(|&d| {
+                res.import_link_for_decl(d)
+                    .and_then(|l| l.imported_name.as_deref())
+                    .is_some_and(|imp| imp != old_name)
+            })
+        };
+
+        if let Some(alias_decl) = local_alias_decl {
+            let mut spans = BTreeSet::new();
+            spans.insert(alias_decl);
+            if let Ok(res) = self.analyze_file_ref(&norm) {
+                for r in &res.references {
+                    if r.target_span == alias_decl {
+                        spans.insert(r.span);
+                    }
+                }
+            }
+            let edits = spans
+                .into_iter()
+                .map(|span| TextReplacement {
+                    span,
+                    new_text: new_name.to_string(),
+                })
+                .collect();
+            let mut out = BTreeMap::new();
+            out.insert(norm, edits);
+            return Ok(out);
+        }
+
+        // Warm any un-analyzed workspace files mentioning `old_name` so cross-file references
+        // in closed files are also discovered and updated cleanly.
+        for cand in self.discover_project_files(300) {
+            if is_external_or_readonly_path(&cand) || self.results.contains_key(&cand) {
+                continue;
+            }
+            if let Ok(src) = self.read_file_content(&cand)
+                && src.contains(&old_name)
+            {
+                let _ = self.analyze_file(&cand);
+            }
+        }
+
+        let refs = self.find_references(&norm, offset, true);
+        if refs.is_empty() {
+            return Err("no renameable references found".to_string());
+        }
+
+        let mut by_file: BTreeMap<PathBuf, BTreeSet<Span>> = BTreeMap::new();
+        for loc in refs {
+            if is_external_or_readonly_path(&loc.path) {
+                continue;
+            }
+            by_file.entry(loc.path).or_default().insert(loc.span);
+        }
+
+        let mut out: BTreeMap<PathBuf, Vec<TextReplacement>> = BTreeMap::new();
+        for (file_path, spans) in by_file {
+            let edits: Vec<TextReplacement> = spans
+                .into_iter()
+                .map(|span| TextReplacement {
+                    span,
+                    new_text: new_name.to_string(),
+                })
+                .collect();
+            if !edits.is_empty() {
+                out.insert(file_path, edits);
+            }
+        }
+        Ok(out)
     }
 
     /// Compute signature help for an active call site enclosing `offset` (works mid-typing
@@ -1508,6 +1658,66 @@ fn is_js_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b == b'$'
 }
 
+fn is_valid_js_identifier(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || !is_js_ident_start(bytes[0]) {
+        return false;
+    }
+    if !bytes[1..].iter().all(|&b| is_js_ident_continue(b)) {
+        return false;
+    }
+    !matches!(
+        name,
+        "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "yield"
+            | "let"
+            | "await"
+    )
+}
+
+fn is_external_or_readonly_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    is_dts_filename(&s)
+        || path
+            .components()
+            .any(|c| c.as_os_str().to_str() == Some("node_modules"))
+}
+
 fn collect_matching_workspace_symbols(
     syms: &[DocumentSymbolInfo],
     container: Option<&str>,
@@ -2276,5 +2486,43 @@ total = mul(total,
         assert_eq!(hl.len(), 3, "expected 3 occurrences of total, got: {hl:?}");
         assert!(hl.iter().any(|h| h.kind == HighlightKind::Write));
         assert!(hl.iter().any(|h| h.kind == HighlightKind::Read));
+    }
+
+    #[test]
+    fn renames_symbols_across_files_respects_aliases_and_rejects_builtins() {
+        let mut ws = Workspace::new("/rename-proj");
+        let utils_src = "export function wrap(x) {\n  return [x];\n}\n";
+        let utils_path = ws.set_overlay("utils.js", utils_src);
+        let app_src =
+            "import { wrap } from './utils.js';\nconst a = wrap(1);\nconst m = Math.max(1, 2);\n";
+        let app_path = ws.set_overlay("app.js", app_src);
+        let alias_src = "import { wrap as myWrap } from './utils.js';\nconst b = myWrap(2);\n";
+        let alias_path = ws.set_overlay("alias.js", alias_src);
+
+        // Builtin `Math` is rejected by prepare_rename!
+        let math_off = app_src.find("Math").unwrap() as u32;
+        assert!(ws.prepare_rename(&app_path, math_off).is_none());
+
+        // Invalid keyword target rejected!
+        let call_off = app_src.find("wrap(1)").unwrap() as u32;
+        assert!(ws.rename_symbol(&app_path, call_off, "return").is_err());
+
+        // Renaming aliased `myWrap` renames ONLY inside `alias.js`!
+        let alias_call_off = alias_src.find("myWrap(2)").unwrap() as u32;
+        let alias_edits = ws
+            .rename_symbol(&alias_path, alias_call_off, "boxValue")
+            .expect("alias rename");
+        assert_eq!(alias_edits.len(), 1);
+        assert!(alias_edits.contains_key(&alias_path));
+        assert_eq!(alias_edits[&alias_path].len(), 2);
+
+        // Renaming `wrap` from `app.js` updates BOTH `utils.js` and `app.js`!
+        let edits = ws
+            .rename_symbol(&app_path, call_off, "pack")
+            .expect("cross-file rename");
+        assert!(edits.contains_key(&utils_path), "got: {edits:?}");
+        assert!(edits.contains_key(&app_path), "got: {edits:?}");
+        assert_eq!(edits[&utils_path].len(), 1);
+        assert_eq!(edits[&app_path].len(), 2);
     }
 }

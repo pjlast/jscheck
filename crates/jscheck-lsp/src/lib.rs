@@ -22,8 +22,8 @@ use lsp_types::notification::{
 };
 use lsp_types::request::{
     Completion, DocumentHighlightRequest, DocumentSymbolRequest, GotoDefinition, HoverRequest,
-    InlayHintRequest, References, Request as LspRequest, SignatureHelpRequest,
-    WorkspaceSymbolRequest,
+    InlayHintRequest, PrepareRenameRequest, References, Rename, Request as LspRequest,
+    SignatureHelpRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionOptions, CompletionResponse, Diagnostic,
@@ -31,10 +31,11 @@ use lsp_types::{
     DocumentSymbol, DocumentSymbolResponse, Documentation, GotoDefinitionResponse, Hover,
     HoverContents, HoverProviderCapability, InitializeParams, InlayHint, InlayHintKind,
     InlayHintLabel, Location, MarkupContent, MarkupKind, OneOf, ParameterInformation,
-    ParameterLabel, PublishDiagnosticsParams, SaveOptions, ServerCapabilities, ServerInfo,
-    SignatureHelp, SignatureHelpOptions, SignatureInformation, SymbolInformation, SymbolKind,
-    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
-    TextDocumentSyncSaveOptions, Uri, WorkspaceSymbolResponse,
+    ParameterLabel, PrepareRenameResponse, PublishDiagnosticsParams, RenameOptions, SaveOptions,
+    ServerCapabilities, ServerInfo, SignatureHelp, SignatureHelpOptions, SignatureInformation,
+    SymbolInformation, SymbolKind, TextDocumentSyncCapability, TextDocumentSyncKind,
+    TextDocumentSyncOptions, TextDocumentSyncSaveOptions, TextEdit, Uri, WorkspaceEdit,
+    WorkspaceSymbolResponse,
 };
 
 use crate::position::{LineMap, apply_content_change, path_to_uri, uri_to_path};
@@ -89,6 +90,10 @@ fn build_server_capabilities() -> ServerCapabilities {
         workspace_symbol_provider: Some(OneOf::Left(true)),
         inlay_hint_provider: Some(OneOf::Left(true)),
         document_highlight_provider: Some(OneOf::Left(true)),
+        rename_provider: Some(OneOf::Right(RenameOptions {
+            prepare_provider: Some(true),
+            work_done_progress_options: Default::default(),
+        })),
         signature_help_provider: Some(SignatureHelpOptions {
             trigger_characters: Some(vec!["(".to_string(), ",".to_string()]),
             retrigger_characters: Some(vec![",".to_string()]),
@@ -402,6 +407,48 @@ impl LspServer {
             }
         };
 
+        let req = match cast_request::<PrepareRenameRequest>(req) {
+            Ok((id, params)) => {
+                let result = self.on_prepare_rename(&params.text_document.uri, params.position);
+                return Response::new_ok(id, result);
+            }
+            Err(ExtractError::MethodMismatch(r)) => r,
+            Err(ExtractError::JsonError { .. }) => {
+                return Response::new_err(
+                    lsp_server::RequestId::from(0),
+                    lsp_server::ErrorCode::InvalidParams as i32,
+                    "invalid prepareRename params".to_string(),
+                );
+            }
+        };
+
+        let req = match cast_request::<Rename>(req) {
+            Ok((id, params)) => {
+                match self.on_rename(
+                    &params.text_document_position.text_document.uri,
+                    params.text_document_position.position,
+                    &params.new_name,
+                ) {
+                    Ok(edit) => return Response::new_ok(id, edit),
+                    Err(msg) => {
+                        return Response::new_err(
+                            id,
+                            lsp_server::ErrorCode::InvalidParams as i32,
+                            msg,
+                        );
+                    }
+                }
+            }
+            Err(ExtractError::MethodMismatch(r)) => r,
+            Err(ExtractError::JsonError { .. }) => {
+                return Response::new_err(
+                    lsp_server::RequestId::from(0),
+                    lsp_server::ErrorCode::InvalidParams as i32,
+                    "invalid rename params".to_string(),
+                );
+            }
+        };
+
         Response::new_err(
             req.id,
             lsp_server::ErrorCode::MethodNotFound as i32,
@@ -655,6 +702,70 @@ impl LspServer {
                 })
                 .collect(),
         )
+    }
+
+    fn on_prepare_rename(
+        &mut self,
+        uri: &Uri,
+        position: lsp_types::Position,
+    ) -> Option<PrepareRenameResponse> {
+        let path = uri_to_path(uri)?;
+        let source = self.workspace.read_file_content(&path).ok()?;
+        let map = LineMap::new(&source);
+        let offset = map.position_to_offset(position);
+        let (span, placeholder) = self.workspace.prepare_rename(&path, offset)?;
+        Some(PrepareRenameResponse::RangeWithPlaceholder {
+            range: map.span_to_range(span),
+            placeholder,
+        })
+    }
+
+    fn on_rename(
+        &mut self,
+        uri: &Uri,
+        position: lsp_types::Position,
+        new_name: &str,
+    ) -> Result<WorkspaceEdit, String> {
+        let path = uri_to_path(uri).ok_or_else(|| "invalid document URI".to_string())?;
+        let source = self
+            .workspace
+            .read_file_content(&path)
+            .map_err(|e| e.to_string())?;
+        let map = LineMap::new(&source);
+        let offset = map.position_to_offset(position);
+        let edits_by_file = self.workspace.rename_symbol(&path, offset, new_name)?;
+
+        #[allow(clippy::mutable_key_type)]
+        let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
+        for (file_path, edits) in edits_by_file {
+            let Some(file_uri) = self
+                .open_docs
+                .get(&file_path)
+                .map(|(u, _)| u.clone())
+                .or_else(|| path_to_uri(&file_path))
+            else {
+                continue;
+            };
+            let file_src = self
+                .workspace
+                .read_file_content(&file_path)
+                .unwrap_or_default();
+            let file_map = LineMap::new(&file_src);
+            let lsp_edits: Vec<TextEdit> = edits
+                .into_iter()
+                .map(|e| TextEdit {
+                    range: file_map.span_to_range(e.span),
+                    new_text: e.new_text,
+                })
+                .collect();
+            changes.insert(file_uri, lsp_edits);
+        }
+
+        Ok(WorkspaceEdit {
+            changes: Some(changes),
+            document_changes: None,
+            change_annotations: None,
+        })
     }
 
     fn publish_diagnostics_for(
