@@ -397,6 +397,23 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             .arena
             .func_full(call_this_ty, arg_tys, spread_elem, ret_ty);
         self.solver.constrain(callee_ty, call_expect, span);
+
+        // Any call at an enclosing scope (e.g. `init();`) may have mutated outer `let`/`var`
+        // variables written inside nested functions: promote their live bindings to their shared
+        // mutable cells while keeping pre-call synchronous reads exact.
+        if !self.closure_written_symbols.is_empty() {
+            for &sym_id in &self.closure_written_symbols {
+                if let Some(&(_, cell_ty)) = self.mutable_cells.get(&sym_id)
+                    && self
+                        .symbol_levels
+                        .get(&sym_id)
+                        .is_some_and(|&lvl| lvl == self.level)
+                {
+                    self.symbols.insert(sym_id, BindingEntry::Mono(cell_ty));
+                }
+            }
+        }
+
         ret_ty
     }
 
@@ -479,6 +496,23 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             .arena
             .func_full(None, arg_tys, spread_elem, ret_ty);
         self.solver.constrain(callee_ty, call_expect, span);
+
+        // Any call at an enclosing scope (e.g. `init();`) may have mutated outer `let`/`var`
+        // variables written inside nested functions: promote their live bindings to their shared
+        // mutable cells while keeping pre-call synchronous reads exact.
+        if !self.closure_written_symbols.is_empty() {
+            for &sym_id in &self.closure_written_symbols {
+                if let Some(&(_, cell_ty)) = self.mutable_cells.get(&sym_id)
+                    && self
+                        .symbol_levels
+                        .get(&sym_id)
+                        .is_some_and(|&lvl| lvl == self.level)
+                {
+                    self.symbols.insert(sym_id, BindingEntry::Mono(cell_ty));
+                }
+            }
+        }
+
         ret_ty
     }
 
@@ -810,8 +844,12 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 self.mark_expr_escaped(&assign.right);
                 let ref_id = ident.reference_id();
                 if let Some(sym_id) = self.scoping.get_reference(ref_id).symbol_id() {
+                    // Flow into the shared lifetime cell if this binding is a mutable `let`/`var`.
+                    if let Some(&(_, cell_ty)) = self.mutable_cells.get(&sym_id) {
+                        self.solver.constrain(new_ty, cell_ty, span);
+                    }
                     // If mutating an outer-level cell variable (e.g. `let camera; function init() { camera = ... }`),
-                    // flow the assigned value into that cell so sibling closures observe it!
+                    // also flow into any existing var binding while updating local SSA flow inside this closure.
                     if let Some(&decl_level) = self.symbol_levels.get(&sym_id)
                         && self.level > decl_level
                         && let Some(BindingEntry::Mono(prev_ty)) =
@@ -819,9 +857,8 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                         && matches!(self.solver.arena.get(prev_ty), TypeData::Var(_))
                     {
                         self.solver.constrain(new_ty, prev_ty, span);
-                    } else {
-                        self.record_symbol(sym_id, BindingEntry::Mono(new_ty));
                     }
+                    self.record_symbol(sym_id, BindingEntry::Mono(new_ty));
                     self.hover_types.push((
                         self.shift_raw_span(ident.span),
                         new_ty,

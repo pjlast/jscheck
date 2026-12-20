@@ -9,7 +9,7 @@ use oxc_ast::ast::{
     ExportFromDeclaration, ExportNamedDeclaration, Expression, ForInStatement, ForOfStatement,
     ForStatement, ForStatementInit, ForStatementLeft, Function, IfStatement, ImportDeclaration,
     ImportDeclarationSpecifier, MethodDefinitionKind, Statement, SwitchStatement, TryStatement,
-    VariableDeclaration, WhileStatement,
+    VariableDeclaration, VariableDeclarationKind, WhileStatement,
 };
 use oxc_semantic::SymbolId;
 
@@ -786,6 +786,37 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 declarator.init.as_ref(),
                 Some(oxc_ast::ast::Expression::Identifier(_))
             );
+            let is_writable_decl = matches!(
+                decl.kind,
+                VariableDeclarationKind::Let | VariableDeclarationKind::Var
+            );
+            let mut allocated_cell: Option<TypeId> = None;
+            if is_writable_decl
+                && let BindingPattern::BindingIdentifier(ident) = &declarator.id
+                && let Some(sym_id) = ident.symbol_id.get()
+            {
+                let decl_scope = self.scoping.symbol_scope_id(sym_id);
+                let mut has_write = false;
+                let mut has_nested_write = false;
+                for r in self.scoping.get_resolved_references(sym_id) {
+                    if r.is_write() {
+                        has_write = true;
+                        if r.scope_id() != decl_scope {
+                            has_nested_write = true;
+                        }
+                    }
+                }
+                if has_write {
+                    let span = self.shift_raw_span(declarator.span);
+                    let (cell_var, cell_ty) = self.solver.arena.fresh_var(outer_level, span);
+                    self.mutable_cells.insert(sym_id, (cell_var, cell_ty));
+                    if has_nested_write {
+                        self.closure_written_symbols.insert(sym_id);
+                    }
+                    allocated_cell = Some(cell_ty);
+                }
+            }
+
             let init_ty = match &declarator.init {
                 Some(expr) => {
                     // Assigning an existing object/array binding into a new variable aliases it.
@@ -794,24 +825,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 }
                 None => {
                     // Late-initialized `let x;` that is assigned later (e.g. inside `init()`):
-                    // allocate a mutable cell var so closures capturing `x` receive the assigned
+                    // use the mutable cell var so closures capturing `x` receive the assigned
                     // value instead of falsely assuming `x` is permanently `undefined`.
-                    let has_later_write = match &declarator.id {
-                        BindingPattern::BindingIdentifier(ident) => {
-                            ident.symbol_id.get().is_some_and(|sym| {
-                                self.scoping
-                                    .get_resolved_references(sym)
-                                    .any(|r| r.is_write())
-                            })
-                        }
-                        _ => false,
-                    };
-                    if has_later_write {
-                        let span = self.shift_raw_span(declarator.span);
-                        self.solver.arena.fresh_var(outer_level, span).1
-                    } else {
-                        self.solver.arena.undefined()
-                    }
+                    allocated_cell.unwrap_or_else(|| self.solver.arena.undefined())
                 }
             };
             self.level = outer_level;

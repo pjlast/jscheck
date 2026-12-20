@@ -57,6 +57,9 @@ pub struct TypeConflict {
     pub span: Span,
     /// Optional secondary provenance span where the incompatible value originated.
     pub origin_span: Option<Span>,
+    /// Optional type variable cell from which `lhs` was propagated into `rhs`
+    /// (used to re-check late-arriving writes on closure-captured mutable cells).
+    pub source_var: Option<VarId>,
     pub reason: ConflictReason,
 }
 
@@ -198,6 +201,15 @@ impl Solver {
 
     pub fn conflicts(&self) -> &[TypeConflict] {
         &self.conflicts
+    }
+
+    /// Returns `true` if `var` currently has at least one non-`Never` lower bound that can
+    /// satisfy `rhs` under Success Typing (used at finish time for closure-captured mutable cells).
+    pub fn var_has_compatible_lower_bound(&self, var: VarId, rhs: TypeId) -> bool {
+        self.arena.var(var).lower_bounds.iter().any(|&lb| {
+            !matches!(self.arena.get(lb), TypeData::Never)
+                && self.is_member_compatible_with_consumer(lb, rhs)
+        })
     }
 
     /// Graft a nominal [`ClassId`] (and its superclass chain) from `src` into `self`.
@@ -1181,7 +1193,13 @@ impl Solver {
                     }
                     for (i, lb) in lowers.into_iter().enumerate() {
                         let lb_origin = origins.get(i).copied().or(Some(v_origin));
+                        let prev_len = self.conflicts.len();
                         self.constrain_with_origin(lb, rhs, span, lb_origin);
+                        for c in &mut self.conflicts[prev_len..] {
+                            if c.source_var.is_none() {
+                                c.source_var = Some(v);
+                            }
+                        }
                     }
                 }
             }
@@ -1219,7 +1237,13 @@ impl Solver {
                         {
                             continue;
                         }
+                        let prev_len = self.conflicts.len();
                         self.constrain_with_origin(lhs, ub, span, Some(lb_origin));
+                        for c in &mut self.conflicts[prev_len..] {
+                            if c.source_var.is_none() {
+                                c.source_var = Some(v);
+                            }
+                        }
                     }
                     self.wake_watchers(v);
                 }
@@ -1307,6 +1331,7 @@ impl Solver {
                         rhs,
                         span,
                         origin_span,
+                        source_var: None,
                         reason: ConflictReason::IncompatibleTypes,
                     });
                 }
@@ -1328,6 +1353,7 @@ impl Solver {
                         rhs,
                         span,
                         origin_span,
+                        source_var: None,
                         reason: ConflictReason::IncompatibleTypes,
                     });
                 }
@@ -1340,6 +1366,7 @@ impl Solver {
                     rhs,
                     span,
                     origin_span,
+                    source_var: None,
                     reason: ConflictReason::NotCallable,
                 });
             }
@@ -1380,6 +1407,7 @@ impl Solver {
                             rhs,
                             span,
                             origin_span,
+                            source_var: None,
                             reason: ConflictReason::InvalidPropertyAccess { property: name },
                         });
                     } else {
@@ -1411,6 +1439,7 @@ impl Solver {
                     rhs,
                     span,
                     origin_span,
+                    source_var: None,
                     reason: ConflictReason::IncompatibleTypes,
                 });
             }

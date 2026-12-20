@@ -999,7 +999,65 @@ const wLabel = w.label;
 //    ^? string
 w.update();
 // @no-error
+
+// Closure-captured mutable `let x = null;` initialized by `init()` before callbacks run:
+let mesh = null;
+function renderMesh() {
+  mesh.dispose();
+}
+function initMesh() {
+  mesh = { dispose() { return 1; } };
+}
+initMesh();
+mesh.dispose();
+// @no-error
 "#,
+    );
+
+    // Real null bugs on `let x = null;` MUST STILL BE CAUGHT!
+    // 1. Synchronous null deref before any call/reassignment:
+    assert_inline(
+        r#"
+let m = null;
+m.dispose();
+// ^ @error: cannot read property `dispose` of `null`
+function initLater() {
+  m = { dispose() {} };
+}
+"#,
+    );
+
+    // 2. Never-written `let x = null;` inside a function:
+    assert_inline(
+        r#"
+let neverSet = null;
+function crash() {
+  neverSet.dispose();
+  // ^ @error: cannot read property `dispose` of `null`
+}
+"#,
+    );
+
+    // 3. Incompatible write (`42`) into a `let x = null;` cell still catches non-callable call:
+    let bad_cell = crate::analyze_source(
+        r#"
+let fnOrNull = null;
+function run() {
+  fnOrNull();
+}
+function initBad() {
+  fnOrNull = 42;
+}
+"#,
+        "bad_cell.js",
+    );
+    assert!(
+        bad_cell
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("cannot call value of type")),
+        "expected call error on null|number cell, got: {:?}",
+        bad_cell.diagnostics
     );
 
     // HTML `<script>` Success-Typing error maps to exact host `.html` line & column!

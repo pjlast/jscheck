@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use jscheck_types::{
     ClassId, ConflictReason, GraftMap, Polarity, Solver, Span, TypeConflict, TypeId, TypeMember,
-    TypeScheme, collect_type_members, format_type, format_type_with_polarity,
+    TypeScheme, VarId, collect_type_members, format_type, format_type_with_polarity,
 };
 use oxc_ast::ast::{Expression, Function, ModuleExportName, Program, PropertyKey};
 use oxc_semantic::{Scoping, SymbolId};
@@ -173,6 +173,8 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
         param_symbols: HashMap::new(),
         symbol_levels: HashMap::new(),
         escaped_symbols: HashSet::new(),
+        mutable_cells: HashMap::new(),
+        closure_written_symbols: HashSet::new(),
         class_ids: HashMap::new(),
         pending_functions: HashMap::new(),
         in_progress_functions: HashMap::new(),
@@ -222,6 +224,11 @@ pub(super) struct InferCtx<'a, 'e> {
     pub(super) symbol_levels: HashMap<SymbolId, u32>,
     /// Bindings whose underlying object/array has escaped or been aliased (requires weak updates).
     pub(super) escaped_symbols: HashSet<SymbolId>,
+    /// Shared lifetime cell `(VarId, TypeId)` for writable `let`/`var` bindings so closures
+    /// capturing an outer mutable variable observe writes from sibling functions (e.g. `init()`).
+    pub(super) mutable_cells: HashMap<SymbolId, (VarId, TypeId)>,
+    /// Writable `let`/`var` bindings that have at least one write inside a nested scope/function.
+    pub(super) closure_written_symbols: HashSet<SymbolId>,
     /// Maps local class declaration symbols to their arena [`ClassId`].
     pub(super) class_ids: HashMap<SymbolId, ClassId>,
     /// Hoisted function declarations in enclosing blocks not yet inferred (demand-driven hoisting).
@@ -270,6 +277,16 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.symbols.insert(sym_id, entry);
         self.declared_symbols.insert(sym_id, entry);
         self.symbol_levels.entry(sym_id).or_insert(self.level);
+        if let Some(&(_, cell_ty)) = self.mutable_cells.get(&sym_id) {
+            let val_ty = match entry {
+                BindingEntry::Mono(t) => t,
+                BindingEntry::Poly(s) => s.body,
+            };
+            if val_ty != cell_ty {
+                let span = self.shift_raw_span(self.scoping.symbol_span(sym_id));
+                self.solver.constrain(val_ty, cell_ty, span);
+            }
+        }
         if self.scoping.symbol_scope_id(sym_id) == self.scoping.root_scope_id() {
             let name = self.scoping.symbol_name(sym_id).to_string();
             let decl_span = self.shift_raw_span(self.scoping.symbol_span(sym_id));
@@ -403,6 +420,14 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             && self.level > decl_level
         {
             self.escaped_symbols.insert(sym_id);
+            // If this outer `let`/`var` is mutated elsewhere in the file, read its shared
+            // lifetime cell unless it was locally narrowed/assigned inside this closure.
+            if let Some(&(_, cell_ty)) = self.mutable_cells.get(&sym_id)
+                && self.closure_written_symbols.contains(&sym_id)
+                && !self.is_locally_narrowed_or_assigned(sym_id)
+            {
+                return cell_ty;
+            }
         }
         if let Some(&placeholder) = self.in_progress_functions.get(&sym_id) {
             return placeholder;
@@ -419,6 +444,21 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             Some(entry) => self.resolve_entry(entry),
             None => self.solver.arena.unknown(),
         }
+    }
+
+    fn is_locally_narrowed_or_assigned(&self, sym_id: SymbolId) -> bool {
+        // Only treat a binding as having an explicit local refinement inside a closure if it
+        // was narrowed/reassigned away from its initial null/undefined literal.
+        matches!(
+            self.symbols.get(&sym_id),
+            Some(BindingEntry::Mono(ty))
+                if !matches!(
+                    self.solver.arena.get(*ty),
+                    jscheck_types::TypeData::Prim(
+                        jscheck_types::Prim::Null | jscheck_types::Prim::Undefined
+                    )
+                )
+        )
     }
 
     pub(super) fn resolve_entry(&mut self, entry: BindingEntry) -> TypeId {
@@ -525,8 +565,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
         let global_completions: Vec<(String, String)> = global_comp_map.into_iter().collect();
 
+        let mutable_cell_vars: HashSet<VarId> =
+            self.mutable_cells.values().map(|&(v, _)| v).collect();
         let type_conflicts = self.solver.conflicts()[self.conflict_start..].to_vec();
-        let diagnostics = conflicts_to_diagnostics(&self.solver.arena, &type_conflicts);
+        let diagnostics =
+            conflicts_to_diagnostics(self.solver, &type_conflicts, &mutable_cell_vars);
 
         let mut all_classes = self.user_classes;
         for (k, v) in self.exported_classes {
@@ -564,9 +607,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 /// Only guaranteed runtime failures (`NotCallable`, `InvalidPropertyAccess`) produce hard errors
 /// (Lindahl & Sagonas, PPDP 2006).
 fn conflicts_to_diagnostics(
-    arena: &jscheck_types::TypeArena,
+    solver: &Solver,
     conflicts: &[TypeConflict],
+    mutable_cell_vars: &HashSet<VarId>,
 ) -> Vec<Diagnostic> {
+    let arena = &solver.arena;
     let mut seen = HashSet::new();
     let mut diagnostics = Vec::new();
 
@@ -574,6 +619,15 @@ fn conflicts_to_diagnostics(
         // Never attribute a zero-span conflict originating inside a grafted cross-file summary
         // to line 1:1 of the importing file.
         if conflict.span == Span::default() {
+            continue;
+        }
+        // Success Typing for closure-captured mutable cells (e.g. `let mesh = null;` later
+        // assigned in `init()`): if a compatible value flowed into the cell anywhere in its
+        // lifetime, this access is NOT a guaranteed runtime crash.
+        if let Some(src_var) = conflict.source_var
+            && mutable_cell_vars.contains(&src_var)
+            && solver.var_has_compatible_lower_bound(src_var, conflict.rhs)
+        {
             continue;
         }
         let lhs_str = format_type(arena, conflict.lhs);
