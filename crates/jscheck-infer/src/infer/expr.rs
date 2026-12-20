@@ -1287,29 +1287,18 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     return new_ty;
                 }
 
-                // Local strong update if mutating an unescaped local closed object literal.
-                if let Expression::Identifier(obj_ident) = &member.object
-                    && let Some(sym_id) = self
-                        .scoping
-                        .get_reference(obj_ident.reference_id())
-                        .symbol_id()
-                    && !self.escaped_symbols.contains(&sym_id)
-                    && let Some(BindingEntry::Mono(obj_ty)) = self.symbols.get(&sym_id).copied()
-                    && let TypeData::Object {
-                        mut fields,
-                        open,
-                        class_id,
-                    } = self.solver.arena.get(obj_ty).clone()
+                // Local strong update if mutating an unescaped local object literal (including
+                // phi-merged objects after conditional branches and nested static paths like
+                // `data.data.index = ...`).
+                if let Some((sym_id, path)) = self.extract_static_member_path(&member.object)
+                    && self.try_strong_update_nested(
+                        sym_id,
+                        &path,
+                        Some(prop_name.clone()),
+                        new_ty,
+                        prop_span,
+                    )
                 {
-                    let (_, cell_ty) = self.solver.arena.fresh_var(self.level, prop_span);
-                    self.solver.constrain(new_ty, cell_ty, prop_span);
-                    fields.insert(prop_name, cell_ty);
-                    let updated_obj = self.solver.arena.alloc(TypeData::Object {
-                        fields,
-                        open,
-                        class_id,
-                    });
-                    self.record_symbol(sym_id, BindingEntry::Mono(updated_obj));
                     return new_ty;
                 }
 
@@ -1320,9 +1309,24 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             }
             AssignmentTarget::ComputedMemberExpression(member) => {
                 self.mark_expr_escaped(&assign.right);
-                let base_ty = self.infer_expression(&member.object);
                 let _key_ty = self.infer_expression(&member.expression);
-                if let Some(prop_name) = static_string_key(&member.expression) {
+                let static_key = static_string_key(&member.expression);
+                // Local strong update on unescaped object literal paths:
+                // - static string key (`obj["foo"] = v`) adds `"foo"` strongly
+                // - dynamic key (`data.data.attributes[k] = v`) marks the target object `open: true`
+                if let Some((sym_id, path)) = self.extract_static_member_path(&member.object)
+                    && self.try_strong_update_nested(
+                        sym_id,
+                        &path,
+                        static_key.clone(),
+                        new_ty,
+                        self.shift_raw_span(member.span),
+                    )
+                {
+                    return new_ty;
+                }
+                let base_ty = self.infer_expression(&member.object);
+                if let Some(prop_name) = static_key {
                     self.solver
                         .add_deferred_write_prop(base_ty, prop_name, new_ty, span);
                 }
@@ -1330,6 +1334,195 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             _ => {}
         }
         new_ty
+    }
+
+    fn extract_static_member_path(
+        &self,
+        expr: &Expression<'_>,
+    ) -> Option<(oxc_semantic::SymbolId, Vec<String>)> {
+        match expr {
+            Expression::Identifier(id) => self
+                .scoping
+                .get_reference(id.reference_id())
+                .symbol_id()
+                .map(|sym| (sym, Vec::new())),
+            Expression::StaticMemberExpression(mem) => {
+                let (sym, mut path) = self.extract_static_member_path(&mem.object)?;
+                if path.len() >= 8 {
+                    return None;
+                }
+                path.push(mem.property.name.as_str().to_string());
+                Some((sym, path))
+            }
+            _ => None,
+        }
+    }
+
+    /// Perform a local strong update along `sym_id.path[0]....path[k-1]` for an unescaped local
+    /// object literal (including phi-merged local objects after conditional branches).
+    ///
+    /// - When `leaf_prop` is `Some(name)`: strongly inserts/updates `name` with a fresh cell.
+    /// - When `leaf_prop` is `None` (dynamic computed key `obj[k] = v`): marks the leaf `Object`
+    ///   as `open: true` so subsequent dynamic/keyed reads never emit false missing-property errors.
+    fn try_strong_update_nested(
+        &mut self,
+        sym_id: oxc_semantic::SymbolId,
+        path: &[String],
+        leaf_prop: Option<String>,
+        new_ty: TypeId,
+        prop_span: Span,
+    ) -> bool {
+        if self.escaped_symbols.contains(&sym_id) {
+            return false;
+        }
+        let Some(BindingEntry::Mono(root_ty)) = self.symbols.get(&sym_id).copied() else {
+            return false;
+        };
+        let Some(updated_root) =
+            self.strong_update_object_path(root_ty, path, leaf_prop, new_ty, prop_span)
+        else {
+            return false;
+        };
+        self.record_symbol(sym_id, BindingEntry::Mono(updated_root));
+        true
+    }
+
+    fn strong_update_object_path(
+        &mut self,
+        ty: TypeId,
+        path: &[String],
+        leaf_prop: Option<String>,
+        new_ty: TypeId,
+        prop_span: Span,
+    ) -> Option<TypeId> {
+        let (mut fields, mut open, class_id) = self.flatten_local_object(ty)?;
+        if let Some((head, tail)) = path.split_first() {
+            let &child_ty = fields.get(head)?;
+            let updated_child =
+                self.strong_update_object_path(child_ty, tail, leaf_prop, new_ty, prop_span)?;
+            fields.insert(head.clone(), updated_child);
+        } else if let Some(prop_name) = leaf_prop {
+            let (_, cell_ty) = self.solver.arena.fresh_var(self.level, prop_span);
+            self.solver.constrain(new_ty, cell_ty, prop_span);
+            fields.insert(prop_name, cell_ty);
+        } else {
+            open = true;
+        }
+        Some(self.solver.arena.alloc(TypeData::Object {
+            fields,
+            open,
+            class_id,
+        }))
+    }
+
+    /// Flatten a local `Object` — or a phi `Var` whose concrete lower bounds are all `Object`s —
+    /// into a single `(fields, open, class_id)` representation so branch-scoped strong updates
+    /// (`if (a) obj.x = 1; if (b) { obj.children = []; obj.children.push(...); }`) preserve
+    /// strong-update precision across sequential branches.
+    fn flatten_local_object(
+        &mut self,
+        ty: TypeId,
+    ) -> Option<(
+        BTreeMap<String, TypeId>,
+        bool,
+        Option<jscheck_types::ClassId>,
+    )> {
+        match self.solver.arena.get(ty).clone() {
+            TypeData::Object {
+                fields,
+                open,
+                class_id,
+            } => Some((fields, open, class_id)),
+            TypeData::Var(_) => {
+                let mut obj_leaves: Vec<(
+                    BTreeMap<String, TypeId>,
+                    bool,
+                    Option<jscheck_types::ClassId>,
+                )> = Vec::new();
+                let mut visited = Vec::new();
+                if !self.collect_all_object_leaves(ty, &mut obj_leaves, &mut visited)
+                    || obj_leaves.is_empty()
+                {
+                    return None;
+                }
+                let mut all_keys = BTreeSet::new();
+                let mut merged_open = false;
+                let class_id = obj_leaves[0].2;
+                for (fields, open, cid) in &obj_leaves {
+                    merged_open |= *open;
+                    if *cid != class_id {
+                        return None;
+                    }
+                    for k in fields.keys() {
+                        all_keys.insert(k.clone());
+                    }
+                }
+                let undef = self.solver.arena.undefined();
+                let mut merged_fields = BTreeMap::new();
+                for k in all_keys {
+                    let mut col = Vec::new();
+                    let mut missing_in_some = false;
+                    for (fields, _, _) in &obj_leaves {
+                        if let Some(&v) = fields.get(&k) {
+                            if !col.contains(&v) {
+                                col.push(v);
+                            }
+                        } else {
+                            missing_in_some = true;
+                        }
+                    }
+                    if missing_in_some && !col.contains(&undef) {
+                        col.push(undef);
+                    }
+                    let field_ty = self.solver.arena.union(col);
+                    merged_fields.insert(k, field_ty);
+                }
+                Some((merged_fields, merged_open, class_id))
+            }
+            _ => None,
+        }
+    }
+
+    fn collect_all_object_leaves(
+        &self,
+        ty: TypeId,
+        out: &mut Vec<(
+            BTreeMap<String, TypeId>,
+            bool,
+            Option<jscheck_types::ClassId>,
+        )>,
+        visited: &mut Vec<TypeId>,
+    ) -> bool {
+        if visited.contains(&ty) {
+            return true;
+        }
+        visited.push(ty);
+        match self.solver.arena.get(ty) {
+            TypeData::Object {
+                fields,
+                open,
+                class_id,
+            } => {
+                out.push((fields.clone(), *open, *class_id));
+                true
+            }
+            TypeData::Var(v) => {
+                let lowers = &self.solver.arena.var(*v).lower_bounds;
+                if lowers.is_empty() {
+                    return false;
+                }
+                lowers
+                    .iter()
+                    .all(|&lb| self.collect_all_object_leaves(lb, out, visited))
+            }
+            TypeData::Union(ms) => {
+                !ms.is_empty()
+                    && ms
+                        .iter()
+                        .all(|&m| self.collect_all_object_leaves(m, out, visited))
+            }
+            _ => false,
+        }
     }
 
     fn read_assignment_target(&mut self, target: &'a AssignmentTarget<'a>) -> TypeId {

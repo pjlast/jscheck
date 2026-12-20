@@ -126,7 +126,7 @@ Goal: Bridge real-world Web/DOM APIs, `node_modules` packages, CDN scripts, and 
 Items discovered during full-repo benchmarking against Three.js (`src/` + `examples/`):
 
 - [x] **ES5 `.prototype` methods:** Model `Fn.prototype.method = function () { ... }` assignments on constructor functions (e.g. `new TWEEN.Tween(...).to(...)`).
-- [ ] **Nested & branch-scoped object literal strong updates:** Extend local strong updates beyond top-level `obj.prop = val` to handle nested paths (`data.data.attributes[k] = ...`) and conditional property initialization (`if (...) { object.children = []; object.children.push(...); }`).
+- [x] **Nested & branch-scoped object literal strong updates:** Extend local strong updates beyond top-level `obj.prop = val` to handle nested paths (`data.data.attributes[k] = ...`) and conditional property initialization (`if (...) { object.children = []; object.children.push(...); }`).
 - [ ] **Branch-assigned default narrowing:** Track non-null refinement across `if (!end) end = start;` default-initialization patterns.
 - [ ] **Per-export fingerprints & lazy early-cutoff invalidation:** Reduce transitive re-checks on hub-module signature edits (e.g. adding an unused export to `Vector3.js`) without eagerly evicting unchanged intermediate summaries (or adopt `salsa` if monorepo scale warrants it).
 - [ ] **Automated performance regression gates:** Encode deterministic work-count assertions (`analysis_runs`, `invalidated == 1`) into `cargo test` and add a `--check` latency-budget mode to `bench_workspace` for CI.

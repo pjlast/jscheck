@@ -1666,3 +1666,44 @@ out();
 "#,
     );
 }
+
+#[test]
+fn supports_nested_and_branch_scoped_object_literal_strong_updates() {
+    assert_inline(
+        r#"
+// 1. Branch-scoped strong updates after prior conditional branches (Three.js `Object3D.toJSON`):
+function serialize(hasName, items) {
+  const object = {};
+  object.id = 1;
+  if (hasName) {
+    object.name = "node";
+  }
+  if (items.length > 0) {
+    object.children = [];
+    for (let i = 0; i < items.length; i++) {
+      object.children.push(items[i]);
+    }
+    const first = object.children[0];
+    return first;
+  }
+  return "empty";
+}
+const ser = serialize(true, ["a", "b"]);
+//    ^? string
+
+// 2. Nested object literal strong updates & dynamic computed key dictionary widening
+//    (Three.js `BufferGeometry.toJSON` pattern `data.data.attributes[k] = ...`):
+function buildGeo(key) {
+  const data = { data: { attributes: {} } };
+  data.data.index = [0, 1, 2];
+  data.data.attributes[key] = { size: 3 };
+  const idx = data.data.index;
+  const attr = data.data.attributes.position;
+  return idx;
+}
+const indices = buildGeo("position");
+//    ^? number[]
+// @no-error
+"#,
+    );
+}
