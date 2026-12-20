@@ -1490,3 +1490,103 @@ export function double(n) {
     assert_eq!(ty_of("doubled"), "number");
     assert_eq!(ty_of("fromClassic"), "number[]");
 }
+
+#[test]
+fn supports_dynamic_first_jsdoc_boundary_hints_without_breaking_polymorphism() {
+    assert_inline(
+        r#"
+/**
+ * @typedef {Object} User
+ * @property {number} id
+ * @property {string} name
+ * @prop {string} [nick]
+ */
+
+/** @type {User} */
+const u = JSON.parse("{}");
+const uid = u.id;
+//    ^? number
+const uname = u.name;
+//    ^? string
+
+/** @type {string[]} */
+const tags = [];
+const firstTag = tags[0];
+//    ^? string
+
+/**
+ * @returns {User}
+ */
+function parseUser(raw) {
+  return JSON.parse(raw);
+}
+const parsed = parseUser("{}");
+const parsedName = parsed.name;
+//    ^? string
+
+// Inline parenthesized JSDoc cast refines Dynamic boundaries cleanly:
+const castVal = /** @type {{ count: number }} */ (JSON.parse("{}"));
+const castCount = castVal.count;
+//    ^? number
+
+// Vague `@param {*}` NEVER degrades inferred polymorphism:
+/** @param {*} x */
+function wrap(x) {
+  return [x];
+}
+const sArr = wrap("hi");
+//    ^? string[]
+const nArr = wrap(42);
+//    ^? number[]
+
+// Stale `@param {string}` NEVER pollutes call-site polymorphism or emits false errors:
+/** @param {string} x */
+function id(x) {
+  return x;
+}
+const numId = id(99);
+//    ^? number
+
+// Stale `@type {number}` on a concrete literal keeps the real runtime type `string` with 0 errors:
+/** @type {number} */
+const realStr = "hello";
+//    ^? string
+// @no-error
+"#,
+    );
+
+    // Calling a non-callable property narrowed via JSDoc `@type` catches the real crash:
+    assert_inline(
+        r#"
+/** @type {{ count: number }} */
+const cfg = JSON.parse("{}");
+cfg.count();
+// ^ @error: cannot call value of type `number`
+"#,
+    );
+
+    // HTML `<script>` DOM narrowing via `@type {HTMLCanvasElement}`:
+    let html = r#"<!doctype html>
+<script>
+/** @type {HTMLCanvasElement} */
+const canvas = document.getElementById("c");
+const url = canvas.toDataURL();
+const w = canvas.width;
+</script>
+"#;
+    let res = crate::analyze_source(html, "canvas.html");
+    assert!(
+        res.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        res.diagnostics
+    );
+    let ty_of = |name: &str| {
+        res.bindings
+            .iter()
+            .find(|b| b.name == name)
+            .map(|b| b.inferred_type.as_str())
+            .unwrap_or("<missing>")
+    };
+    assert_eq!(ty_of("url"), "string");
+    assert_eq!(ty_of("w"), "number");
+}

@@ -28,18 +28,23 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         // referenced earlier, in which case they are inferred on demand at first reference.
         let block_level = self.level;
         for stmt in stmts {
-            let func = match stmt {
-                Statement::FunctionDeclaration(f) => Some(f.as_ref()),
+            let (func, export_start) = match stmt {
+                Statement::FunctionDeclaration(f) => (Some(f.as_ref()), None),
                 Statement::ExportDeclaration(export) => match &export.declaration {
-                    Declaration::FunctionDeclaration(f) => Some(f.as_ref()),
-                    _ => None,
+                    Declaration::FunctionDeclaration(f) => {
+                        (Some(f.as_ref()), Some(export.span.start))
+                    }
+                    _ => (None, None),
                 },
-                _ => None,
+                _ => (None, None),
             };
             if let Some(f) = func
                 && let Some(sym_id) = f.id.as_ref().and_then(|id| id.symbol_id.get())
             {
                 self.pending_functions.insert(sym_id, (f, block_level));
+                if let Some(es) = export_start {
+                    self.pending_fn_jsdoc_starts.insert(sym_id, es);
+                }
             }
         }
 
@@ -98,7 +103,17 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
         let saved_level = self.level;
         self.level = inner_level;
-        let fn_ty = self.infer_function_parts(&func.params, func.body.as_deref(), func.r#async);
+        let export_doc_start = self.pending_fn_jsdoc_starts.remove(&sym_id);
+        let jsdoc_block = self
+            .jsdoc
+            .block_at(func.span.start)
+            .or_else(|| export_doc_start.and_then(|s| self.jsdoc.block_at(s)));
+        let fn_ty = self.infer_function_parts_with_jsdoc(
+            &func.params,
+            func.body.as_deref(),
+            func.r#async,
+            jsdoc_block,
+        );
         self.level = saved_level;
 
         self.in_progress_functions.remove(&sym_id);
@@ -156,7 +171,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 self.infer_import_declaration(import);
             }
             Statement::ExportDeclaration(export) => {
-                self.infer_declaration(&export.declaration);
+                self.infer_declaration(&export.declaration, Some(export.span.start));
                 self.record_declaration_exports(&export.declaration);
             }
             Statement::ExportNamedDeclaration(export) => {
@@ -568,9 +583,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         merged
     }
 
-    fn infer_declaration(&mut self, decl: &'a Declaration<'a>) {
+    fn infer_declaration(&mut self, decl: &'a Declaration<'a>, export_jsdoc_start: Option<u32>) {
         match decl {
-            Declaration::VariableDeclaration(var_decl) => self.infer_variable_declaration(var_decl),
+            Declaration::VariableDeclaration(var_decl) => {
+                self.infer_variable_declaration_with_jsdoc(var_decl, export_jsdoc_start)
+            }
             Declaration::ClassDeclaration(class) => {
                 self.infer_class(class.as_ref());
             }
@@ -759,7 +776,20 @@ impl<'a, 'e> InferCtx<'a, 'e> {
     }
 
     fn infer_variable_declaration(&mut self, decl: &'a VariableDeclaration<'a>) {
+        self.infer_variable_declaration_with_jsdoc(decl, None);
+    }
+
+    fn infer_variable_declaration_with_jsdoc(
+        &mut self,
+        decl: &'a VariableDeclaration<'a>,
+        export_jsdoc_start: Option<u32>,
+    ) {
+        let stmt_jsdoc = self
+            .jsdoc
+            .block_at(decl.span.start)
+            .or_else(|| export_jsdoc_start.and_then(|s| self.jsdoc.block_at(s)));
         for declarator in &decl.declarations {
+            let decl_jsdoc = self.jsdoc.block_at(declarator.span.start).or(stmt_jsdoc);
             // Preserve polymorphism directly when binding from CommonJS `require("...")`.
             if let Some(init) = &declarator.init
                 && self.try_bind_cjs_require(&declarator.id, init)
@@ -817,7 +847,26 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 }
             }
 
-            let init_ty = match &declarator.init {
+            let mut init_ty = match &declarator.init {
+                Some(oxc_ast::ast::Expression::ArrowFunctionExpression(arrow))
+                    if decl_jsdoc.is_some() =>
+                {
+                    let ty = self.infer_arrow_function_with_jsdoc(arrow, decl_jsdoc);
+                    self.hover_types.push((
+                        self.shift_raw_span(arrow.span),
+                        ty,
+                        Polarity::Positive,
+                    ));
+                    ty
+                }
+                Some(oxc_ast::ast::Expression::FunctionExpression(func))
+                    if decl_jsdoc.is_some() =>
+                {
+                    let ty = self.infer_function_expr_with_jsdoc(func, decl_jsdoc);
+                    self.hover_types
+                        .push((self.shift_raw_span(func.span), ty, Polarity::Positive));
+                    ty
+                }
                 Some(expr) => {
                     // Assigning an existing object/array binding into a new variable aliases it.
                     self.mark_expr_escaped(expr);
@@ -831,6 +880,17 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 }
             };
             self.level = outer_level;
+
+            // Dynamic-first JSDoc `@type {T}` boundary hint: refine opaque/dynamic/null/empty
+            // boundaries (e.g. `JSON.parse(raw)`, `let el = null`, `document.getElementById("c")`)
+            // without ever overriding concrete inferred values or emitting false errors.
+            if let Some(block) = decl_jsdoc
+                && let Some(ty_str) = block.type_tag.as_deref()
+                && self.is_refinable_boundary(init_ty)
+                && let Some(hint_ty) = self.resolve_jsdoc_type(ty_str)
+            {
+                init_ty = hint_ty;
+            }
 
             self.bind_pattern(&declarator.id, init_ty, false, outer_level);
             if is_alias

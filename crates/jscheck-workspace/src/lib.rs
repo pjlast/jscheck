@@ -1849,5 +1849,22 @@ const g = greet("Ada");
             greet_item.doc.as_deref(),
             Some("Greets a user by display name.")
         );
+
+        // 4. JSDoc `@param {User}` provides dot-completion on an uncalled function parameter!
+        let param_src = r#"
+/**
+ * @typedef {{ id: number, email: string }} Account
+ */
+/** @param {Account} acct */
+function inspectAccount(acct) {
+  acct.
+}
+"#;
+        let param_path = ws.set_overlay("param_hint.js", param_src);
+        let acct_dot_off = (param_src.find("acct.\n").unwrap() + 5) as u32;
+        let acct_comps = ws.completions_at(&param_path, acct_dot_off);
+        let acct_labels: Vec<&str> = acct_comps.iter().map(|c| c.label.as_str()).collect();
+        assert!(acct_labels.contains(&"id"), "got: {acct_comps:?}");
+        assert!(acct_labels.contains(&"email"), "got: {acct_comps:?}");
     }
 }

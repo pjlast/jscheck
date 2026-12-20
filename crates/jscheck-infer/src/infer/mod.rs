@@ -17,14 +17,18 @@ mod tests;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use jscheck_types::{
-    ClassId, ConflictReason, GraftMap, Polarity, Solver, Span, TypeConflict, TypeId, TypeMember,
-    TypeScheme, VarId, collect_type_members, format_type, format_type_with_polarity,
+    ClassId, ConflictReason, GraftMap, Polarity, Prim, Solver, Span, TypeConflict, TypeData,
+    TypeId, TypeMember, TypeScheme, VarId, collect_type_members, format_type,
+    format_type_with_polarity,
 };
-use oxc_ast::ast::{Expression, Function, ModuleExportName, Program, PropertyKey};
+use oxc_ast::ast::{
+    BindingPattern, Expression, FormalParameters, Function, ModuleExportName, Program, PropertyKey,
+};
 use oxc_semantic::{Scoping, SymbolId};
 use oxc_span::GetSpan;
 
 use crate::frontend::AnalyzeOptions;
+use crate::jsdoc::{JsdocBlock, JsdocIndex};
 use crate::module::ModuleSummary;
 use crate::{BindingInfo, Diagnostic, ImportLink};
 
@@ -154,6 +158,7 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
     read_globals: bool,
     write_globals: bool,
     module_imports: &'m HashMap<String, &'m ModuleSummary>,
+    jsdoc: &'a JsdocIndex,
     options: AnalyzeOptions,
 ) -> InferredSlice {
     let conflict_start = env.solver.conflicts().len();
@@ -164,6 +169,8 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
         global_classes: &mut env.global_classes,
         class_meta: &mut env.class_meta,
         module_imports,
+        jsdoc,
+        jsdoc_aliases: BTreeMap::new(),
         read_globals,
         write_globals,
         scoping,
@@ -179,6 +186,7 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
         closure_written_symbols: HashSet::new(),
         class_ids: HashMap::new(),
         pending_functions: HashMap::new(),
+        pending_fn_jsdoc_starts: HashMap::new(),
         in_progress_functions: HashMap::new(),
         return_stack: Vec::new(),
         this_stack: Vec::new(),
@@ -200,6 +208,7 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
         import_links: Vec::new(),
     };
 
+    ctx.init_jsdoc_typedefs();
     ctx.infer_statements(&program.body);
     ctx.finish(options)
 }
@@ -211,6 +220,9 @@ pub(super) struct InferCtx<'a, 'e> {
     pub(super) global_classes: &'e mut HashMap<String, ClassId>,
     pub(super) class_meta: &'e mut HashMap<ClassId, ClassMeta>,
     pub(super) module_imports: &'e HashMap<String, &'e ModuleSummary>,
+    pub(super) jsdoc: &'a JsdocIndex,
+    /// Pre-lowered `@typedef` aliases in this source slice.
+    pub(super) jsdoc_aliases: BTreeMap<String, TypeId>,
     pub(super) read_globals: bool,
     pub(super) write_globals: bool,
     pub(super) scoping: &'a Scoping,
@@ -235,6 +247,8 @@ pub(super) struct InferCtx<'a, 'e> {
     pub(super) class_ids: HashMap<SymbolId, ClassId>,
     /// Hoisted function declarations in enclosing blocks not yet inferred (demand-driven hoisting).
     pub(super) pending_functions: HashMap<SymbolId, (&'a Function<'a>, u32)>,
+    /// Optional outer `export` statement start offset for JSDoc attached to exported functions.
+    pub(super) pending_fn_jsdoc_starts: HashMap<SymbolId, u32>,
     /// Hoisted functions currently being inferred (mapped to their recursion placeholder `TypeId`).
     pub(super) in_progress_functions: HashMap<SymbolId, TypeId>,
     pub(super) return_stack: Vec<ReturnFrame>,
@@ -467,6 +481,212 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         match entry {
             BindingEntry::Mono(ty) => ty,
             BindingEntry::Poly(scheme) => self.solver.instantiate(scheme, self.level),
+        }
+    }
+
+    /// Pre-lower all `@typedef` blocks in the current slice into `self.jsdoc_aliases`.
+    fn init_jsdoc_typedefs(&mut self) {
+        if self.jsdoc.typedefs().is_empty() {
+            return;
+        }
+        let typedefs: Vec<_> = self.jsdoc.typedefs().to_vec();
+        for td in typedefs {
+            if !td.properties.is_empty() {
+                let mut fields = BTreeMap::new();
+                if let Some(base) = &td.base_ty
+                    && !is_vague_jsdoc_type(base)
+                    && let Some(base_ty) = self.resolve_jsdoc_type(base)
+                    && let TypeData::Object {
+                        fields: base_fields,
+                        ..
+                    } = self.solver.arena.get(base_ty).clone()
+                {
+                    fields.extend(base_fields);
+                }
+                for prop in &td.properties {
+                    let mut fty = prop
+                        .ty
+                        .as_deref()
+                        .and_then(|s| self.resolve_jsdoc_type_allowing_dynamic(s))
+                        .unwrap_or_else(|| self.solver.arena.unknown());
+                    if prop.optional {
+                        let undef = self.solver.arena.undefined();
+                        fty = self.solver.arena.union(vec![fty, undef]);
+                    }
+                    fields.insert(prop.name.clone(), fty);
+                }
+                let obj = self.solver.arena.object(fields, false);
+                self.jsdoc_aliases.insert(td.name, obj);
+            } else if let Some(base) = &td.base_ty
+                && let Some(ty) = self.resolve_jsdoc_type_allowing_dynamic(base)
+            {
+                self.jsdoc_aliases.insert(td.name, ty);
+            }
+        }
+    }
+
+    /// Resolve a JSDoc `{TypeExpr}` into a `TypeId`, rejecting vague types (`*`, `any`, `Object`,
+    /// `Function`, `unknown`) so they never degrade sharper inferred polymorphism.
+    pub(super) fn resolve_jsdoc_type(&mut self, raw: &str) -> Option<TypeId> {
+        if is_vague_jsdoc_type(raw) {
+            return None;
+        }
+        self.resolve_jsdoc_type_allowing_dynamic(raw)
+    }
+
+    fn resolve_jsdoc_type_allowing_dynamic(&mut self, raw: &str) -> Option<TypeId> {
+        let mut aliases = self.jsdoc_aliases.clone();
+        let mut classes = self.global_classes.clone();
+        for (&sym_id, &cid) in &self.class_ids {
+            let name = self.scoping.symbol_name(sym_id).to_string();
+            classes.insert(name, cid);
+        }
+
+        // Expose instance shapes of known global & local classes (e.g. `HTMLCanvasElement`,
+        // `URL`, `Response`, local `class Foo`) so `/** @type {HTMLCanvasElement} */` gets
+        // full structural properties and methods!
+        for (name, &cid) in &classes {
+            if aliases.contains_key(name) {
+                continue;
+            }
+            if let Some(meta) = self.class_meta.get(&cid)
+                && let TypeData::Func { ret, .. } = self.solver.arena.get(meta.ctor_scheme.body)
+            {
+                aliases.insert(name.clone(), *ret);
+                continue;
+            }
+            if let Some(&entry) = self.globals.get(name) {
+                let gty = match entry {
+                    BindingEntry::Mono(t) => t,
+                    BindingEntry::Poly(s) => s.body,
+                };
+                if let Some(inst) = extract_ctor_return(&self.solver.arena, gty) {
+                    aliases.insert(name.clone(), inst);
+                }
+            }
+        }
+
+        crate::dts::lower_ts_type_str(self.solver, raw, self.level, &aliases, &classes)
+    }
+
+    /// Returns `true` if `ty` represents an opaque/unrefined runtime boundary where a JSDoc
+    /// `@type` or `@returns` hint adds concrete precision without overriding real runtime values.
+    pub(super) fn is_refinable_boundary(&self, ty: TypeId) -> bool {
+        let mut visited = HashSet::new();
+        self.is_refinable_boundary_rec(ty, &mut visited)
+    }
+
+    fn is_refinable_boundary_rec(&self, ty: TypeId, visited: &mut HashSet<TypeId>) -> bool {
+        if !visited.insert(ty) {
+            return false;
+        }
+        match self.solver.arena.get(ty) {
+            TypeData::Dynamic
+            | TypeData::Unknown
+            | TypeData::Prim(Prim::Null | Prim::Undefined) => true,
+            TypeData::Array(elem) => self.is_refinable_boundary_rec(*elem, visited),
+            TypeData::Promise(inner) => self.is_refinable_boundary_rec(*inner, visited),
+            TypeData::Object {
+                fields,
+                open,
+                class_id,
+            } => fields.is_empty() || (*open && class_id.is_some()),
+            TypeData::Union(ms) => {
+                !ms.is_empty()
+                    && ms
+                        .iter()
+                        .all(|&m| self.is_refinable_boundary_rec(m, visited))
+            }
+            TypeData::Var(v) => {
+                let lowers = &self.solver.arena.var(*v).lower_bounds;
+                lowers.is_empty()
+                    || lowers
+                        .iter()
+                        .all(|&lb| self.is_refinable_boundary_rec(lb, visited))
+            }
+            _ => false,
+        }
+    }
+
+    /// Attach concrete non-vague JSDoc `@param {T} name` hints as open upper bounds on parameter
+    /// variables so uncalled functions get rich hover & dot-completion without breaking call-site
+    /// polymorphism or emitting false-positive errors on stale JSDoc.
+    pub(super) fn apply_jsdoc_param_hints(
+        &mut self,
+        params: &'a FormalParameters<'a>,
+        param_tys: &[TypeId],
+        block: &JsdocBlock,
+    ) {
+        if block.params.is_empty() {
+            return;
+        }
+        for (item, &pty) in params.items.iter().zip(param_tys.iter()) {
+            let BindingPattern::BindingIdentifier(id) = &item.pattern else {
+                continue;
+            };
+            let pname = id.name.as_str();
+            let Some(tag) = block.params.iter().find(|p| p.name == pname) else {
+                continue;
+            };
+            let Some(ty_str) = tag.ty.as_deref() else {
+                continue;
+            };
+            let Some(hint_ty) = self.resolve_jsdoc_type(ty_str) else {
+                continue;
+            };
+            let opened = self.open_object_for_param_hint(hint_ty);
+            if let TypeData::Var(v) = *self.solver.arena.get(pty) {
+                self.solver.arena.var_mut(v).upper_bounds.push(opened);
+            }
+        }
+    }
+
+    fn open_object_for_param_hint(&mut self, ty: TypeId) -> TypeId {
+        match self.solver.arena.get(ty).clone() {
+            TypeData::Object {
+                fields,
+                open: false,
+                class_id,
+            } => {
+                if let Some(cid) = class_id {
+                    self.solver.arena.class_instance_open(fields, cid, true)
+                } else {
+                    self.solver.arena.object(fields, true)
+                }
+            }
+            _ => ty,
+        }
+    }
+
+    /// Refine an opaque/dynamic function return type using a concrete JSDoc `@returns {T}` hint.
+    pub(super) fn refine_return_with_jsdoc(
+        &mut self,
+        ret_ty: TypeId,
+        is_async: bool,
+        block: &JsdocBlock,
+    ) -> TypeId {
+        let Some((Some(ty_str), _)) = &block.returns else {
+            return if is_async {
+                self.solver.arena.promise(ret_ty)
+            } else {
+                ret_ty
+            };
+        };
+        if self.is_refinable_boundary(ret_ty)
+            && let Some(hint_ty) = self.resolve_jsdoc_type(ty_str)
+        {
+            if is_async {
+                return match self.solver.arena.get(hint_ty) {
+                    TypeData::Promise(_) => hint_ty,
+                    _ => self.solver.arena.promise(hint_ty),
+                };
+            }
+            return hint_ty;
+        }
+        if is_async {
+            self.solver.arena.promise(ret_ty)
+        } else {
+            ret_ty
         }
     }
 
@@ -736,5 +956,20 @@ pub(super) fn module_export_name_str(name: &ModuleExportName<'_>) -> Option<Stri
         ModuleExportName::IdentifierName(id) => Some(id.name.as_str().to_string()),
         ModuleExportName::IdentifierReference(id) => Some(id.name.as_str().to_string()),
         ModuleExportName::StringLiteral(s) => s.value.as_str().map(str::to_string),
+    }
+}
+
+fn is_vague_jsdoc_type(raw: &str) -> bool {
+    matches!(
+        raw.trim(),
+        "" | "*" | "any" | "unknown" | "Object" | "object" | "Function" | "function" | "{}"
+    )
+}
+
+fn extract_ctor_return(arena: &jscheck_types::TypeArena, ty: TypeId) -> Option<TypeId> {
+    match arena.get(ty) {
+        TypeData::Func { ret, .. } => Some(*ret),
+        TypeData::Inter(ms) => ms.iter().find_map(|&m| extract_ctor_return(arena, m)),
+        _ => None,
     }
 }

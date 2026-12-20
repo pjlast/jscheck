@@ -11,6 +11,7 @@ use oxc_ast::ast::{
     UnaryExpression, UnaryOperator,
 };
 
+use crate::jsdoc::JsdocBlock;
 use crate::narrow::extract_facts;
 
 use super::{
@@ -41,7 +42,18 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 .last()
                 .copied()
                 .unwrap_or_else(|| self.solver.arena.undefined()),
-            Expression::ParenthesizedExpression(paren) => self.infer_expression(&paren.expression),
+            Expression::ParenthesizedExpression(paren) => {
+                let inner = self.infer_expression(&paren.expression);
+                if let Some(block) = self.jsdoc.block_at(paren.span.start)
+                    && let Some(ty_str) = block.type_tag.as_deref()
+                    && self.is_refinable_boundary(inner)
+                    && let Some(hint_ty) = self.resolve_jsdoc_type(ty_str)
+                {
+                    hint_ty
+                } else {
+                    inner
+                }
+            }
             Expression::Identifier(ident) => {
                 let ref_id = ident.reference_id();
                 if let Some(sym_id) = self.scoping.get_reference(ref_id).symbol_id() {
@@ -99,27 +111,13 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 }
             }
             Expression::FunctionExpression(func) => {
-                let outer_level = self.level;
-                self.level += 1;
-                let self_pre = func.id.as_ref().and_then(|id| {
-                    let sym_id = id.symbol_id.get()?;
-                    let (_, placeholder) = self
-                        .solver
-                        .arena
-                        .fresh_var(self.level, self.shift_raw_span(id.span));
-                    self.symbols.insert(sym_id, BindingEntry::Mono(placeholder));
-                    Some((sym_id, placeholder, self.shift_raw_span(id.span)))
-                });
-                let fn_ty =
-                    self.infer_function_parts(&func.params, func.body.as_deref(), func.r#async);
-                if let Some((sym_id, placeholder, id_span)) = self_pre {
-                    self.solver.constrain(fn_ty, placeholder, id_span);
-                    self.symbols.insert(sym_id, BindingEntry::Mono(fn_ty));
-                }
-                self.level = outer_level;
-                fn_ty
+                let block = self.jsdoc.block_at(func.span.start);
+                self.infer_function_expr_with_jsdoc(func, block)
             }
-            Expression::ArrowFunctionExpression(arrow) => self.infer_arrow_function(arrow),
+            Expression::ArrowFunctionExpression(arrow) => {
+                let block = self.jsdoc.block_at(arrow.span.start);
+                self.infer_arrow_function_with_jsdoc(arrow, block)
+            }
             Expression::ClassExpression(class) => self.infer_class(class.as_ref()),
             Expression::CallExpression(call) => self.infer_call_expression(call, span),
             Expression::NewExpression(new_expr) => self.infer_new_expression(new_expr, span),
@@ -144,10 +142,47 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         ty
     }
 
-    fn infer_arrow_function(&mut self, arrow: &'a ArrowFunctionExpression<'a>) -> TypeId {
+    pub(super) fn infer_function_expr_with_jsdoc(
+        &mut self,
+        func: &'a oxc_ast::ast::Function<'a>,
+        jsdoc_block: Option<&'a JsdocBlock>,
+    ) -> TypeId {
+        let outer_level = self.level;
+        self.level += 1;
+        let self_pre = func.id.as_ref().and_then(|id| {
+            let sym_id = id.symbol_id.get()?;
+            let (_, placeholder) = self
+                .solver
+                .arena
+                .fresh_var(self.level, self.shift_raw_span(id.span));
+            self.symbols.insert(sym_id, BindingEntry::Mono(placeholder));
+            Some((sym_id, placeholder, self.shift_raw_span(id.span)))
+        });
+        let fn_ty = self.infer_function_parts_with_jsdoc(
+            &func.params,
+            func.body.as_deref(),
+            func.r#async,
+            jsdoc_block,
+        );
+        if let Some((sym_id, placeholder, id_span)) = self_pre {
+            self.solver.constrain(fn_ty, placeholder, id_span);
+            self.symbols.insert(sym_id, BindingEntry::Mono(fn_ty));
+        }
+        self.level = outer_level;
+        fn_ty
+    }
+
+    pub(super) fn infer_arrow_function_with_jsdoc(
+        &mut self,
+        arrow: &'a ArrowFunctionExpression<'a>,
+        jsdoc_block: Option<&'a JsdocBlock>,
+    ) -> TypeId {
         let outer_level = self.level;
         self.level += 1;
         let (param_tys, rest_ty) = self.bind_parameters(&arrow.params);
+        if let Some(block) = jsdoc_block {
+            self.apply_jsdoc_param_hints(&arrow.params, &param_tys, block);
+        }
         let (_, ret_ty) = self
             .solver
             .arena
@@ -176,7 +211,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.terminated = prev_terminated;
 
         self.level = outer_level;
-        let final_ret = if arrow.r#async {
+        let final_ret = if let Some(block) = jsdoc_block {
+            self.refine_return_with_jsdoc(ret_ty, arrow.r#async, block)
+        } else if arrow.r#async {
             self.solver.arena.promise(ret_ty)
         } else {
             ret_ty
@@ -192,6 +229,16 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         body: Option<&'a FunctionBody<'a>>,
         is_async: bool,
     ) -> TypeId {
+        self.infer_function_parts_with_jsdoc(params, body, is_async, None)
+    }
+
+    pub(super) fn infer_function_parts_with_jsdoc(
+        &mut self,
+        params: &'a FormalParameters<'a>,
+        body: Option<&'a FunctionBody<'a>>,
+        is_async: bool,
+        jsdoc_block: Option<&'a JsdocBlock>,
+    ) -> TypeId {
         let body_span = body
             .map(|b| self.shift_raw_span(b.span))
             .unwrap_or_else(|| self.shift_raw_span(params.span));
@@ -199,6 +246,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.this_stack.push(this_ty);
 
         let (param_tys, rest_ty) = self.bind_parameters(params);
+        if let Some(block) = jsdoc_block {
+            self.apply_jsdoc_param_hints(params, &param_tys, block);
+        }
         let (_, ret_ty) = self.solver.arena.fresh_var(self.level, body_span);
 
         let prev_terminated = self.terminated;
@@ -218,7 +268,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.terminated = prev_terminated;
         self.this_stack.pop();
 
-        let final_ret = if is_async {
+        let final_ret = if let Some(block) = jsdoc_block {
+            self.refine_return_with_jsdoc(ret_ty, is_async, block)
+        } else if is_async {
             self.solver.arena.promise(ret_ty)
         } else {
             ret_ty

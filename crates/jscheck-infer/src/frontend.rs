@@ -365,6 +365,12 @@ fn analyze_js_slice(
             global_references.sort_by_key(|r| (r.span.start, r.span.end));
         }
 
+        let jsdoc_index = if !parsed.program.comments.is_empty() {
+            JsdocIndex::from_comments(source, &parsed.program.comments)
+        } else {
+            JsdocIndex::default()
+        };
+
         let inferred = infer_program_with_env(
             &parsed.program,
             scoping,
@@ -373,6 +379,7 @@ fn analyze_js_slice(
             read_globals,
             write_globals,
             imports,
+            &jsdoc_index,
             options,
         );
         bindings = inferred.bindings;
@@ -386,31 +393,28 @@ fn analyze_js_slice(
 
         // Collect leading JSDoc Markdown prose for local hover/completions & exported summaries.
         if (options.collect_hovers || options.collect_bindings || options.collect_summary)
-            && !parsed.program.comments.is_empty()
+            && !jsdoc_index.is_empty()
         {
-            let jsdoc_index = JsdocIndex::from_comments(source, &parsed.program.comments);
-            if !jsdoc_index.is_empty() {
-                collect_program_jsdocs(
-                    &parsed.program.body,
-                    &jsdoc_index,
-                    base_offset,
-                    &mut docs_by_decl_span,
-                );
-                for b in &mut bindings {
-                    if let Some(doc) = docs_by_decl_span.get(&b.span) {
-                        b.doc = Some(doc.clone());
+            collect_program_jsdocs(
+                &parsed.program.body,
+                &jsdoc_index,
+                base_offset,
+                &mut docs_by_decl_span,
+            );
+            for b in &mut bindings {
+                if let Some(doc) = docs_by_decl_span.get(&b.span) {
+                    b.doc = Some(doc.clone());
+                }
+            }
+            if options.collect_summary {
+                for (name, &span) in &summary.export_spans {
+                    if let Some(doc) = docs_by_decl_span.get(&span) {
+                        summary.export_docs.insert(name.clone(), doc.clone());
                     }
                 }
-                if options.collect_summary {
-                    for (name, &span) in &summary.export_spans {
-                        if let Some(doc) = docs_by_decl_span.get(&span) {
-                            summary.export_docs.insert(name.clone(), doc.clone());
-                        }
-                    }
-                    for (name, &span) in &summary.global_spans {
-                        if let Some(doc) = docs_by_decl_span.get(&span) {
-                            summary.global_docs.insert(name.clone(), doc.clone());
-                        }
+                for (name, &span) in &summary.global_spans {
+                    if let Some(doc) = docs_by_decl_span.get(&span) {
+                        summary.global_docs.insert(name.clone(), doc.clone());
                     }
                 }
             }

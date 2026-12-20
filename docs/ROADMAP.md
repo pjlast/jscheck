@@ -110,7 +110,18 @@ Goal: Deliver a snappy, modern JS IDE experience directly from the same binary.
 
 ---
 
-## Post-Phase-6 Polish Backlog (Real-World Corpus Findings)
+## Phase 7: Pragmatic `.d.ts` Ingestion & Dynamic-First JSDoc
+
+Goal: Bridge real-world Web/DOM APIs, `node_modules` packages, CDN scripts, and opaque runtime boundaries without surrendering `jscheck`'s dynamic-first polymorphism.
+
+- [x] Pragmatic `.d.ts` lowering into `ModuleSummary` (primitives, interfaces with `extends` & declaration merging, classes, generic `TypeScheme`s, merged overloads, namespaces, enums, cycle-safe recursive types, graceful `Dynamic` fallback for conditional/mapped/`infer` types).
+- [x] Built-in browser Web/DOM library (`libs/dom.d.ts`, cached via `OnceLock`), workspace `package.json` `"types"`/`@types/*` resolution, and ambient workspace `.d.ts` globals for HTML `<script>` CDN libraries.
+- [x] JSDoc Markdown prose surfaced in LSP hover and completion (local, cross-file JS/ESM, HTML `<script>`, and `.d.ts`).
+- [x] Dynamic-first JSDoc boundary hints (`@type`, `@typedef`, `@property`, `@param`, `@returns`, and parenthesized casts) refining `Dynamic`/`Unknown`/`null`/empty/DOM boundaries while preserving call-site polymorphism and emitting zero false positives on stale comments.
+
+---
+
+## Post-Phase-7 Polish Backlog (Real-World Corpus Findings)
 
 Items discovered during full-repo benchmarking against Three.js (`src/` + `examples/`):
 
