@@ -5,6 +5,7 @@ mod builtins;
 pub mod dts;
 mod frontend;
 pub mod html;
+pub mod ide;
 mod infer;
 pub mod jsdoc;
 mod module;
@@ -21,6 +22,7 @@ pub use frontend::{
     analyze_module_with_ambient, analyze_module_with_imports, analyze_module_with_options,
     analyze_source,
 };
+pub use ide::{DocumentSymbolInfo, OutlineKind, extract_document_symbols};
 pub use module::{ModuleSummary, extract_js_specifiers};
 
 /// Severity of a diagnostic emitted by the analyzer.

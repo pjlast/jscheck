@@ -11,7 +11,7 @@ use std::env;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
-use jscheck_infer::{Diagnostic as CoreDiagnostic, Severity};
+use jscheck_infer::{Diagnostic as CoreDiagnostic, DocumentSymbolInfo, OutlineKind, Severity};
 use jscheck_workspace::{CompletionKind, Workspace};
 use lsp_server::{Connection, ExtractError, Message, Notification, Request, Response};
 use lsp_types::notification::{
@@ -19,15 +19,17 @@ use lsp_types::notification::{
     Notification as LspNotification, PublishDiagnostics,
 };
 use lsp_types::request::{
-    Completion, GotoDefinition, HoverRequest, References, Request as LspRequest,
+    Completion, DocumentSymbolRequest, GotoDefinition, HoverRequest, References,
+    Request as LspRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionOptions, CompletionResponse, Diagnostic,
-    DiagnosticRelatedInformation, DiagnosticSeverity, GotoDefinitionResponse, Hover, HoverContents,
-    HoverProviderCapability, InitializeParams, Location, MarkupContent, MarkupKind, OneOf,
-    PublishDiagnosticsParams, SaveOptions, ServerCapabilities, ServerInfo,
-    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
-    TextDocumentSyncSaveOptions, Uri,
+    DiagnosticRelatedInformation, DiagnosticSeverity, DocumentSymbol, DocumentSymbolResponse,
+    GotoDefinitionResponse, Hover, HoverContents, HoverProviderCapability, InitializeParams,
+    Location, MarkupContent, MarkupKind, OneOf, PublishDiagnosticsParams, SaveOptions,
+    ServerCapabilities, ServerInfo, SymbolInformation, SymbolKind, TextDocumentSyncCapability,
+    TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions, Uri,
+    WorkspaceSymbolResponse,
 };
 
 use crate::position::{LineMap, apply_content_change, path_to_uri, uri_to_path};
@@ -78,6 +80,8 @@ fn build_server_capabilities() -> ServerCapabilities {
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         definition_provider: Some(OneOf::Left(true)),
         references_provider: Some(OneOf::Left(true)),
+        document_symbol_provider: Some(OneOf::Left(true)),
+        workspace_symbol_provider: Some(OneOf::Left(true)),
         completion_provider: Some(CompletionOptions {
             trigger_characters: Some(vec![".".to_string()]),
             ..CompletionOptions::default()
@@ -305,6 +309,36 @@ impl LspServer {
             }
         };
 
+        let req = match cast_request::<DocumentSymbolRequest>(req) {
+            Ok((id, params)) => {
+                let result = self.on_document_symbol(&params.text_document.uri);
+                return Response::new_ok(id, result);
+            }
+            Err(ExtractError::MethodMismatch(r)) => r,
+            Err(ExtractError::JsonError { .. }) => {
+                return Response::new_err(
+                    lsp_server::RequestId::from(0),
+                    lsp_server::ErrorCode::InvalidParams as i32,
+                    "invalid documentSymbol params".to_string(),
+                );
+            }
+        };
+
+        let req = match cast_request::<WorkspaceSymbolRequest>(req) {
+            Ok((id, params)) => {
+                let result = self.on_workspace_symbol(&params.query);
+                return Response::new_ok(id, result);
+            }
+            Err(ExtractError::MethodMismatch(r)) => r,
+            Err(ExtractError::JsonError { .. }) => {
+                return Response::new_err(
+                    lsp_server::RequestId::from(0),
+                    lsp_server::ErrorCode::InvalidParams as i32,
+                    "invalid workspace/symbol params".to_string(),
+                );
+            }
+        };
+
         Response::new_err(
             req.id,
             lsp_server::ErrorCode::MethodNotFound as i32,
@@ -431,6 +465,48 @@ impl LspServer {
         Some(CompletionResponse::Array(items))
     }
 
+    fn on_document_symbol(&mut self, uri: &Uri) -> Option<DocumentSymbolResponse> {
+        let path = uri_to_path(uri)?;
+        let source = self.workspace.read_file_content(&path).ok()?;
+        let map = LineMap::new(&source);
+        let syms = self.workspace.document_symbols(&path);
+        let converted: Vec<DocumentSymbol> = syms
+            .into_iter()
+            .map(|s| convert_document_symbol(s, &map))
+            .collect();
+        Some(DocumentSymbolResponse::Nested(converted))
+    }
+
+    #[allow(deprecated)]
+    fn on_workspace_symbol(&mut self, query: &str) -> Option<WorkspaceSymbolResponse> {
+        let entries = self.workspace.workspace_symbols(query);
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let Some(uri) = self
+                .open_docs
+                .get(&entry.path)
+                .map(|(u, _)| u.clone())
+                .or_else(|| path_to_uri(&entry.path))
+            else {
+                continue;
+            };
+            let src = self
+                .workspace
+                .read_file_content(&entry.path)
+                .unwrap_or_default();
+            let map = LineMap::new(&src);
+            out.push(SymbolInformation {
+                name: entry.name,
+                kind: outline_to_symbol_kind(entry.kind),
+                tags: None,
+                deprecated: None,
+                location: Location::new(uri, map.span_to_range(entry.span)),
+                container_name: entry.container_name,
+            });
+        }
+        Some(WorkspaceSymbolResponse::Flat(out))
+    }
+
     fn publish_diagnostics_for(
         &mut self,
         connection: &Connection,
@@ -457,6 +533,43 @@ impl LspServer {
             }
         }
         raw_path.to_path_buf()
+    }
+}
+
+#[allow(deprecated)]
+fn convert_document_symbol(sym: DocumentSymbolInfo, map: &LineMap<'_>) -> DocumentSymbol {
+    let children = if sym.children.is_empty() {
+        None
+    } else {
+        Some(
+            sym.children
+                .into_iter()
+                .map(|c| convert_document_symbol(c, map))
+                .collect(),
+        )
+    };
+    DocumentSymbol {
+        name: sym.name,
+        detail: sym.detail,
+        kind: outline_to_symbol_kind(sym.kind),
+        tags: None,
+        deprecated: None,
+        range: map.span_to_range(sym.span),
+        selection_range: map.span_to_range(sym.selection_span),
+        children,
+    }
+}
+
+fn outline_to_symbol_kind(kind: OutlineKind) -> SymbolKind {
+    match kind {
+        OutlineKind::Function => SymbolKind::FUNCTION,
+        OutlineKind::Class => SymbolKind::CLASS,
+        OutlineKind::Method => SymbolKind::METHOD,
+        OutlineKind::Property => SymbolKind::PROPERTY,
+        OutlineKind::Variable => SymbolKind::VARIABLE,
+        OutlineKind::Constant => SymbolKind::CONSTANT,
+        OutlineKind::Interface => SymbolKind::INTERFACE,
+        OutlineKind::Namespace => SymbolKind::NAMESPACE,
     }
 }
 

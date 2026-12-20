@@ -11,8 +11,9 @@ use std::path::{Component, Path, PathBuf};
 
 use jscheck_infer::html::{ScriptEntry, ScriptKind, extract_html_scripts, is_html_filename};
 use jscheck_infer::{
-    AnalysisResult, AnalyzeOptions, ModuleSummary, analyze_dts_with_imports,
-    analyze_html_with_ambient, analyze_module_with_ambient, extract_js_specifiers, is_dts_filename,
+    AnalysisResult, AnalyzeOptions, DocumentSymbolInfo, ModuleSummary, OutlineKind,
+    analyze_dts_with_imports, analyze_html_with_ambient, analyze_module_with_ambient,
+    extract_document_symbols, extract_js_specifiers, is_dts_filename,
 };
 use jscheck_types::{MemberKind, Span, TypeMember};
 use oxc_resolver::{ResolveOptions, Resolver};
@@ -32,6 +33,16 @@ pub enum CompletionKind {
     Method,
     Property,
     Variable,
+}
+
+/// Flat workspace symbol search result for `workspace/symbol`.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct WorkspaceSymbolEntry {
+    pub name: String,
+    pub kind: OutlineKind,
+    pub path: PathBuf,
+    pub span: Span,
+    pub container_name: Option<String>,
 }
 
 /// Rich hover response combining the simplified inferred type, source span, and optional
@@ -209,6 +220,74 @@ impl Workspace {
             return Ok(content.clone());
         }
         fs::read_to_string(&norm)
+    }
+
+    /// Extract hierarchical outline symbols for `path` (JS, `.d.ts`, or HTML `<script>`).
+    pub fn document_symbols(&mut self, path: impl AsRef<Path>) -> Vec<DocumentSymbolInfo> {
+        let norm = normalize_path(path.as_ref(), Some(&self.root));
+        let Ok(source) = self.read_file_content(&norm) else {
+            return Vec::new();
+        };
+        let filename = norm
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file.js")
+            .to_string();
+        let bindings = if is_dts_filename(&filename) {
+            Vec::new()
+        } else {
+            self.analyze_file_ref(&norm)
+                .map(|r| r.bindings.clone())
+                .unwrap_or_default()
+        };
+        extract_document_symbols(&source, &filename, &bindings)
+    }
+
+    /// Search for symbols across all discovered project files and open overlays matching `query`.
+    pub fn workspace_symbols(&self, query: &str) -> Vec<WorkspaceSymbolEntry> {
+        let query_lower = query.to_ascii_lowercase();
+        let files = self.discover_project_files(500);
+        let mut results = Vec::new();
+
+        for path in files {
+            let Ok(source) = self.read_file_content(&path) else {
+                continue;
+            };
+            let filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file.js");
+            let syms = extract_document_symbols(&source, filename, &[]);
+            collect_matching_workspace_symbols(&syms, None, &path, &query_lower, &mut results);
+            if results.len() >= 200 {
+                break;
+            }
+        }
+
+        results.sort_by(|a, b| {
+            let a_exact = a.name.to_ascii_lowercase() == query_lower;
+            let b_exact = b.name.to_ascii_lowercase() == query_lower;
+            b_exact
+                .cmp(&a_exact)
+                .then_with(|| a.name.len().cmp(&b.name.len()))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        results.truncate(200);
+        results
+    }
+
+    /// Discover JS, HTML, and `.d.ts` files in the workspace (overlays + disk), deterministically
+    /// ordered and skipping build/dependency directories.
+    pub fn discover_project_files(&self, limit: usize) -> Vec<PathBuf> {
+        let mut set = BTreeSet::new();
+        for p in self.overlays.keys() {
+            set.insert(p.clone());
+        }
+        if self.root.is_dir() {
+            collect_workspace_files_bounded(&self.root, &mut set, limit);
+        }
+        set.into_iter().take(limit).collect()
     }
 
     /// Look up the simplified inferred hover type and span at UTF-8 byte `offset` in `path`.
@@ -1215,6 +1294,92 @@ impl Workspace {
 
 fn is_js_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+fn collect_matching_workspace_symbols(
+    syms: &[DocumentSymbolInfo],
+    container: Option<&str>,
+    path: &Path,
+    query_lower: &str,
+    out: &mut Vec<WorkspaceSymbolEntry>,
+) {
+    for sym in syms {
+        if matches_symbol_query(&sym.name, query_lower) {
+            out.push(WorkspaceSymbolEntry {
+                name: sym.name.clone(),
+                kind: sym.kind,
+                path: path.to_path_buf(),
+                span: sym.selection_span,
+                container_name: container.map(str::to_string),
+            });
+        }
+        if !sym.children.is_empty() {
+            collect_matching_workspace_symbols(
+                &sym.children,
+                Some(&sym.name),
+                path,
+                query_lower,
+                out,
+            );
+        }
+    }
+}
+
+fn matches_symbol_query(name: &str, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    let name_lower = name.to_ascii_lowercase();
+    if name_lower.contains(query_lower) {
+        return true;
+    }
+    // Simple fuzzy subsequence match (like gopls/fzf).
+    let mut q_chars = query_lower.chars();
+    let mut current = q_chars.next();
+    for ch in name_lower.chars() {
+        if let Some(target) = current
+            && ch == target
+        {
+            current = q_chars.next();
+            if current.is_none() {
+                return true;
+            }
+        }
+    }
+    current.is_none()
+}
+
+fn collect_workspace_files_bounded(dir: &Path, out: &mut BTreeSet<PathBuf>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    paths.sort();
+    for p in paths {
+        if out.len() >= limit {
+            return;
+        }
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if matches!(
+            name,
+            ".git" | "node_modules" | "target" | "dist" | "build" | ".next" | ".cache"
+        ) {
+            continue;
+        }
+        if p.is_dir() {
+            collect_workspace_files_bounded(&p, out, limit);
+        } else if is_dts_filename(name)
+            || matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("js" | "mjs" | "cjs" | "html" | "htm")
+            )
+        {
+            out.insert(normalize_path(&p, None));
+        }
+    }
 }
 
 fn is_js_ident_continue(b: u8) -> bool {
