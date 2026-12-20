@@ -159,6 +159,16 @@ const MAX_SOLVER_ARENA_NODES: usize = 65_536;
 /// Maximum number of fresh type variables allocated in a single polymorphic `instantiate` call.
 const MAX_INSTANTIATE_VARS: usize = 256;
 
+/// Maximum total `constrain` calls per file solver before widening cleanly (prevents hangs on
+/// pathological deeply-cyclic JS graphs).
+const MAX_CONSTRAIN_CALLS: usize = 50_000;
+
+/// Maximum deferred constraints registered per file solver.
+const MAX_DEFERRED_CONSTRAINTS: usize = 2_048;
+
+/// Maximum deferred constraint evaluations per file solver (prevents `wake_watchers` cascades).
+const MAX_DEFERRED_FIRES: usize = 4_096;
+
 /// Simple-sub constraint solver operating over a [`TypeArena`].
 #[derive(Clone, Debug, Default)]
 pub struct Solver {
@@ -171,6 +181,12 @@ pub struct Solver {
     deferred: Vec<DeferredConstraint>,
     /// Index from `VarId` to indices in `self.deferred` watching that variable.
     var_watchers: HashMap<VarId, Vec<usize>>,
+    /// Deferred constraint indices currently being fired (re-entrancy cycle guard).
+    firing_deferred: HashSet<usize>,
+    /// Total `constrain` invocations performed in this solver.
+    constrain_calls: usize,
+    /// Total deferred evaluations performed in this solver.
+    deferred_fires: usize,
     /// Current recursive call depth inside `constrain` (stack-overflow guard).
     constrain_depth: u32,
 }
@@ -475,6 +491,9 @@ impl Solver {
     /// Register a deferred JavaScript `+` constraint `lhs + rhs -> out` and immediately
     /// evaluate it for any concrete lower bounds already present.
     pub fn add_deferred_add(&mut self, lhs: TypeId, rhs: TypeId, out: TypeId, span: Span) {
+        if self.deferred.len() >= MAX_DEFERRED_CONSTRAINTS {
+            return;
+        }
         let constraint = DeferredConstraint::Add {
             lhs,
             rhs,
@@ -485,11 +504,14 @@ impl Solver {
         self.deferred.push(constraint.clone());
         self.watch_vars_in(lhs, idx);
         self.watch_vars_in(rhs, idx);
-        self.fire_deferred(&constraint);
+        self.fire_deferred_indexed(idx, &constraint);
     }
 
     /// Register a deferred computed property read `base[key] -> out`.
     pub fn add_deferred_get_prop(&mut self, base: TypeId, key: TypeId, out: TypeId, span: Span) {
+        if self.deferred.len() >= MAX_DEFERRED_CONSTRAINTS {
+            return;
+        }
         let constraint = DeferredConstraint::GetProp {
             base,
             key,
@@ -500,7 +522,7 @@ impl Solver {
         self.deferred.push(constraint.clone());
         self.watch_vars_in(base, idx);
         self.watch_vars_in(key, idx);
-        self.fire_deferred(&constraint);
+        self.fire_deferred_indexed(idx, &constraint);
     }
 
     /// Register a correlated union dispatch `table[source.key_prop](source.val_prop) -> out`.
@@ -513,6 +535,9 @@ impl Solver {
         out: TypeId,
         span: Span,
     ) {
+        if self.deferred.len() >= MAX_DEFERRED_CONSTRAINTS {
+            return;
+        }
         let constraint = DeferredConstraint::CorrelatedCall {
             table,
             source,
@@ -525,7 +550,7 @@ impl Solver {
         self.deferred.push(constraint.clone());
         self.watch_vars_in(table, idx);
         self.watch_vars_in(source, idx);
-        self.fire_deferred(&constraint);
+        self.fire_deferred_indexed(idx, &constraint);
     }
 
     /// Register a weak-update property write `base.prop = value`.
@@ -536,6 +561,9 @@ impl Solver {
         value: TypeId,
         span: Span,
     ) {
+        if self.deferred.len() >= MAX_DEFERRED_CONSTRAINTS {
+            return;
+        }
         let constraint = DeferredConstraint::WriteProp {
             base,
             prop,
@@ -545,16 +573,19 @@ impl Solver {
         let idx = self.deferred.len();
         self.deferred.push(constraint.clone());
         self.watch_vars_in(base, idx);
-        self.fire_deferred(&constraint);
+        self.fire_deferred_indexed(idx, &constraint);
     }
 
     /// Register a mutable array push `array.push(elem)`.
     pub fn add_deferred_array_push(&mut self, array: TypeId, elem: TypeId, span: Span) {
+        if self.deferred.len() >= MAX_DEFERRED_CONSTRAINTS {
+            return;
+        }
         let constraint = DeferredConstraint::ArrayPush { array, elem, span };
         let idx = self.deferred.len();
         self.deferred.push(constraint.clone());
         self.watch_vars_in(array, idx);
-        self.fire_deferred(&constraint);
+        self.fire_deferred_indexed(idx, &constraint);
     }
 
     /// Register a polymorphic guard filter forwarding only `guard`-compatible leaves of `src` into `out`.
@@ -565,6 +596,9 @@ impl Solver {
         out: TypeId,
         span: Span,
     ) {
+        if self.deferred.len() >= MAX_DEFERRED_CONSTRAINTS {
+            return;
+        }
         let constraint = DeferredConstraint::GuardFilter {
             src,
             guard,
@@ -574,19 +608,18 @@ impl Solver {
         let idx = self.deferred.len();
         self.deferred.push(constraint.clone());
         self.watch_vars_in(src, idx);
-        self.fire_deferred(&constraint);
+        self.fire_deferred_indexed(idx, &constraint);
     }
 
     fn watch_vars_in(&mut self, ty: TypeId, deferred_idx: usize) {
-        let mut visited = Vec::new();
+        let mut visited = HashSet::new();
         self.watch_vars_rec(ty, deferred_idx, &mut visited);
     }
 
-    fn watch_vars_rec(&mut self, ty: TypeId, deferred_idx: usize, visited: &mut Vec<TypeId>) {
-        if visited.contains(&ty) {
+    fn watch_vars_rec(&mut self, ty: TypeId, deferred_idx: usize, visited: &mut HashSet<TypeId>) {
+        if !visited.insert(ty) {
             return;
         }
-        visited.push(ty);
         match self.arena.get(ty).clone() {
             TypeData::Var(v) => {
                 let entry = self.var_watchers.entry(v).or_default();
@@ -608,10 +641,22 @@ impl Solver {
     }
 
     fn wake_watchers(&mut self, v: VarId) {
+        if self.deferred_fires >= MAX_DEFERRED_FIRES || self.constrain_calls >= MAX_CONSTRAIN_CALLS
+        {
+            return;
+        }
         let Some(indices) = self.var_watchers.get(&v).cloned() else {
             return;
         };
         for idx in indices {
+            if self.deferred_fires >= MAX_DEFERRED_FIRES
+                || self.constrain_calls >= MAX_CONSTRAIN_CALLS
+            {
+                break;
+            }
+            if self.firing_deferred.contains(&idx) {
+                continue;
+            }
             if let Some(c) = self.deferred.get(idx).cloned() {
                 // Propagate watcher registration to any newly arrived lower-bound vars.
                 match &c {
@@ -637,9 +682,22 @@ impl Solver {
                         self.watch_vars_in(*src, idx);
                     }
                 }
-                self.fire_deferred(&c);
+                self.fire_deferred_indexed(idx, &c);
             }
         }
+    }
+
+    fn fire_deferred_indexed(&mut self, idx: usize, constraint: &DeferredConstraint) {
+        if self.deferred_fires >= MAX_DEFERRED_FIRES || self.constrain_calls >= MAX_CONSTRAIN_CALLS
+        {
+            return;
+        }
+        if !self.firing_deferred.insert(idx) {
+            return;
+        }
+        self.deferred_fires += 1;
+        self.fire_deferred(constraint);
+        self.firing_deferred.remove(&idx);
     }
 
     fn fire_deferred(&mut self, constraint: &DeferredConstraint) {
@@ -652,7 +710,7 @@ impl Solver {
             } => {
                 let mut lhs_prims = Vec::new();
                 let mut rhs_prims = Vec::new();
-                let mut visited = Vec::new();
+                let mut visited = HashSet::new();
                 self.collect_concrete_leaves(lhs, &mut lhs_prims, &mut visited);
                 visited.clear();
                 self.collect_concrete_leaves(rhs, &mut rhs_prims, &mut visited);
@@ -696,7 +754,7 @@ impl Solver {
                 span,
             } => {
                 let mut key_leaves = Vec::new();
-                let mut visited = Vec::new();
+                let mut visited = HashSet::new();
                 self.collect_concrete_leaves(key, &mut key_leaves, &mut visited);
 
                 let mut saw_dynamic_string_key = false;
@@ -714,7 +772,7 @@ impl Solver {
                         TypeData::Prim(crate::Prim::Number) => {
                             // Numeric dynamic index on an array (`arr[i]`).
                             let mut base_leaves = Vec::new();
-                            let mut b_visited = Vec::new();
+                            let mut b_visited = HashSet::new();
                             self.collect_concrete_leaves(base, &mut base_leaves, &mut b_visited);
                             for b in base_leaves {
                                 if let TypeData::Array(elem) = *self.arena.get(b) {
@@ -728,7 +786,7 @@ impl Solver {
 
                 if saw_dynamic_string_key {
                     let mut base_leaves = Vec::new();
-                    let mut b_visited = Vec::new();
+                    let mut b_visited = HashSet::new();
                     self.collect_concrete_leaves(base, &mut base_leaves, &mut b_visited);
                     if base_leaves.is_empty() {
                         let dyn_ty = self.arena.dynamic();
@@ -764,7 +822,7 @@ impl Solver {
                 span,
             } => {
                 let mut source_variants = Vec::new();
-                let mut visited = Vec::new();
+                let mut visited = HashSet::new();
                 self.collect_concrete_leaves(source, &mut source_variants, &mut visited);
                 for variant in source_variants {
                     let TypeData::Object { fields, .. } = self.arena.get(variant).clone() else {
@@ -779,7 +837,7 @@ impl Solver {
                         .unwrap_or_else(|| self.arena.undefined());
 
                     let mut key_leaves = Vec::new();
-                    let mut k_visited = Vec::new();
+                    let mut k_visited = HashSet::new();
                     self.collect_concrete_leaves(key_ty, &mut key_leaves, &mut k_visited);
                     for k in key_leaves {
                         if let TypeData::LiteralStr(prop_name) = self.arena.get(k).clone() {
@@ -799,7 +857,7 @@ impl Solver {
                 span,
             } => {
                 let mut targets = Vec::new();
-                let mut visited = Vec::new();
+                let mut visited = HashSet::new();
                 self.collect_concrete_leaves(base, &mut targets, &mut visited);
                 for target in targets {
                     if let TypeData::Object { fields, .. } = self.arena.get(target).clone()
@@ -811,7 +869,7 @@ impl Solver {
             }
             DeferredConstraint::ArrayPush { array, elem, span } => {
                 let mut targets = Vec::new();
-                let mut visited = Vec::new();
+                let mut visited = HashSet::new();
                 self.collect_concrete_leaves(array, &mut targets, &mut visited);
                 for target in targets {
                     if let TypeData::Array(elem_cell) = *self.arena.get(target) {
@@ -826,7 +884,7 @@ impl Solver {
                 span,
             } => {
                 let mut leaves = Vec::new();
-                let mut visited = Vec::new();
+                let mut visited = HashSet::new();
                 self.collect_concrete_leaves_with_origins(src, &mut leaves, &mut visited);
                 for (leaf, origin) in leaves {
                     if self.leaf_passes_guard(leaf, guard) {
@@ -841,12 +899,11 @@ impl Solver {
         &self,
         ty: TypeId,
         out: &mut Vec<(TypeId, Option<Span>)>,
-        visited: &mut Vec<TypeId>,
+        visited: &mut HashSet<TypeId>,
     ) {
-        if visited.contains(&ty) {
+        if out.len() >= 64 || !visited.insert(ty) {
             return;
         }
-        visited.push(ty);
         match self.arena.get(ty) {
             TypeData::Var(v) => {
                 let state = self.arena.var(*v);
@@ -945,12 +1002,11 @@ impl Solver {
         &self,
         ty: TypeId,
         out: &mut Vec<TypeId>,
-        visited: &mut Vec<TypeId>,
+        visited: &mut HashSet<TypeId>,
     ) {
-        if visited.contains(&ty) {
+        if out.len() >= 64 || !visited.insert(ty) {
             return;
         }
-        visited.push(ty);
         match self.arena.get(ty) {
             TypeData::Var(v) => {
                 for &lb in &self.arena.var(*v).lower_bounds {
@@ -1012,12 +1068,15 @@ impl Solver {
         span: Span,
         origin_span: Option<Span>,
     ) {
-        if self.constrain_depth >= MAX_CONSTRAIN_DEPTH {
+        if self.constrain_depth >= MAX_CONSTRAIN_DEPTH
+            || self.constrain_calls >= MAX_CONSTRAIN_CALLS
+        {
             return;
         }
         if lhs == rhs || !self.cache.insert((lhs, rhs)) {
             return;
         }
+        self.constrain_calls += 1;
         self.constrain_depth += 1;
         self.constrain_inner(lhs, rhs, span, origin_span);
         self.constrain_depth -= 1;
@@ -1365,11 +1424,21 @@ impl Solver {
     /// Cycle-safe via `copies: HashMap<VarId, TypeId>`.
     pub fn instantiate(&mut self, scheme: TypeScheme, at_level: u32) -> TypeId {
         let mut copies = HashMap::new();
-        let instantiated = self.instantiate_rec(scheme.body, scheme.level, at_level, &mut copies);
+        let mut ty_cache = HashMap::new();
+        let instantiated = self.instantiate_rec(
+            scheme.body,
+            scheme.level,
+            at_level,
+            &mut copies,
+            &mut ty_cache,
+        );
 
         // Clone any deferred constraints transitively attached to variables instantiated in this scheme.
         let mut cloned_deferred = HashSet::new();
         loop {
+            if self.deferred.len() >= MAX_DEFERRED_CONSTRAINTS {
+                break;
+            }
             let mut next_indices = Vec::new();
             for orig_var in copies.keys() {
                 if let Some(idxs) = self.var_watchers.get(orig_var) {
@@ -1385,6 +1454,9 @@ impl Solver {
             }
             next_indices.sort_unstable();
             for idx in next_indices {
+                if self.deferred.len() >= MAX_DEFERRED_CONSTRAINTS {
+                    break;
+                }
                 cloned_deferred.insert(idx);
                 if let Some(c) = self.deferred.get(idx).cloned() {
                     match c {
@@ -1394,12 +1466,27 @@ impl Solver {
                             out,
                             span,
                         } => {
-                            let new_lhs =
-                                self.instantiate_rec(lhs, scheme.level, at_level, &mut copies);
-                            let new_rhs =
-                                self.instantiate_rec(rhs, scheme.level, at_level, &mut copies);
-                            let new_out =
-                                self.instantiate_rec(out, scheme.level, at_level, &mut copies);
+                            let new_lhs = self.instantiate_rec(
+                                lhs,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            let new_rhs = self.instantiate_rec(
+                                rhs,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            let new_out = self.instantiate_rec(
+                                out,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
                             self.add_deferred_add(new_lhs, new_rhs, new_out, span);
                         }
                         DeferredConstraint::GetProp {
@@ -1408,12 +1495,27 @@ impl Solver {
                             out,
                             span,
                         } => {
-                            let new_base =
-                                self.instantiate_rec(base, scheme.level, at_level, &mut copies);
-                            let new_key =
-                                self.instantiate_rec(key, scheme.level, at_level, &mut copies);
-                            let new_out =
-                                self.instantiate_rec(out, scheme.level, at_level, &mut copies);
+                            let new_base = self.instantiate_rec(
+                                base,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            let new_key = self.instantiate_rec(
+                                key,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            let new_out = self.instantiate_rec(
+                                out,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
                             self.add_deferred_get_prop(new_base, new_key, new_out, span);
                         }
                         DeferredConstraint::CorrelatedCall {
@@ -1424,12 +1526,27 @@ impl Solver {
                             out,
                             span,
                         } => {
-                            let new_table =
-                                self.instantiate_rec(table, scheme.level, at_level, &mut copies);
-                            let new_source =
-                                self.instantiate_rec(source, scheme.level, at_level, &mut copies);
-                            let new_out =
-                                self.instantiate_rec(out, scheme.level, at_level, &mut copies);
+                            let new_table = self.instantiate_rec(
+                                table,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            let new_source = self.instantiate_rec(
+                                source,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            let new_out = self.instantiate_rec(
+                                out,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
                             self.add_deferred_correlated_call(
                                 new_table, new_source, key_prop, val_prop, new_out, span,
                             );
@@ -1440,17 +1557,37 @@ impl Solver {
                             value,
                             span,
                         } => {
-                            let new_base =
-                                self.instantiate_rec(base, scheme.level, at_level, &mut copies);
-                            let new_val =
-                                self.instantiate_rec(value, scheme.level, at_level, &mut copies);
+                            let new_base = self.instantiate_rec(
+                                base,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            let new_val = self.instantiate_rec(
+                                value,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
                             self.add_deferred_write_prop(new_base, prop, new_val, span);
                         }
                         DeferredConstraint::ArrayPush { array, elem, span } => {
-                            let new_arr =
-                                self.instantiate_rec(array, scheme.level, at_level, &mut copies);
-                            let new_elem =
-                                self.instantiate_rec(elem, scheme.level, at_level, &mut copies);
+                            let new_arr = self.instantiate_rec(
+                                array,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            let new_elem = self.instantiate_rec(
+                                elem,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
                             self.add_deferred_array_push(new_arr, new_elem, span);
                         }
                         DeferredConstraint::GuardFilter {
@@ -1459,10 +1596,20 @@ impl Solver {
                             out,
                             span,
                         } => {
-                            let new_src =
-                                self.instantiate_rec(src, scheme.level, at_level, &mut copies);
-                            let new_out =
-                                self.instantiate_rec(out, scheme.level, at_level, &mut copies);
+                            let new_src = self.instantiate_rec(
+                                src,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            let new_out = self.instantiate_rec(
+                                out,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
                             self.add_deferred_guard_filter(new_src, guard, new_out, span);
                         }
                     }
@@ -1479,45 +1626,54 @@ impl Solver {
         scheme_level: u32,
         at_level: u32,
         copies: &mut HashMap<VarId, TypeId>,
+        ty_cache: &mut HashMap<TypeId, TypeId>,
     ) -> TypeId {
-        match self.arena.get(ty).clone() {
+        if let Some(&cached) = ty_cache.get(&ty) {
+            return cached;
+        }
+        let result = match self.arena.get(ty).clone() {
             TypeData::Var(v) => {
                 if self.arena.var(v).level <= scheme_level {
-                    return ty;
-                }
-                if let Some(&existing) = copies.get(&v) {
-                    return existing;
-                }
-                if copies.len() >= MAX_INSTANTIATE_VARS
+                    ty
+                } else if let Some(&existing) = copies.get(&v) {
+                    existing
+                } else if copies.len() >= MAX_INSTANTIATE_VARS
                     || self.arena.len() >= MAX_SOLVER_ARENA_NODES
                 {
-                    return ty;
+                    ty
+                } else {
+                    let origin = self.arena.var(v).origin;
+                    let (new_var, new_ty) = self.arena.fresh_var(at_level, origin);
+                    copies.insert(v, new_ty);
+                    ty_cache.insert(ty, new_ty);
+
+                    let lowers = self.arena.var(v).lower_bounds.clone();
+                    let lower_origins = self.arena.var(v).lower_origins.clone();
+                    let uppers = self.arena.var(v).upper_bounds.clone();
+
+                    let new_lowers: Vec<TypeId> = lowers
+                        .into_iter()
+                        .map(|lb| {
+                            self.instantiate_rec(lb, scheme_level, at_level, copies, ty_cache)
+                        })
+                        .collect();
+                    let new_uppers: Vec<TypeId> = uppers
+                        .into_iter()
+                        .map(|ub| {
+                            self.instantiate_rec(ub, scheme_level, at_level, copies, ty_cache)
+                        })
+                        .collect();
+
+                    let state = self.arena.var_mut(new_var);
+                    state.lower_bounds = new_lowers;
+                    state.lower_origins = lower_origins;
+                    state.upper_bounds = new_uppers;
+                    return new_ty;
                 }
-                let origin = self.arena.var(v).origin;
-                let (new_var, new_ty) = self.arena.fresh_var(at_level, origin);
-                copies.insert(v, new_ty);
-
-                let lowers = self.arena.var(v).lower_bounds.clone();
-                let lower_origins = self.arena.var(v).lower_origins.clone();
-                let uppers = self.arena.var(v).upper_bounds.clone();
-
-                let new_lowers: Vec<TypeId> = lowers
-                    .into_iter()
-                    .map(|lb| self.instantiate_rec(lb, scheme_level, at_level, copies))
-                    .collect();
-                let new_uppers: Vec<TypeId> = uppers
-                    .into_iter()
-                    .map(|ub| self.instantiate_rec(ub, scheme_level, at_level, copies))
-                    .collect();
-
-                let state = self.arena.var_mut(new_var);
-                state.lower_bounds = new_lowers;
-                state.lower_origins = lower_origins;
-                state.upper_bounds = new_uppers;
-                new_ty
             }
             TypeData::Promise(inner) => {
-                let new_inner = self.instantiate_rec(inner, scheme_level, at_level, copies);
+                let new_inner =
+                    self.instantiate_rec(inner, scheme_level, at_level, copies, ty_cache);
                 if new_inner == inner {
                     ty
                 } else {
@@ -1525,7 +1681,7 @@ impl Solver {
                 }
             }
             TypeData::Array(elem) => {
-                let new_elem = self.instantiate_rec(elem, scheme_level, at_level, copies);
+                let new_elem = self.instantiate_rec(elem, scheme_level, at_level, copies, ty_cache);
                 if new_elem == elem {
                     ty
                 } else {
@@ -1540,7 +1696,7 @@ impl Solver {
                 let mut changed = false;
                 let mut new_fields = BTreeMap::new();
                 for (k, v) in fields {
-                    let nv = self.instantiate_rec(v, scheme_level, at_level, copies);
+                    let nv = self.instantiate_rec(v, scheme_level, at_level, copies, ty_cache);
                     if nv != v {
                         changed = true;
                     }
@@ -1564,7 +1720,7 @@ impl Solver {
             } => {
                 let mut changed = false;
                 let new_this = this_ty.map(|t| {
-                    let nt = self.instantiate_rec(t, scheme_level, at_level, copies);
+                    let nt = self.instantiate_rec(t, scheme_level, at_level, copies, ty_cache);
                     if nt != t {
                         changed = true;
                     }
@@ -1573,7 +1729,7 @@ impl Solver {
                 let new_params: Vec<TypeId> = params
                     .into_iter()
                     .map(|p| {
-                        let np = self.instantiate_rec(p, scheme_level, at_level, copies);
+                        let np = self.instantiate_rec(p, scheme_level, at_level, copies, ty_cache);
                         if np != p {
                             changed = true;
                         }
@@ -1581,13 +1737,13 @@ impl Solver {
                     })
                     .collect();
                 let new_rest = rest.map(|r| {
-                    let nr = self.instantiate_rec(r, scheme_level, at_level, copies);
+                    let nr = self.instantiate_rec(r, scheme_level, at_level, copies, ty_cache);
                     if nr != r {
                         changed = true;
                     }
                     nr
                 });
-                let new_ret = self.instantiate_rec(ret, scheme_level, at_level, copies);
+                let new_ret = self.instantiate_rec(ret, scheme_level, at_level, copies, ty_cache);
                 if changed || new_ret != ret {
                     self.arena
                         .func_full(new_this, new_params, new_rest, new_ret)
@@ -1600,7 +1756,7 @@ impl Solver {
                 let new_ms: Vec<TypeId> = ms
                     .into_iter()
                     .map(|m| {
-                        let nm = self.instantiate_rec(m, scheme_level, at_level, copies);
+                        let nm = self.instantiate_rec(m, scheme_level, at_level, copies, ty_cache);
                         if nm != m {
                             changed = true;
                         }
@@ -1618,7 +1774,7 @@ impl Solver {
                 let new_ms: Vec<TypeId> = ms
                     .into_iter()
                     .map(|m| {
-                        let nm = self.instantiate_rec(m, scheme_level, at_level, copies);
+                        let nm = self.instantiate_rec(m, scheme_level, at_level, copies, ty_cache);
                         if nm != m {
                             changed = true;
                         }
@@ -1637,81 +1793,106 @@ impl Solver {
             | TypeData::Dynamic
             | TypeData::Never
             | TypeData::Error => ty,
-        }
+        };
+        ty_cache.insert(ty, result);
+        result
     }
 
     /// Extrude a type to `target_level` following Simple-sub (Parreaux, ICFP 2020, §3.3),
     /// ensuring inner-level polymorphic variables never escape into outer-level bounds.
+    ///
+    /// Memoizes `(TypeId, Polarity)` so shared DAG nodes are visited at most once (O(V+E)).
     fn extrude(
         &mut self,
         ty: TypeId,
         pol: Polarity,
         target_level: u32,
-        cache: &mut HashMap<(VarId, Polarity), TypeId>,
+        cache: &mut HashMap<(TypeId, Polarity), TypeId>,
     ) -> TypeId {
-        if self.arena.type_level(ty) <= target_level {
+        if let Some(&existing) = cache.get(&(ty, pol)) {
+            return existing;
+        }
+        if self.arena.len() >= MAX_SOLVER_ARENA_NODES {
             return ty;
         }
 
-        match self.arena.get(ty).clone() {
+        let result = match self.arena.get(ty).clone() {
             TypeData::Var(v) => {
-                if let Some(&existing) = cache.get(&(v, pol)) {
-                    return existing;
-                }
-                let origin = self.arena.var(v).origin;
-                let (new_var, new_ty) = self.arena.fresh_var(target_level, origin);
-                cache.insert((v, pol), new_ty);
+                if self.arena.var(v).level <= target_level {
+                    ty
+                } else {
+                    let origin = self.arena.var(v).origin;
+                    let (new_var, new_ty) = self.arena.fresh_var(target_level, origin);
+                    cache.insert((ty, pol), new_ty);
 
-                match pol {
-                    Polarity::Positive => {
-                        self.arena.var_mut(v).upper_bounds.push(new_ty);
-                        let lowers = self.arena.var(v).lower_bounds.clone();
-                        let lower_origins = self.arena.var(v).lower_origins.clone();
-                        let extruded_lowers: Vec<TypeId> = lowers
-                            .into_iter()
-                            .map(|lb| self.extrude(lb, pol, target_level, cache))
-                            .collect();
-                        let state = self.arena.var_mut(new_var);
-                        state.lower_bounds = extruded_lowers;
-                        state.lower_origins = lower_origins;
+                    match pol {
+                        Polarity::Positive => {
+                            self.arena.var_mut(v).upper_bounds.push(new_ty);
+                            let lowers = self.arena.var(v).lower_bounds.clone();
+                            let lower_origins = self.arena.var(v).lower_origins.clone();
+                            let extruded_lowers: Vec<TypeId> = lowers
+                                .into_iter()
+                                .map(|lb| self.extrude(lb, pol, target_level, cache))
+                                .collect();
+                            let state = self.arena.var_mut(new_var);
+                            state.lower_bounds = extruded_lowers;
+                            state.lower_origins = lower_origins;
+                        }
+                        Polarity::Negative => {
+                            let state = self.arena.var_mut(v);
+                            state.lower_bounds.push(new_ty);
+                            state.lower_origins.push(origin);
+                            let uppers = self.arena.var(v).upper_bounds.clone();
+                            let extruded_uppers: Vec<TypeId> = uppers
+                                .into_iter()
+                                .map(|ub| self.extrude(ub, pol, target_level, cache))
+                                .collect();
+                            self.arena.var_mut(new_var).upper_bounds = extruded_uppers;
+                            self.wake_watchers(v);
+                        }
                     }
-                    Polarity::Negative => {
-                        let state = self.arena.var_mut(v);
-                        state.lower_bounds.push(new_ty);
-                        state.lower_origins.push(origin);
-                        let uppers = self.arena.var(v).upper_bounds.clone();
-                        let extruded_uppers: Vec<TypeId> = uppers
-                            .into_iter()
-                            .map(|ub| self.extrude(ub, pol, target_level, cache))
-                            .collect();
-                        self.arena.var_mut(new_var).upper_bounds = extruded_uppers;
-                        self.wake_watchers(v);
-                    }
+                    return new_ty;
                 }
-                new_ty
             }
             TypeData::Promise(inner) => {
                 let new_inner = self.extrude(inner, pol, target_level, cache);
-                self.arena.promise(new_inner)
+                if new_inner == inner {
+                    ty
+                } else {
+                    self.arena.promise(new_inner)
+                }
             }
             TypeData::Array(elem) => {
                 let new_elem = self.extrude(elem, pol, target_level, cache);
-                self.arena.array(new_elem)
+                if new_elem == elem {
+                    ty
+                } else {
+                    self.arena.array(new_elem)
+                }
             }
             TypeData::Object {
                 fields,
                 open,
                 class_id,
             } => {
-                let new_fields = fields
-                    .into_iter()
-                    .map(|(k, v)| (k, self.extrude(v, pol, target_level, cache)))
-                    .collect();
-                self.arena.alloc(TypeData::Object {
-                    fields: new_fields,
-                    open,
-                    class_id,
-                })
+                let mut changed = false;
+                let mut new_fields = BTreeMap::new();
+                for (k, v) in fields {
+                    let nv = self.extrude(v, pol, target_level, cache);
+                    if nv != v {
+                        changed = true;
+                    }
+                    new_fields.insert(k, nv);
+                }
+                if changed {
+                    self.arena.alloc(TypeData::Object {
+                        fields: new_fields,
+                        open,
+                        class_id,
+                    })
+                } else {
+                    ty
+                }
             }
             TypeData::Func {
                 this_ty,
@@ -1719,29 +1900,74 @@ impl Solver {
                 rest,
                 ret,
             } => {
-                let new_this = this_ty.map(|t| self.extrude(t, pol.flip(), target_level, cache));
-                let new_params = params
+                let mut changed = false;
+                let new_this = this_ty.map(|t| {
+                    let nt = self.extrude(t, pol.flip(), target_level, cache);
+                    if nt != t {
+                        changed = true;
+                    }
+                    nt
+                });
+                let new_params: Vec<TypeId> = params
                     .into_iter()
-                    .map(|p| self.extrude(p, pol.flip(), target_level, cache))
+                    .map(|p| {
+                        let np = self.extrude(p, pol.flip(), target_level, cache);
+                        if np != p {
+                            changed = true;
+                        }
+                        np
+                    })
                     .collect();
-                let new_rest = rest.map(|r| self.extrude(r, pol.flip(), target_level, cache));
+                let new_rest = rest.map(|r| {
+                    let nr = self.extrude(r, pol.flip(), target_level, cache);
+                    if nr != r {
+                        changed = true;
+                    }
+                    nr
+                });
                 let new_ret = self.extrude(ret, pol, target_level, cache);
-                self.arena
-                    .func_full(new_this, new_params, new_rest, new_ret)
+                if changed || new_ret != ret {
+                    self.arena
+                        .func_full(new_this, new_params, new_rest, new_ret)
+                } else {
+                    ty
+                }
             }
             TypeData::Union(ms) => {
-                let new_ms = ms
+                let mut changed = false;
+                let new_ms: Vec<TypeId> = ms
                     .into_iter()
-                    .map(|m| self.extrude(m, pol, target_level, cache))
+                    .map(|m| {
+                        let nm = self.extrude(m, pol, target_level, cache);
+                        if nm != m {
+                            changed = true;
+                        }
+                        nm
+                    })
                     .collect();
-                self.arena.union(new_ms)
+                if changed {
+                    self.arena.union(new_ms)
+                } else {
+                    ty
+                }
             }
             TypeData::Inter(ms) => {
-                let new_ms = ms
+                let mut changed = false;
+                let new_ms: Vec<TypeId> = ms
                     .into_iter()
-                    .map(|m| self.extrude(m, pol, target_level, cache))
+                    .map(|m| {
+                        let nm = self.extrude(m, pol, target_level, cache);
+                        if nm != m {
+                            changed = true;
+                        }
+                        nm
+                    })
                     .collect();
-                self.arena.inter(new_ms)
+                if changed {
+                    self.arena.inter(new_ms)
+                } else {
+                    ty
+                }
             }
             TypeData::Prim(_)
             | TypeData::LiteralStr(_)
@@ -1749,7 +1975,9 @@ impl Solver {
             | TypeData::Dynamic
             | TypeData::Never
             | TypeData::Error => ty,
-        }
+        };
+        cache.insert((ty, pol), result);
+        result
     }
 
     fn builtin_prim_member(&mut self, prim: crate::Prim, name: &str) -> Option<TypeId> {

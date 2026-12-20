@@ -176,6 +176,7 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
         in_progress_functions: HashMap::new(),
         return_stack: Vec::new(),
         this_stack: Vec::new(),
+        loop_depth: 0,
         ctor_this_fields: None,
         super_ctor_scheme: None,
         terminated: false,
@@ -227,6 +228,8 @@ pub(super) struct InferCtx<'a, 'e> {
     pub(super) return_stack: Vec<ReturnFrame>,
     /// Stack of `this` type variables for enclosing non-arrow functions/methods.
     pub(super) this_stack: Vec<TypeId>,
+    /// Current nesting depth of enclosing loops (bounds fixed-point widening to prevent 2^k blowup).
+    pub(super) loop_depth: u32,
     /// Instance fields accumulated by `this.prop = val` and `super(...)` inside a class constructor.
     pub(super) ctor_this_fields: Option<BTreeMap<String, TypeId>>,
     /// Superclass constructor scheme when currently inferring a subclass constructor.

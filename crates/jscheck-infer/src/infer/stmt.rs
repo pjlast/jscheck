@@ -475,6 +475,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         mut run_body: impl FnMut(&mut Self),
     ) {
         let entry_symbols = self.symbols.clone();
+        self.loop_depth += 1;
 
         // Pass 1: run loop body once from entry state.
         self.terminated = false;
@@ -485,9 +486,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         // Widen loop-carried bindings by merging entry and pass-1 end states.
         let widened = self.merge_env_list(vec![entry_symbols.clone(), pass1_symbols], span);
 
-        // Pass 2: if any binding changed, re-run body on widened state so loop-internal
-        // reads observe loop-carried types cleanly.
-        let final_symbols = if widened != entry_symbols {
+        // Pass 2: only re-run body for top-level loops (`loop_depth == 1`) so deeply nested
+        // loops stay linear O(1) instead of O(2^depth) while still converging cleanly.
+        let final_symbols = if self.loop_depth == 1 && widened != entry_symbols {
             self.symbols = widened.clone();
             self.terminated = false;
             self.apply_narrow_facts(body_facts, span);
@@ -498,6 +499,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             widened
         };
 
+        self.loop_depth -= 1;
         self.symbols = final_symbols;
         self.terminated = false;
         self.apply_narrow_facts(exit_facts, span);

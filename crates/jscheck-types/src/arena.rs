@@ -389,17 +389,16 @@ impl TypeArena {
         &mut self.vars[id.0 as usize]
     }
 
-    /// Compute the maximum generalization level referenced by a type node (cycle-safe).
+    /// Compute the maximum generalization level referenced by a type node (cycle-safe, O(V+E)).
     pub fn type_level(&self, id: TypeId) -> u32 {
-        let mut visited = Vec::new();
+        let mut visited = std::collections::HashSet::new();
         self.type_level_rec(id, &mut visited)
     }
 
-    fn type_level_rec(&self, id: TypeId, visited: &mut Vec<TypeId>) -> u32 {
-        if visited.contains(&id) {
+    fn type_level_rec(&self, id: TypeId, visited: &mut std::collections::HashSet<TypeId>) -> u32 {
+        if !visited.insert(id) {
             return 0;
         }
-        visited.push(id);
         match self.get(id) {
             TypeData::Var(v) => self.var(*v).level,
             TypeData::Array(elem) | TypeData::Promise(elem) => self.type_level_rec(*elem, visited),
