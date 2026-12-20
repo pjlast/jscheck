@@ -11,7 +11,9 @@ use std::env;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
-use jscheck_infer::{Diagnostic as CoreDiagnostic, DocumentSymbolInfo, OutlineKind, Severity};
+use jscheck_infer::{
+    Diagnostic as CoreDiagnostic, DocumentSymbolInfo, InlayHintKindInfo, OutlineKind, Severity,
+};
 use jscheck_workspace::{CompletionKind, Workspace};
 use lsp_server::{Connection, ExtractError, Message, Notification, Request, Response};
 use lsp_types::notification::{
@@ -19,17 +21,17 @@ use lsp_types::notification::{
     Notification as LspNotification, PublishDiagnostics,
 };
 use lsp_types::request::{
-    Completion, DocumentSymbolRequest, GotoDefinition, HoverRequest, References,
+    Completion, DocumentSymbolRequest, GotoDefinition, HoverRequest, InlayHintRequest, References,
     Request as LspRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionOptions, CompletionResponse, Diagnostic,
     DiagnosticRelatedInformation, DiagnosticSeverity, DocumentSymbol, DocumentSymbolResponse,
     GotoDefinitionResponse, Hover, HoverContents, HoverProviderCapability, InitializeParams,
-    Location, MarkupContent, MarkupKind, OneOf, PublishDiagnosticsParams, SaveOptions,
-    ServerCapabilities, ServerInfo, SymbolInformation, SymbolKind, TextDocumentSyncCapability,
-    TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions, Uri,
-    WorkspaceSymbolResponse,
+    InlayHint, InlayHintKind, InlayHintLabel, Location, MarkupContent, MarkupKind, OneOf,
+    PublishDiagnosticsParams, SaveOptions, ServerCapabilities, ServerInfo, SymbolInformation,
+    SymbolKind, TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
+    TextDocumentSyncSaveOptions, Uri, WorkspaceSymbolResponse,
 };
 
 use crate::position::{LineMap, apply_content_change, path_to_uri, uri_to_path};
@@ -82,6 +84,7 @@ fn build_server_capabilities() -> ServerCapabilities {
         references_provider: Some(OneOf::Left(true)),
         document_symbol_provider: Some(OneOf::Left(true)),
         workspace_symbol_provider: Some(OneOf::Left(true)),
+        inlay_hint_provider: Some(OneOf::Left(true)),
         completion_provider: Some(CompletionOptions {
             trigger_characters: Some(vec![".".to_string()]),
             ..CompletionOptions::default()
@@ -339,6 +342,21 @@ impl LspServer {
             }
         };
 
+        let req = match cast_request::<InlayHintRequest>(req) {
+            Ok((id, params)) => {
+                let result = self.on_inlay_hint(&params.text_document.uri, params.range);
+                return Response::new_ok(id, result);
+            }
+            Err(ExtractError::MethodMismatch(r)) => r,
+            Err(ExtractError::JsonError { .. }) => {
+                return Response::new_err(
+                    lsp_server::RequestId::from(0),
+                    lsp_server::ErrorCode::InvalidParams as i32,
+                    "invalid inlayHint params".to_string(),
+                );
+            }
+        };
+
         Response::new_err(
             req.id,
             lsp_server::ErrorCode::MethodNotFound as i32,
@@ -505,6 +523,32 @@ impl LspServer {
             });
         }
         Some(WorkspaceSymbolResponse::Flat(out))
+    }
+
+    fn on_inlay_hint(&mut self, uri: &Uri, range: lsp_types::Range) -> Option<Vec<InlayHint>> {
+        let path = uri_to_path(uri)?;
+        let source = self.workspace.read_file_content(&path).ok()?;
+        let map = LineMap::new(&source);
+        let start = map.position_to_offset(range.start);
+        let end = map.position_to_offset(range.end);
+        let hints = self.workspace.inlay_hints(&path, start, end);
+        let out: Vec<InlayHint> = hints
+            .into_iter()
+            .map(|h| InlayHint {
+                position: map.offset_to_position(h.offset),
+                label: InlayHintLabel::String(h.label),
+                kind: Some(match h.kind {
+                    InlayHintKindInfo::Type => InlayHintKind::TYPE,
+                    InlayHintKindInfo::Parameter => InlayHintKind::PARAMETER,
+                }),
+                text_edits: None,
+                tooltip: None,
+                padding_left: Some(false),
+                padding_right: Some(false),
+                data: None,
+            })
+            .collect();
+        Some(out)
     }
 
     fn publish_diagnostics_for(

@@ -43,6 +43,325 @@ pub struct DocumentSymbolInfo {
     pub children: Vec<DocumentSymbolInfo>,
 }
 
+/// Kind of an inline editor inlay hint (`textDocument/inlayHint`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum InlayHintKindInfo {
+    Type,
+    Parameter,
+}
+
+/// A single inferred inline hint positioned at a UTF-8 byte offset in the host document.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct InlayHintInfo {
+    pub offset: u32,
+    pub label: String,
+    pub kind: InlayHintKindInfo,
+}
+
+/// Extract non-noisy inferred type inlay hints within `[range_start, range_end]` for a JS or HTML
+/// document (variable call results, narrowed/evolved arrays, non-trivial parameter requirements,
+/// and non-void function return types).
+pub fn extract_inlay_hints(
+    source: &str,
+    filename: &str,
+    bindings: &[BindingInfo],
+    range_start: u32,
+    range_end: u32,
+) -> Vec<InlayHintInfo> {
+    let type_by_span: HashMap<Span, &str> = bindings
+        .iter()
+        .map(|b| (b.span, b.inferred_type.as_str()))
+        .collect();
+
+    let mut out = Vec::new();
+    if is_html_filename(filename) {
+        let extracted = extract_html_scripts(source);
+        for entry in extracted.entries {
+            if let ScriptEntry::Inline(script) = entry {
+                let st = match script.kind {
+                    ScriptKind::Classic => SourceType::script(),
+                    ScriptKind::Module => SourceType::mjs(),
+                };
+                collect_js_inlay_hints(
+                    script.content,
+                    st,
+                    script.base_offset,
+                    &type_by_span,
+                    range_start,
+                    range_end,
+                    &mut out,
+                );
+            }
+        }
+    } else {
+        let st = source_type_for_filename(filename);
+        collect_js_inlay_hints(
+            source,
+            st,
+            0,
+            &type_by_span,
+            range_start,
+            range_end,
+            &mut out,
+        );
+    }
+
+    out.sort_by_key(|h| (h.offset, h.label.clone()));
+    out.dedup_by(|a, b| a.offset == b.offset && a.label == b.label);
+    out
+}
+
+fn collect_js_inlay_hints(
+    source: &str,
+    source_type: SourceType,
+    base: u32,
+    type_by_span: &HashMap<Span, &str>,
+    range_start: u32,
+    range_end: u32,
+    out: &mut Vec<InlayHintInfo>,
+) {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, source_type).parse();
+    if parsed.fatal_error {
+        return;
+    }
+    collect_stmt_inlay_hints(
+        &parsed.program.body,
+        base,
+        type_by_span,
+        range_start,
+        range_end,
+        out,
+    );
+}
+
+fn is_informative_hint_type(ty: &str) -> bool {
+    let t = ty.trim();
+    if t.is_empty()
+        || matches!(
+            t,
+            "unknown" | "Dynamic" | "error" | "never" | "undefined" | "null"
+        )
+    {
+        return false;
+    }
+    // Skip bare unconstrained generic vars like `'a`, `'b`.
+    if t.starts_with('\'') && t[1..].bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    true
+}
+
+fn truncate_hint(ty: &str) -> String {
+    const MAX_LEN: usize = 56;
+    if ty.chars().count() <= MAX_LEN {
+        ty.to_string()
+    } else {
+        let clipped: String = ty.chars().take(MAX_LEN - 1).collect();
+        format!("{clipped}…")
+    }
+}
+
+fn extract_return_type_from_sig(sig: &str) -> Option<&str> {
+    // Find the top-level `=>` outside parentheses/braces/brackets.
+    let bytes = sig.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'(' | b'{' | b'[' => depth += 1,
+            b')' | b'}' | b']' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 && bytes[i + 1] == b'>' => {
+                return Some(sig[i + 2..].trim());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_obvious_literal_init(expr: &Expression<'_>) -> bool {
+    matches!(
+        expr,
+        Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::TemplateLiteral(_)
+            | Expression::ArrowFunctionExpression(_)
+            | Expression::FunctionExpression(_)
+            | Expression::ClassExpression(_)
+            | Expression::ObjectExpression(_)
+    )
+}
+
+fn collect_stmt_inlay_hints(
+    stmts: &[Statement<'_>],
+    base: u32,
+    type_by_span: &HashMap<Span, &str>,
+    range_start: u32,
+    range_end: u32,
+    out: &mut Vec<InlayHintInfo>,
+) {
+    for stmt in stmts {
+        let s = shift(stmt.span(), base);
+        if s.end < range_start || s.start > range_end {
+            continue;
+        }
+        match stmt {
+            Statement::FunctionDeclaration(f) => {
+                collect_fn_inlay_hints(f, base, type_by_span, range_start, range_end, out);
+            }
+            Statement::VariableDeclaration(v) => {
+                collect_var_inlay_hints(v, base, type_by_span, range_start, range_end, out);
+            }
+            Statement::ExportDeclaration(exp) => match &exp.declaration {
+                Declaration::FunctionDeclaration(f) => {
+                    collect_fn_inlay_hints(f, base, type_by_span, range_start, range_end, out);
+                }
+                Declaration::VariableDeclaration(v) => {
+                    collect_var_inlay_hints(v, base, type_by_span, range_start, range_end, out);
+                }
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(exp) => {
+                if let ExportDefaultDeclarationKind::FunctionDeclaration(f) = &exp.declaration {
+                    collect_fn_inlay_hints(f, base, type_by_span, range_start, range_end, out);
+                }
+            }
+            Statement::BlockStatement(b) => {
+                collect_stmt_inlay_hints(&b.body, base, type_by_span, range_start, range_end, out);
+            }
+            Statement::IfStatement(i) => {
+                collect_stmt_inlay_hints(
+                    std::slice::from_ref(&i.consequent),
+                    base,
+                    type_by_span,
+                    range_start,
+                    range_end,
+                    out,
+                );
+                if let Some(alt) = &i.alternate {
+                    collect_stmt_inlay_hints(
+                        std::slice::from_ref(alt),
+                        base,
+                        type_by_span,
+                        range_start,
+                        range_end,
+                        out,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_fn_inlay_hints(
+    f: &oxc_ast::ast::Function<'_>,
+    base: u32,
+    type_by_span: &HashMap<Span, &str>,
+    range_start: u32,
+    range_end: u32,
+    out: &mut Vec<InlayHintInfo>,
+) {
+    // Non-trivial parameter hints (e.g. usage-constrained `{ name: ... }` or JSDoc `@param`).
+    for item in &f.params.items {
+        if let BindingPattern::BindingIdentifier(id) = &item.pattern {
+            let pspan = shift(id.span, base);
+            if pspan.end >= range_start
+                && pspan.end <= range_end
+                && let Some(&pty) = type_by_span.get(&pspan)
+                && is_informative_hint_type(pty)
+            {
+                out.push(InlayHintInfo {
+                    offset: pspan.end,
+                    label: format!(": {}", truncate_hint(pty)),
+                    kind: InlayHintKindInfo::Type,
+                });
+            }
+        }
+    }
+
+    // Function return type hint right after the parameter list closing `)`.
+    if let Some(id) = &f.id {
+        let id_span = shift(id.span, base);
+        let ret_off = f.params.span.end.saturating_add(base);
+        if ret_off >= range_start
+            && ret_off <= range_end
+            && let Some(&sig) = type_by_span.get(&id_span)
+            && let Some(ret_ty) = extract_return_type_from_sig(sig)
+            && is_informative_hint_type(ret_ty)
+        {
+            out.push(InlayHintInfo {
+                offset: ret_off,
+                label: format!(": {}", truncate_hint(ret_ty)),
+                kind: InlayHintKindInfo::Type,
+            });
+        }
+    }
+
+    if let Some(body) = &f.body {
+        collect_stmt_inlay_hints(
+            &body.statements,
+            base,
+            type_by_span,
+            range_start,
+            range_end,
+            out,
+        );
+    }
+}
+
+fn collect_var_inlay_hints(
+    v: &oxc_ast::ast::VariableDeclaration<'_>,
+    base: u32,
+    type_by_span: &HashMap<Span, &str>,
+    range_start: u32,
+    range_end: u32,
+    out: &mut Vec<InlayHintInfo>,
+) {
+    for d in &v.declarations {
+        if let Some(init) = &d.init
+            && let Expression::ArrowFunctionExpression(arrow) = init
+        {
+            if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &arrow.body {
+                collect_stmt_inlay_hints(
+                    &body.statements,
+                    base,
+                    type_by_span,
+                    range_start,
+                    range_end,
+                    out,
+                );
+            }
+            continue;
+        }
+        if let BindingPattern::BindingIdentifier(id) = &d.id {
+            if let Some(init) = &d.init
+                && is_obvious_literal_init(init)
+            {
+                continue;
+            }
+            let span = shift(id.span, base);
+            if span.end >= range_start
+                && span.end <= range_end
+                && let Some(&ty) = type_by_span.get(&span)
+                && is_informative_hint_type(ty)
+                && !ty.contains("=>")
+            {
+                out.push(InlayHintInfo {
+                    offset: span.end,
+                    label: format!(": {}", truncate_hint(ty)),
+                    kind: InlayHintKindInfo::Type,
+                });
+            }
+        }
+    }
+}
+
 /// Extract hierarchical outline symbols from a JS, `.d.ts`, or HTML file (with exact host byte
 /// offsets for embedded `<script>` blocks). Enriches symbols with inferred types from `bindings`
 /// when available.
@@ -486,6 +805,36 @@ const api = {
         assert_eq!(
             &html[hsyms[0].selection_span.start as usize..hsyms[0].selection_span.end as usize],
             "hello"
+        );
+    }
+
+    #[test]
+    fn extracts_non_noisy_inferred_inlay_hints() {
+        let js = r#"
+function wrap(x) {
+  return [x];
+}
+const obvious = 42;
+const list = wrap("hello");
+function greet(user) {
+  return user.name.toUpperCase();
+}
+"#;
+        let res = analyze_source(js, "app.js");
+        let hints = extract_inlay_hints(js, "app.js", &res.bindings, 0, js.len() as u32);
+        // `obvious = 42` is skipped as an obvious literal, while `list` gets `: string[]`!
+        assert!(
+            hints.iter().any(|h| h.label == ": string[]"),
+            "expected `: string[]` hint on `list`, got: {hints:?}"
+        );
+        assert!(
+            !hints.iter().any(|h| h.label == ": number"),
+            "obvious literal `42` should not produce noisy hint: {hints:?}"
+        );
+        // `user` in `greet(user)` gets its inferred structural upper bound hint!
+        assert!(
+            hints.iter().any(|h| h.label.contains("name")),
+            "expected structural hint on `user`, got: {hints:?}"
         );
     }
 }

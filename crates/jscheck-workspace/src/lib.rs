@@ -11,9 +11,9 @@ use std::path::{Component, Path, PathBuf};
 
 use jscheck_infer::html::{ScriptEntry, ScriptKind, extract_html_scripts, is_html_filename};
 use jscheck_infer::{
-    AnalysisResult, AnalyzeOptions, DocumentSymbolInfo, ModuleSummary, OutlineKind,
+    AnalysisResult, AnalyzeOptions, DocumentSymbolInfo, InlayHintInfo, ModuleSummary, OutlineKind,
     analyze_dts_with_imports, analyze_html_with_ambient, analyze_module_with_ambient,
-    extract_document_symbols, extract_js_specifiers, is_dts_filename,
+    extract_document_symbols, extract_inlay_hints, extract_js_specifiers, is_dts_filename,
 };
 use jscheck_types::{MemberKind, Span, TypeMember};
 use oxc_resolver::{ResolveOptions, Resolver};
@@ -220,6 +220,31 @@ impl Workspace {
             return Ok(content.clone());
         }
         fs::read_to_string(&norm)
+    }
+
+    /// Extract non-noisy inferred type inlay hints within `[range_start, range_end]`.
+    pub fn inlay_hints(
+        &mut self,
+        path: impl AsRef<Path>,
+        range_start: u32,
+        range_end: u32,
+    ) -> Vec<InlayHintInfo> {
+        let norm = normalize_path(path.as_ref(), Some(&self.root));
+        let Ok(source) = self.read_file_content(&norm) else {
+            return Vec::new();
+        };
+        let filename = norm
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file.js")
+            .to_string();
+        if is_dts_filename(&filename) {
+            return Vec::new();
+        }
+        let Ok(res) = self.analyze_file_ref(&norm) else {
+            return Vec::new();
+        };
+        extract_inlay_hints(&source, &filename, &res.bindings, range_start, range_end)
     }
 
     /// Extract hierarchical outline symbols for `path` (JS, `.d.ts`, or HTML `<script>`).

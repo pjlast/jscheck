@@ -22,7 +22,10 @@ pub use frontend::{
     analyze_module_with_ambient, analyze_module_with_imports, analyze_module_with_options,
     analyze_source,
 };
-pub use ide::{DocumentSymbolInfo, OutlineKind, extract_document_symbols};
+pub use ide::{
+    DocumentSymbolInfo, InlayHintInfo, InlayHintKindInfo, OutlineKind, extract_document_symbols,
+    extract_inlay_hints,
+};
 pub use module::{ModuleSummary, extract_js_specifiers};
 
 /// Severity of a diagnostic emitted by the analyzer.
