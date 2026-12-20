@@ -982,6 +982,22 @@ function initCam() {
 initCam();
 const camX = readCam();
 //    ^? number
+
+// Subclassing an external/unresolved base class keeps instances open (no false `undefined` errors
+// on inherited members like `this.object.position` or `el.position.set(...)`):
+class CustomWidget extends ExternalBase {
+  constructor() {
+    super();
+    this.label = "ok";
+  }
+  update() {
+    this.inheritedObj.position.set(1, 2, 3);
+  }
+}
+const w = new CustomWidget();
+const wLabel = w.label;
+//    ^? string
+w.update();
 // @no-error
 "#,
     );

@@ -38,6 +38,7 @@ pub(crate) enum BindingEntry {
 pub(crate) struct ClassMeta {
     pub(crate) ctor_scheme: TypeScheme,
     pub(crate) proto_fields: BTreeMap<String, TypeId>,
+    pub(crate) open: bool,
 }
 
 /// Shared solver and document-level global bindings across sequential classic `<script>` blocks.
@@ -115,6 +116,7 @@ impl ScriptEnv {
                             body: ctor_body,
                         },
                         proto_fields,
+                        open: meta.open,
                     },
                 );
             }
@@ -304,6 +306,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                         body: ctor_body,
                     },
                     proto_fields,
+                    open: meta.open,
                 },
             );
         }

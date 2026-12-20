@@ -119,6 +119,7 @@ impl ModuleSummary {
                             body: ctor_body,
                         },
                         proto_fields,
+                        open: meta.open,
                     },
                 );
             }

@@ -308,9 +308,18 @@ impl TypeArena {
         fields: BTreeMap<String, TypeId>,
         class_id: ClassId,
     ) -> TypeId {
+        self.class_instance_open(fields, class_id, false)
+    }
+
+    pub fn class_instance_open(
+        &mut self,
+        fields: BTreeMap<String, TypeId>,
+        class_id: ClassId,
+        open: bool,
+    ) -> TypeId {
         self.alloc(TypeData::Object {
             fields,
-            open: false,
+            open,
             class_id: Some(class_id),
         })
     }

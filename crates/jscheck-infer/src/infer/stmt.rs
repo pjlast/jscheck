@@ -695,10 +695,15 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.ctor_this_fields = prev_ctor_fields;
         self.super_ctor_scheme = prev_super_ctor;
 
-        let instance_ty = self
-            .solver
-            .arena
-            .class_instance(instance_fields.clone(), class_id);
+        // If this class extends an unresolved/external superclass (or inherits from an open
+        // superclass), keep instances open so inherited properties never falsely flow `undefined`.
+        let instance_open = (class.heritage.is_some() && parent_meta.is_none())
+            || parent_meta.as_ref().is_some_and(|m| m.open);
+
+        let instance_ty =
+            self.solver
+                .arena
+                .class_instance_open(instance_fields.clone(), class_id, instance_open);
         let ctor_fn = self
             .solver
             .arena
@@ -714,6 +719,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             ClassMeta {
                 ctor_scheme,
                 proto_fields,
+                open: instance_open,
             },
         );
 
