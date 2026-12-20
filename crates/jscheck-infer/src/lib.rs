@@ -2,6 +2,7 @@
 //! and Success-Typing diagnostics.
 
 mod builtins;
+pub mod dts;
 mod frontend;
 pub mod html;
 mod infer;
@@ -11,6 +12,7 @@ pub mod test_harness;
 
 use jscheck_types::{Span, TypeConflict, TypeMember};
 
+pub use dts::{analyze_dts_source, analyze_dts_with_imports, is_dts_filename};
 pub use frontend::{
     AnalyzeOptions, analyze_html_with_deps, analyze_html_with_options, analyze_module_with_imports,
     analyze_module_with_options, analyze_source,
