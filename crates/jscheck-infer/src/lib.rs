@@ -23,9 +23,11 @@ pub use frontend::{
     analyze_source,
 };
 pub use ide::{
-    CallContext, DocumentSymbolInfo, InlayHintInfo, InlayHintKindInfo, OutlineKind,
-    extract_document_symbols, extract_inlay_hints, extract_param_names_at_decl,
-    find_enclosing_call, split_function_signature,
+    CallContext, DocumentSymbolInfo, ExportedSymbolInfo, IdeTextEdit, InlayHintInfo,
+    InlayHintKindInfo, OutlineKind, extract_document_symbols, extract_inlay_hints,
+    extract_module_exports, extract_param_names_at_decl, find_enclosing_call,
+    plan_generate_jsdoc_edit, plan_import_edit, plan_organize_imports_edit,
+    split_function_signature,
 };
 pub use module::{ModuleSummary, extract_js_specifiers};
 

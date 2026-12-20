@@ -14,28 +14,29 @@ use std::path::{Path, PathBuf};
 use jscheck_infer::{
     Diagnostic as CoreDiagnostic, DocumentSymbolInfo, InlayHintKindInfo, OutlineKind, Severity,
 };
-use jscheck_workspace::{CompletionKind, HighlightKind, Workspace};
+use jscheck_workspace::{CodeActionKindInfo, CompletionKind, HighlightKind, Workspace};
 use lsp_server::{Connection, ExtractError, Message, Notification, Request, Response};
 use lsp_types::notification::{
     DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
     Notification as LspNotification, PublishDiagnostics,
 };
 use lsp_types::request::{
-    Completion, DocumentHighlightRequest, DocumentSymbolRequest, GotoDefinition, HoverRequest,
-    InlayHintRequest, PrepareRenameRequest, References, Rename, Request as LspRequest,
-    SignatureHelpRequest, WorkspaceSymbolRequest,
+    CodeActionRequest, Completion, DocumentHighlightRequest, DocumentSymbolRequest, GotoDefinition,
+    HoverRequest, InlayHintRequest, PrepareRenameRequest, References, Rename,
+    Request as LspRequest, SignatureHelpRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
-    CompletionItem, CompletionItemKind, CompletionOptions, CompletionResponse, Diagnostic,
-    DiagnosticRelatedInformation, DiagnosticSeverity, DocumentHighlight, DocumentHighlightKind,
-    DocumentSymbol, DocumentSymbolResponse, Documentation, GotoDefinitionResponse, Hover,
-    HoverContents, HoverProviderCapability, InitializeParams, InlayHint, InlayHintKind,
-    InlayHintLabel, Location, MarkupContent, MarkupKind, OneOf, ParameterInformation,
-    ParameterLabel, PrepareRenameResponse, PublishDiagnosticsParams, RenameOptions, SaveOptions,
-    ServerCapabilities, ServerInfo, SignatureHelp, SignatureHelpOptions, SignatureInformation,
-    SymbolInformation, SymbolKind, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncOptions, TextDocumentSyncSaveOptions, TextEdit, Uri, WorkspaceEdit,
-    WorkspaceSymbolResponse,
+    CodeAction, CodeActionKind, CodeActionOptions, CodeActionOrCommand,
+    CodeActionProviderCapability, CodeActionResponse, CompletionItem, CompletionItemKind,
+    CompletionOptions, CompletionResponse, Diagnostic, DiagnosticRelatedInformation,
+    DiagnosticSeverity, DocumentHighlight, DocumentHighlightKind, DocumentSymbol,
+    DocumentSymbolResponse, Documentation, GotoDefinitionResponse, Hover, HoverContents,
+    HoverProviderCapability, InitializeParams, InlayHint, InlayHintKind, InlayHintLabel, Location,
+    MarkupContent, MarkupKind, OneOf, ParameterInformation, ParameterLabel, PrepareRenameResponse,
+    PublishDiagnosticsParams, RenameOptions, SaveOptions, ServerCapabilities, ServerInfo,
+    SignatureHelp, SignatureHelpOptions, SignatureInformation, SymbolInformation, SymbolKind,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
+    TextDocumentSyncSaveOptions, TextEdit, Uri, WorkspaceEdit, WorkspaceSymbolResponse,
 };
 
 use crate::position::{LineMap, apply_content_change, path_to_uri, uri_to_path};
@@ -93,6 +94,15 @@ fn build_server_capabilities() -> ServerCapabilities {
         rename_provider: Some(OneOf::Right(RenameOptions {
             prepare_provider: Some(true),
             work_done_progress_options: Default::default(),
+        })),
+        code_action_provider: Some(CodeActionProviderCapability::Options(CodeActionOptions {
+            code_action_kinds: Some(vec![
+                CodeActionKind::QUICKFIX,
+                CodeActionKind::REFACTOR,
+                CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
+            ]),
+            work_done_progress_options: Default::default(),
+            resolve_provider: None,
         })),
         signature_help_provider: Some(SignatureHelpOptions {
             trigger_characters: Some(vec!["(".to_string(), ",".to_string()]),
@@ -449,6 +459,25 @@ impl LspServer {
             }
         };
 
+        let req = match cast_request::<CodeActionRequest>(req) {
+            Ok((id, params)) => {
+                let result = self.on_code_action(
+                    &params.text_document.uri,
+                    params.range,
+                    params.context.only.as_deref(),
+                );
+                return Response::new_ok(id, result);
+            }
+            Err(ExtractError::MethodMismatch(r)) => r,
+            Err(ExtractError::JsonError { .. }) => {
+                return Response::new_err(
+                    lsp_server::RequestId::from(0),
+                    lsp_server::ErrorCode::InvalidParams as i32,
+                    "invalid codeAction params".to_string(),
+                );
+            }
+        };
+
         Response::new_err(
             req.id,
             lsp_server::ErrorCode::MethodNotFound as i32,
@@ -552,23 +581,40 @@ impl LspServer {
         let entries = self.workspace.completions_at(&path, offset);
         let items: Vec<CompletionItem> = entries
             .into_iter()
-            .map(|entry| CompletionItem {
-                label: entry.label,
-                kind: Some(match entry.kind {
-                    CompletionKind::Function => CompletionItemKind::FUNCTION,
-                    CompletionKind::Class => CompletionItemKind::CLASS,
-                    CompletionKind::Method => CompletionItemKind::METHOD,
-                    CompletionKind::Property => CompletionItemKind::PROPERTY,
-                    CompletionKind::Variable => CompletionItemKind::VARIABLE,
-                }),
-                detail: Some(entry.detail),
-                documentation: entry.doc.map(|doc| {
-                    lsp_types::Documentation::MarkupContent(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value: doc,
-                    })
-                }),
-                ..CompletionItem::default()
+            .map(|entry| {
+                let additional_text_edits = if entry.additional_edits.is_empty() {
+                    None
+                } else {
+                    Some(
+                        entry
+                            .additional_edits
+                            .into_iter()
+                            .map(|e| TextEdit {
+                                range: map.span_to_range(e.span),
+                                new_text: e.new_text,
+                            })
+                            .collect(),
+                    )
+                };
+                CompletionItem {
+                    label: entry.label,
+                    kind: Some(match entry.kind {
+                        CompletionKind::Function => CompletionItemKind::FUNCTION,
+                        CompletionKind::Class => CompletionItemKind::CLASS,
+                        CompletionKind::Method => CompletionItemKind::METHOD,
+                        CompletionKind::Property => CompletionItemKind::PROPERTY,
+                        CompletionKind::Variable => CompletionItemKind::VARIABLE,
+                    }),
+                    detail: Some(entry.detail),
+                    documentation: entry.doc.map(|doc| {
+                        lsp_types::Documentation::MarkupContent(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value: doc,
+                        })
+                    }),
+                    additional_text_edits,
+                    ..CompletionItem::default()
+                }
             })
             .collect();
 
@@ -766,6 +812,64 @@ impl LspServer {
             document_changes: None,
             change_annotations: None,
         })
+    }
+
+    fn on_code_action(
+        &mut self,
+        uri: &Uri,
+        range: lsp_types::Range,
+        only: Option<&[CodeActionKind]>,
+    ) -> Option<CodeActionResponse> {
+        let path = uri_to_path(uri)?;
+        let source = self.workspace.read_file_content(&path).ok()?;
+        let map = LineMap::new(&source);
+        let start = map.position_to_offset(range.start);
+        let end = map.position_to_offset(range.end);
+        let actions = self.workspace.code_actions(&path, start, end);
+
+        let mut out = Vec::new();
+        for action in actions {
+            let lsp_kind = match action.kind {
+                CodeActionKindInfo::QuickFix => CodeActionKind::QUICKFIX,
+                CodeActionKindInfo::Refactor => CodeActionKind::REFACTOR,
+                CodeActionKindInfo::SourceOrganizeImports => {
+                    CodeActionKind::SOURCE_ORGANIZE_IMPORTS
+                }
+            };
+            if let Some(allowed) = only {
+                let kind_str = lsp_kind.as_str();
+                let matches = allowed.iter().any(|k| {
+                    let a = k.as_str();
+                    kind_str == a || kind_str.starts_with(&format!("{a}."))
+                });
+                if !matches {
+                    continue;
+                }
+            }
+            let lsp_edits: Vec<TextEdit> = action
+                .edits
+                .into_iter()
+                .map(|e| TextEdit {
+                    range: map.span_to_range(e.span),
+                    new_text: e.new_text,
+                })
+                .collect();
+            #[allow(clippy::mutable_key_type)]
+            let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
+            changes.insert(uri.clone(), lsp_edits);
+            out.push(CodeActionOrCommand::CodeAction(CodeAction {
+                title: action.title,
+                kind: Some(lsp_kind),
+                is_preferred: Some(action.is_preferred),
+                edit: Some(WorkspaceEdit {
+                    changes: Some(changes),
+                    document_changes: None,
+                    change_annotations: None,
+                }),
+                ..CodeAction::default()
+            }));
+        }
+        Some(out)
     }
 
     fn publish_diagnostics_for(

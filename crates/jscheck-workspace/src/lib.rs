@@ -11,10 +11,12 @@ use std::path::{Component, Path, PathBuf};
 
 use jscheck_infer::html::{ScriptEntry, ScriptKind, extract_html_scripts, is_html_filename};
 use jscheck_infer::{
-    AnalysisResult, AnalyzeOptions, DocumentSymbolInfo, InlayHintInfo, ModuleSummary, OutlineKind,
-    analyze_dts_with_imports, analyze_html_with_ambient, analyze_module_with_ambient,
-    extract_document_symbols, extract_inlay_hints, extract_js_specifiers,
-    extract_param_names_at_decl, find_enclosing_call, is_dts_filename, split_function_signature,
+    AnalysisResult, AnalyzeOptions, DocumentSymbolInfo, ExportedSymbolInfo, InlayHintInfo,
+    ModuleSummary, OutlineKind, analyze_dts_with_imports, analyze_html_with_ambient,
+    analyze_module_with_ambient, extract_document_symbols, extract_inlay_hints,
+    extract_js_specifiers, extract_module_exports, extract_param_names_at_decl,
+    find_enclosing_call, is_dts_filename, plan_generate_jsdoc_edit, plan_import_edit,
+    plan_organize_imports_edit, split_function_signature,
 };
 use jscheck_types::{MemberKind, Span, TypeMember};
 use oxc_resolver::{ResolveOptions, Resolver};
@@ -41,6 +43,23 @@ pub enum CompletionKind {
 pub struct TextReplacement {
     pub span: Span,
     pub new_text: String,
+}
+
+/// Category of an LSP code action (`textDocument/codeAction`).
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
+pub enum CodeActionKindInfo {
+    QuickFix,
+    Refactor,
+    SourceOrganizeImports,
+}
+
+/// A suggested quick fix, refactor, or source action with concrete byte-span edits.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct CodeActionInfo {
+    pub title: String,
+    pub kind: CodeActionKindInfo,
+    pub is_preferred: bool,
+    pub edits: Vec<TextReplacement>,
 }
 
 /// Signature help metadata for an active call site (`textDocument/signatureHelp`).
@@ -92,6 +111,7 @@ pub struct CompletionEntry {
     pub detail: String,
     pub kind: CompletionKind,
     pub doc: Option<String>,
+    pub additional_edits: Vec<TextReplacement>,
 }
 
 /// Multi-file analyzer managing module resolution, HTML `<script src="...">` chaining,
@@ -251,6 +271,172 @@ impl Workspace {
             return Ok(content.clone());
         }
         fs::read_to_string(&norm)
+    }
+
+    /// Compute gopls-style code actions (`QuickFix`, `Refactor`, `SourceOrganizeImports`)
+    /// applicable to `[range_start, range_end]` in `path`:
+    /// - Auto-import unresolved workspace symbols
+    /// - Convert provably-null/undefined property access `.prop` to optional chaining `?.prop`
+    /// - Generate JSDoc with inferred `@param` and `@returns` types on function headers
+    /// - Remove unused imports & organize/sort import blocks
+    pub fn code_actions(
+        &mut self,
+        path: impl AsRef<Path>,
+        range_start: u32,
+        range_end: u32,
+    ) -> Vec<CodeActionInfo> {
+        let norm = normalize_path(path.as_ref(), Some(&self.root));
+        if is_external_or_readonly_path(&norm) {
+            return Vec::new();
+        }
+        let Ok(source) = self.read_file_content(&norm) else {
+            return Vec::new();
+        };
+        let filename = norm
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file.js")
+            .to_string();
+        let Ok(res) = self.analyze_file(&norm) else {
+            return Vec::new();
+        };
+
+        let mut actions = Vec::new();
+
+        // 1. Auto-import unresolved identifier(s) overlapping the selection.
+        let known_globals: HashSet<&str> = res
+            .global_completions
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let mut unresolved_names = BTreeSet::new();
+        for gref in &res.global_references {
+            if spans_overlap(gref.span, range_start, range_end)
+                && !known_globals.contains(gref.name.as_str())
+            {
+                unresolved_names.insert(gref.name.clone());
+            }
+        }
+        if !unresolved_names.is_empty() {
+            let workspace_exports = self.discover_workspace_exports(&norm);
+            for name in &unresolved_names {
+                for (target_path, exp) in &workspace_exports {
+                    if &exp.name != name {
+                        continue;
+                    }
+                    let spec = relative_import_specifier(&norm, target_path);
+                    if let Some(edit) = plan_import_edit(
+                        &source,
+                        &filename,
+                        range_start,
+                        &exp.name,
+                        &spec,
+                        exp.is_default,
+                    ) {
+                        actions.push(CodeActionInfo {
+                            title: format!("Import `{name}` from \"{spec}\""),
+                            kind: CodeActionKindInfo::QuickFix,
+                            is_preferred: true,
+                            edits: vec![TextReplacement {
+                                span: edit.span,
+                                new_text: edit.new_text,
+                            }],
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Quick fix: optional chaining `?.` on guaranteed `null`/`undefined` property reads.
+        for diag in &res.diagnostics {
+            if !spans_overlap(diag.span, range_start, range_end) {
+                continue;
+            }
+            if let Some((prop, dot_pos)) = find_nullish_prop_dot(&source, diag.span, &diag.message)
+            {
+                actions.push(CodeActionInfo {
+                    title: format!("Use optional chaining (`?.{prop}`)"),
+                    kind: CodeActionKindInfo::QuickFix,
+                    is_preferred: true,
+                    edits: vec![TextReplacement {
+                        span: Span::new(dot_pos, dot_pos + 1),
+                        new_text: "?.".to_string(),
+                    }],
+                });
+            }
+        }
+
+        // 3. Refactor: generate JSDoc with inferred `@param` & `@returns` on function headers.
+        if let Some((title, edit)) =
+            plan_generate_jsdoc_edit(&source, &filename, range_start, &res.bindings)
+        {
+            actions.push(CodeActionInfo {
+                title,
+                kind: CodeActionKindInfo::Refactor,
+                is_preferred: false,
+                edits: vec![TextReplacement {
+                    span: edit.span,
+                    new_text: edit.new_text,
+                }],
+            });
+        }
+
+        // 4 & 5. Remove unused imports (QuickFix) + Organize imports (SourceOrganizeImports).
+        let referenced_decl_spans: BTreeSet<Span> =
+            res.references.iter().map(|r| r.target_span).collect();
+        if let Some(org_edit) =
+            plan_organize_imports_edit(&source, &filename, &referenced_decl_spans)
+        {
+            let has_unused_near_cursor = res.import_links.iter().any(|link| {
+                !referenced_decl_spans.contains(&link.local_span)
+                    && lines_overlap(&source, link.local_span, range_start, range_end)
+            });
+            if has_unused_near_cursor {
+                actions.push(CodeActionInfo {
+                    title: "Remove unused imports".to_string(),
+                    kind: CodeActionKindInfo::QuickFix,
+                    is_preferred: false,
+                    edits: vec![TextReplacement {
+                        span: org_edit.span,
+                        new_text: org_edit.new_text.clone(),
+                    }],
+                });
+            }
+            actions.push(CodeActionInfo {
+                title: "Organize imports".to_string(),
+                kind: CodeActionKindInfo::SourceOrganizeImports,
+                is_preferred: false,
+                edits: vec![TextReplacement {
+                    span: org_edit.span,
+                    new_text: org_edit.new_text,
+                }],
+            });
+        }
+
+        actions
+    }
+
+    /// Discover top-level ESM exports across project JS/MJS files (excluding `exclude` and
+    /// external/read-only `node_modules`/`.d.ts`).
+    fn discover_workspace_exports(&self, exclude: &Path) -> Vec<(PathBuf, ExportedSymbolInfo)> {
+        let mut out = Vec::new();
+        for cand in self.discover_project_files(300) {
+            if cand == exclude || is_external_or_readonly_path(&cand) {
+                continue;
+            }
+            let Some(fname) = cand.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if is_html_filename(fname) || fname.ends_with(".cjs") {
+                continue;
+            }
+            if let Ok(src) = self.read_file_content(&cand) {
+                for exp in extract_module_exports(&src, fname) {
+                    out.push((cand.clone(), exp));
+                }
+            }
+        }
+        out
     }
 
     /// Validate that the symbol under `offset` can be safely renamed, returning its exact
@@ -1051,6 +1237,7 @@ impl Workspace {
                         MemberKind::Property => CompletionKind::Property,
                     },
                     doc: None,
+                    additional_edits: Vec::new(),
                 })
                 .collect();
         }
@@ -1075,6 +1262,7 @@ impl Workspace {
                         detail: ty.clone(),
                         kind: classify_completion_kind(name, ty),
                         doc,
+                        additional_edits: Vec::new(),
                     },
                 );
             }
@@ -1105,8 +1293,43 @@ impl Workspace {
                         detail: b.inferred_type.clone(),
                         kind: classify_completion_kind(&b.name, &b.inferred_type),
                         doc,
+                        additional_edits: Vec::new(),
                     },
                 );
+            }
+        }
+
+        // Auto-import completions from workspace ESM exports (only when user typed a prefix
+        // so empty-prefix completions aren't flooded by the whole project).
+        if !prefix_lower.is_empty() {
+            let filename = norm
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file.js");
+            for (target_path, exp) in self.discover_workspace_exports(&norm) {
+                if by_name.contains_key(&exp.name)
+                    || !exp.name.to_ascii_lowercase().starts_with(&prefix_lower)
+                {
+                    continue;
+                }
+                let spec = relative_import_specifier(&norm, &target_path);
+                if let Some(edit) =
+                    plan_import_edit(&source, filename, offset, &exp.name, &spec, exp.is_default)
+                {
+                    by_name.insert(
+                        exp.name.clone(),
+                        CompletionEntry {
+                            label: exp.name,
+                            detail: format!("auto-import from \"{spec}\""),
+                            kind: outline_to_completion_kind(exp.kind),
+                            doc: exp.doc,
+                            additional_edits: vec![TextReplacement {
+                                span: edit.span,
+                                new_text: edit.new_text,
+                            }],
+                        },
+                    );
+                }
             }
         }
 
@@ -1652,6 +1875,84 @@ impl Workspace {
 
         invalidated
     }
+}
+
+fn spans_overlap(span: Span, start: u32, end: u32) -> bool {
+    span.start <= end && span.end >= start
+}
+
+fn lines_overlap(source: &str, span: Span, start: u32, end: u32) -> bool {
+    let s = (span.start as usize).min(source.len());
+    let e = (span.end as usize).min(source.len());
+    let line_start = source[..s].rfind('\n').map(|i| i + 1).unwrap_or(0) as u32;
+    let line_end = source[e..]
+        .find('\n')
+        .map(|i| e + i)
+        .unwrap_or(source.len()) as u32;
+    line_start <= end && line_end >= start
+}
+
+fn outline_to_completion_kind(kind: OutlineKind) -> CompletionKind {
+    match kind {
+        OutlineKind::Function => CompletionKind::Function,
+        OutlineKind::Class | OutlineKind::Interface | OutlineKind::Namespace => {
+            CompletionKind::Class
+        }
+        OutlineKind::Method => CompletionKind::Method,
+        OutlineKind::Property => CompletionKind::Property,
+        OutlineKind::Variable | OutlineKind::Constant => CompletionKind::Variable,
+    }
+}
+
+fn relative_import_specifier(from_file: &Path, target_file: &Path) -> String {
+    let from_dir = from_file.parent().unwrap_or_else(|| Path::new("."));
+    let from_comps: Vec<Component<'_>> = from_dir.components().collect();
+    let target_comps: Vec<Component<'_>> = target_file.components().collect();
+
+    let mut common = 0usize;
+    while common < from_comps.len()
+        && common < target_comps.len()
+        && from_comps[common] == target_comps[common]
+    {
+        common += 1;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for _ in common..from_comps.len() {
+        parts.push("..".to_string());
+    }
+    for c in &target_comps[common..] {
+        if let Component::Normal(os) = c {
+            parts.push(os.to_string_lossy().into_owned());
+        }
+    }
+
+    let joined = parts.join("/");
+    if joined.starts_with("../") || joined.starts_with("./") {
+        joined
+    } else {
+        format!("./{joined}")
+    }
+}
+
+fn find_nullish_prop_dot(source: &str, diag_span: Span, message: &str) -> Option<(String, u32)> {
+    let rest = message.strip_prefix("cannot read property `")?;
+    let end_tick = rest.find('`')?;
+    let prop = &rest[..end_tick];
+    let tail = &rest[end_tick + 1..];
+    if tail != " of `null`" && tail != " of `undefined`" {
+        return None;
+    }
+
+    let start = (diag_span.start as usize).min(source.len());
+    let end = (diag_span.end as usize).min(source.len());
+    let slice = &source[start..end];
+    let needle = format!(".{prop}");
+    let rel = slice.rfind(&needle)?;
+    if rel > 0 && slice.as_bytes()[rel - 1] == b'?' {
+        return None;
+    }
+    Some((prop.to_string(), (start + rel) as u32))
 }
 
 fn is_js_ident_start(b: u8) -> bool {
@@ -2524,5 +2825,149 @@ total = mul(total,
         assert!(edits.contains_key(&app_path), "got: {edits:?}");
         assert_eq!(edits[&utils_path].len(), 1);
         assert_eq!(edits[&app_path].len(), 2);
+    }
+
+    fn apply_replacements(src: &str, mut edits: Vec<TextReplacement>) -> String {
+        edits.sort_by_key(|a| std::cmp::Reverse(a.span.start));
+        let mut out = src.to_string();
+        for e in edits {
+            out.replace_range(e.span.start as usize..e.span.end as usize, &e.new_text);
+        }
+        out
+    }
+
+    #[test]
+    fn provides_auto_import_completions_and_merges_existing_imports() {
+        let mut ws = Workspace::new("/auto-imp-proj");
+        ws.set_overlay(
+            "math.js",
+            "/** Clamps a number. */\nexport function clamp(x, lo, hi) { return x; }\nexport function add(a, b) { return a + b; }\n",
+        );
+
+        // 1. Fresh file gets a new `import { clamp } from "./math.js";`
+        let app_src = "const r = cla";
+        let app_path = ws.set_overlay("app.js", app_src);
+        let comps = ws.completions_at(&app_path, app_src.len() as u32);
+        let clamp = comps
+            .iter()
+            .find(|c| c.label == "clamp")
+            .expect("expected clamp auto-import completion");
+        assert!(clamp.detail.contains("./math.js"), "got: {}", clamp.detail);
+        assert_eq!(clamp.doc.as_deref(), Some("Clamps a number."));
+        assert_eq!(clamp.additional_edits.len(), 1);
+        let patched = apply_replacements(app_src, clamp.additional_edits.clone());
+        assert_eq!(
+            patched,
+            "import { clamp } from \"./math.js\";\nconst r = cla"
+        );
+
+        // 2. Existing import from `./math.js` merges `, clamp` into the named list!
+        let merged_src = "import { add } from \"./math.js\";\nconst r = cla";
+        let merged_path = ws.set_overlay("merged.js", merged_src);
+        let comps2 = ws.completions_at(&merged_path, merged_src.len() as u32);
+        let clamp2 = comps2
+            .iter()
+            .find(|c| c.label == "clamp")
+            .expect("expected merged clamp completion");
+        let patched2 = apply_replacements(merged_src, clamp2.additional_edits.clone());
+        assert_eq!(
+            patched2,
+            "import { add, clamp } from \"./math.js\";\nconst r = cla"
+        );
+
+        // 3. HTML `<script type="module">` auto-import inserts inside the module script block!
+        let html_src = "<!doctype html>\n<script type=\"module\">\n  const r = cla\n</script>\n";
+        let html_path = ws.set_overlay("index.html", html_src);
+        let cursor = (html_src.find("cla\n").unwrap() + 3) as u32;
+        let comps3 = ws.completions_at(&html_path, cursor);
+        let clamp3 = comps3
+            .iter()
+            .find(|c| c.label == "clamp")
+            .expect("expected HTML module auto-import");
+        let patched3 = apply_replacements(html_src, clamp3.additional_edits.clone());
+        assert_eq!(
+            patched3,
+            "<!doctype html>\n<script type=\"module\">\n  import { clamp } from \"./math.js\";\n  const r = cla\n</script>\n"
+        );
+    }
+
+    #[test]
+    fn provides_gopls_style_code_actions() {
+        let mut ws = Workspace::new("/actions-proj");
+        ws.set_overlay(
+            "helpers.js",
+            "export function formatUser(u) { return u.name; }\nexport function unusedHelper() { return 1; }\n",
+        );
+
+        // 1. Auto-import quick fix for unresolved symbol `formatUser`.
+        let src1 = "const s = formatUser({ name: \"Ada\" });\n";
+        let path1 = ws.set_overlay("one.js", src1);
+        let off1 = src1.find("formatUser").unwrap() as u32;
+        let acts1 = ws.code_actions(&path1, off1, off1 + 10);
+        let imp_act = acts1
+            .iter()
+            .find(|a| a.title.contains("Import `formatUser`"))
+            .expect("expected auto-import quick fix");
+        assert_eq!(imp_act.kind, CodeActionKindInfo::QuickFix);
+        assert!(imp_act.is_preferred);
+        let after1 = apply_replacements(src1, imp_act.edits.clone());
+        assert!(
+            after1.starts_with("import { formatUser } from \"./helpers.js\";\n"),
+            "got: {after1}"
+        );
+
+        // 2. Optional chaining `?.` quick fix on guaranteed null deref!
+        let src2 = "const user = null;\nconst n = user.name;\n";
+        let path2 = ws.set_overlay("two.js", src2);
+        let off2 = src2.find("user.name").unwrap() as u32;
+        let acts2 = ws.code_actions(&path2, off2, off2 + 9);
+        let opt_act = acts2
+            .iter()
+            .find(|a| a.title.contains("optional chaining"))
+            .expect("expected optional chaining quick fix");
+        assert_eq!(opt_act.kind, CodeActionKindInfo::QuickFix);
+        let after2 = apply_replacements(src2, opt_act.edits.clone());
+        assert_eq!(after2, "const user = null;\nconst n = user?.name;\n");
+
+        // 3. Generate JSDoc with inferred `@param` & `@returns` types!
+        let src3 =
+            "  function greet(user) {\n    return \"Hi, \" + user.name.toUpperCase();\n  }\n";
+        let path3 = ws.set_overlay("three.js", src3);
+        let off3 = src3.find("greet").unwrap() as u32;
+        let acts3 = ws.code_actions(&path3, off3, off3);
+        let doc_act = acts3
+            .iter()
+            .find(|a| a.title == "Generate JSDoc for `greet`")
+            .expect("expected generate JSDoc action");
+        assert_eq!(doc_act.kind, CodeActionKindInfo::Refactor);
+        let after3 = apply_replacements(src3, doc_act.edits.clone());
+        assert!(after3.contains("  /**\n   * @param {"), "got:\n{after3}");
+        assert!(after3.contains("* @returns {string}"), "got:\n{after3}");
+        assert!(
+            after3.contains("   */\n  function greet(user)"),
+            "got:\n{after3}"
+        );
+
+        // 4 & 5. Remove unused imports + Organize imports (bare packages before relative, sorted).
+        let src4 = "import { unusedHelper, formatUser } from \"./helpers.js\";\nimport { z } from \"pkg-z\";\nconst r = formatUser({ name: \"Ada\" });\nconst x = z;\n";
+        let path4 = ws.set_overlay("four.js", src4);
+        let off4 = src4.find("unusedHelper").unwrap() as u32;
+        let acts4 = ws.code_actions(&path4, off4, off4);
+        assert!(
+            acts4
+                .iter()
+                .any(|a| a.title == "Remove unused imports"
+                    && a.kind == CodeActionKindInfo::QuickFix),
+            "expected Remove unused imports quick fix, got: {acts4:?}"
+        );
+        let org_act = acts4
+            .iter()
+            .find(|a| a.kind == CodeActionKindInfo::SourceOrganizeImports)
+            .expect("expected Organize imports action");
+        let after4 = apply_replacements(src4, org_act.edits.clone());
+        assert_eq!(
+            after4,
+            "import { z } from \"pkg-z\";\nimport { formatUser } from \"./helpers.js\";\nconst r = formatUser({ name: \"Ada\" });\nconst x = z;\n"
+        );
     }
 }

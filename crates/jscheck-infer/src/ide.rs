@@ -4,13 +4,14 @@
 //! Keeps all syntax/semantic extraction inside `jscheck-infer` so `jscheck-lsp` stays a thin
 //! protocol adapter (AGENTS.md §1.6).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use jscheck_types::Span;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, Class, ClassElement, Declaration, ExportDefaultDeclarationKind, Expression,
-    MethodDefinitionKind, ObjectPropertyKind, PropertyKey, Statement, VariableDeclarationKind,
+    ImportDeclarationSpecifier, MethodDefinitionKind, ModuleExportName, ObjectPropertyKind,
+    PropertyKey, Statement, VariableDeclarationKind,
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
@@ -18,6 +19,7 @@ use oxc_span::{GetSpan, SourceType};
 use crate::BindingInfo;
 use crate::frontend::source_type_for_filename;
 use crate::html::{ScriptEntry, ScriptKind, extract_html_scripts, is_html_filename};
+use crate::jsdoc::JsdocIndex;
 
 /// Category of an outline / workspace symbol.
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
@@ -41,6 +43,634 @@ pub struct DocumentSymbolInfo {
     pub span: Span,
     pub selection_span: Span,
     pub children: Vec<DocumentSymbolInfo>,
+}
+
+/// A single byte-span replacement edit produced by IDE actions and auto-imports.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
+pub struct IdeTextEdit {
+    pub span: Span,
+    pub new_text: String,
+}
+
+/// Fast syntactic export descriptor used for auto-import completions and quick fixes.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct ExportedSymbolInfo {
+    pub name: String,
+    pub kind: OutlineKind,
+    pub is_default: bool,
+    pub doc: Option<String>,
+}
+
+/// Fast syntactic extraction of top-level ESM exports from a JS or `.d.ts` file.
+pub fn extract_module_exports(source: &str, filename: &str) -> Vec<ExportedSymbolInfo> {
+    if is_html_filename(filename) {
+        return Vec::new();
+    }
+    let allocator = Allocator::default();
+    let st = source_type_for_filename(filename);
+    let parsed = Parser::new(&allocator, source, st).parse();
+    if parsed.fatal_error {
+        return Vec::new();
+    }
+    let jsdoc = if parsed.program.comments.is_empty() {
+        JsdocIndex::default()
+    } else {
+        JsdocIndex::from_comments(source, &parsed.program.comments)
+    };
+
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for stmt in &parsed.program.body {
+        let stmt_doc = jsdoc.markdown_at(stmt.span().start);
+        match stmt {
+            Statement::ExportDeclaration(exp) => match &exp.declaration {
+                Declaration::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        let name = id.name.as_str().to_string();
+                        if seen.insert((name.clone(), false)) {
+                            out.push(ExportedSymbolInfo {
+                                name,
+                                kind: OutlineKind::Function,
+                                is_default: false,
+                                doc: stmt_doc.or_else(|| jsdoc.markdown_at(f.span.start)),
+                            });
+                        }
+                    }
+                }
+                Declaration::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        let name = id.name.as_str().to_string();
+                        if seen.insert((name.clone(), false)) {
+                            out.push(ExportedSymbolInfo {
+                                name,
+                                kind: OutlineKind::Class,
+                                is_default: false,
+                                doc: stmt_doc.or_else(|| jsdoc.markdown_at(c.span.start)),
+                            });
+                        }
+                    }
+                }
+                Declaration::VariableDeclaration(v) => {
+                    let kind = if v.kind == VariableDeclarationKind::Const {
+                        OutlineKind::Constant
+                    } else {
+                        OutlineKind::Variable
+                    };
+                    for d in &v.declarations {
+                        if let BindingPattern::BindingIdentifier(id) = &d.id {
+                            let name = id.name.as_str().to_string();
+                            let dkind = match &d.init {
+                                Some(
+                                    Expression::ArrowFunctionExpression(_)
+                                    | Expression::FunctionExpression(_),
+                                ) => OutlineKind::Function,
+                                Some(Expression::ClassExpression(_)) => OutlineKind::Class,
+                                _ => kind,
+                            };
+                            if seen.insert((name.clone(), false)) {
+                                out.push(ExportedSymbolInfo {
+                                    name,
+                                    kind: dkind,
+                                    is_default: false,
+                                    doc: jsdoc
+                                        .markdown_at(d.span.start)
+                                        .or_else(|| stmt_doc.clone()),
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Statement::ExportNamedDeclaration(exp) => {
+                for spec in &exp.specifiers {
+                    if let Some(name) = export_name_str(&spec.exported)
+                        && seen.insert((name.clone(), false))
+                    {
+                        out.push(ExportedSymbolInfo {
+                            name,
+                            kind: OutlineKind::Variable,
+                            is_default: false,
+                            doc: None,
+                        });
+                    }
+                }
+            }
+            Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        let name = id.name.as_str().to_string();
+                        if seen.insert((name.clone(), true)) {
+                            out.push(ExportedSymbolInfo {
+                                name,
+                                kind: OutlineKind::Function,
+                                is_default: true,
+                                doc: stmt_doc,
+                            });
+                        }
+                    }
+                }
+                ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        let name = id.name.as_str().to_string();
+                        if seen.insert((name.clone(), true)) {
+                            out.push(ExportedSymbolInfo {
+                                name,
+                                kind: OutlineKind::Class,
+                                is_default: true,
+                                doc: stmt_doc,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    out
+}
+
+fn export_name_str(name: &ModuleExportName<'_>) -> Option<String> {
+    match name {
+        ModuleExportName::IdentifierName(id) => Some(id.name.as_str().to_string()),
+        ModuleExportName::IdentifierReference(id) => Some(id.name.as_str().to_string()),
+        ModuleExportName::StringLiteral(s) => s.value.as_str().map(str::to_string),
+    }
+}
+
+/// Plan a minimal edit inserting or merging an ESM `import` statement into a JS file or an
+/// inline `<script type="module">` block inside an HTML document.
+pub fn plan_import_edit(
+    source: &str,
+    filename: &str,
+    cursor_offset: u32,
+    symbol_name: &str,
+    specifier: &str,
+    is_default: bool,
+) -> Option<IdeTextEdit> {
+    if is_html_filename(filename) {
+        let extracted = extract_html_scripts(source);
+        for entry in extracted.entries {
+            if let ScriptEntry::Inline(script) = entry
+                && script.kind == ScriptKind::Module
+            {
+                let start = script.base_offset;
+                let end = start + script.content.len() as u32;
+                if cursor_offset >= start && cursor_offset <= end {
+                    return plan_js_import_edit(
+                        script.content,
+                        SourceType::mjs(),
+                        start,
+                        symbol_name,
+                        specifier,
+                        is_default,
+                    );
+                }
+            }
+        }
+        return None;
+    }
+
+    if filename.ends_with(".cjs") {
+        return None;
+    }
+
+    plan_js_import_edit(
+        source,
+        source_type_for_filename(filename),
+        0,
+        symbol_name,
+        specifier,
+        is_default,
+    )
+}
+
+fn plan_js_import_edit(
+    slice: &str,
+    source_type: SourceType,
+    base: u32,
+    symbol_name: &str,
+    specifier: &str,
+    is_default: bool,
+) -> Option<IdeTextEdit> {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, slice, source_type).parse();
+
+    let mut last_import_end: Option<u32> = None;
+    let mut last_import_start: Option<u32> = None;
+
+    for stmt in &parsed.program.body {
+        if let Statement::ImportDeclaration(imp) = stmt {
+            last_import_start = Some(imp.span.start);
+            last_import_end = Some(imp.span.end);
+            if !is_default
+                && imp.source.value.as_str() == Some(specifier)
+                && let Some(specs) = &imp.specifiers
+            {
+                let mut last_named_end: Option<u32> = None;
+                for s in specs {
+                    if let ImportDeclarationSpecifier::ImportSpecifier(named) = s {
+                        if named.local.name.as_str() == symbol_name {
+                            // Already imported!
+                            return None;
+                        }
+                        last_named_end = Some(named.span.end);
+                    }
+                }
+                if let Some(pos) = last_named_end {
+                    let abs = pos.saturating_add(base);
+                    return Some(IdeTextEdit {
+                        span: Span::new(abs, abs),
+                        new_text: format!(", {symbol_name}"),
+                    });
+                }
+            }
+        }
+    }
+
+    let import_line = if is_default {
+        format!("import {symbol_name} from \"{specifier}\";")
+    } else {
+        format!("import {{ {symbol_name} }} from \"{specifier}\";")
+    };
+
+    if let Some(end_off) = last_import_end {
+        let indent = last_import_start
+            .map(|start| {
+                let line_start = slice[..start as usize]
+                    .rfind('\n')
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                leading_indent(&slice[line_start..start as usize])
+            })
+            .unwrap_or("");
+        let abs = end_off.saturating_add(base);
+        Some(IdeTextEdit {
+            span: Span::new(abs, abs),
+            new_text: format!("\n{indent}{import_line}"),
+        })
+    } else {
+        // Insert at start of slice (skipping a single leading newline inside HTML `<script type="module">\n`).
+        let mut insert_rel = 0usize;
+        if base > 0 && slice.starts_with('\n') {
+            insert_rel = 1;
+        }
+        let indent = leading_indent(&slice[insert_rel..]);
+        let abs = (insert_rel as u32).saturating_add(base);
+        Some(IdeTextEdit {
+            span: Span::new(abs, abs),
+            new_text: format!("{indent}{import_line}\n"),
+        })
+    }
+}
+
+fn leading_indent(s: &str) -> &str {
+    let len = s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    &s[..len]
+}
+
+/// Generate a JSDoc comment with inferred `@param` and `@returns` types if `cursor` sits on a
+/// function declaration that does not already have JSDoc.
+pub fn plan_generate_jsdoc_edit(
+    source: &str,
+    filename: &str,
+    cursor: u32,
+    bindings: &[BindingInfo],
+) -> Option<(String, IdeTextEdit)> {
+    let type_by_span: HashMap<Span, &str> = bindings
+        .iter()
+        .map(|b| (b.span, b.inferred_type.as_str()))
+        .collect();
+
+    if is_html_filename(filename) {
+        let extracted = extract_html_scripts(source);
+        for entry in extracted.entries {
+            if let ScriptEntry::Inline(script) = entry {
+                let start = script.base_offset;
+                let end = start + script.content.len() as u32;
+                if cursor >= start && cursor <= end {
+                    let st = match script.kind {
+                        ScriptKind::Classic => SourceType::script(),
+                        ScriptKind::Module => SourceType::mjs(),
+                    };
+                    if let Some(res) =
+                        plan_js_jsdoc_edit(source, script.content, st, start, cursor, &type_by_span)
+                    {
+                        return Some(res);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    plan_js_jsdoc_edit(
+        source,
+        source,
+        source_type_for_filename(filename),
+        0,
+        cursor,
+        &type_by_span,
+    )
+}
+
+fn plan_js_jsdoc_edit(
+    full_source: &str,
+    slice: &str,
+    source_type: SourceType,
+    base: u32,
+    cursor: u32,
+    type_by_span: &HashMap<Span, &str>,
+) -> Option<(String, IdeTextEdit)> {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, slice, source_type).parse();
+    if parsed.fatal_error {
+        return None;
+    }
+    let jsdoc = JsdocIndex::from_comments(slice, &parsed.program.comments);
+
+    for stmt in &parsed.program.body {
+        let (fn_name, id_span, params, stmt_start, stmt_end, header_end) = match stmt {
+            Statement::FunctionDeclaration(f) => (
+                f.id.as_ref()
+                    .map(|id| id.name.as_str())
+                    .unwrap_or("function"),
+                f.id.as_ref().map(|id| shift(id.span, base)),
+                Some(&f.params),
+                stmt.span().start,
+                f.span.end,
+                f.body.as_ref().map(|b| b.span.start).unwrap_or(f.span.end),
+            ),
+            Statement::ExportDeclaration(exp) => match &exp.declaration {
+                Declaration::FunctionDeclaration(f) => (
+                    f.id.as_ref()
+                        .map(|id| id.name.as_str())
+                        .unwrap_or("function"),
+                    f.id.as_ref().map(|id| shift(id.span, base)),
+                    Some(&f.params),
+                    stmt.span().start,
+                    f.span.end,
+                    f.body.as_ref().map(|b| b.span.start).unwrap_or(f.span.end),
+                ),
+                _ => ("", None, None, 0, 0, 0),
+            },
+            Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => (
+                    f.id.as_ref()
+                        .map(|id| id.name.as_str())
+                        .unwrap_or("default"),
+                    f.id.as_ref().map(|id| shift(id.span, base)),
+                    Some(&f.params),
+                    stmt.span().start,
+                    f.span.end,
+                    f.body.as_ref().map(|b| b.span.start).unwrap_or(f.span.end),
+                ),
+                _ => ("", None, None, 0, 0, 0),
+            },
+            Statement::VariableDeclaration(v) if v.declarations.len() == 1 => {
+                let d = &v.declarations[0];
+                match (&d.id, &d.init) {
+                    (
+                        BindingPattern::BindingIdentifier(id),
+                        Some(Expression::ArrowFunctionExpression(a)),
+                    ) => (
+                        id.name.as_str(),
+                        Some(shift(id.span, base)),
+                        Some(&a.params),
+                        stmt.span().start,
+                        stmt.span().end,
+                        a.params.span.end,
+                    ),
+                    (
+                        BindingPattern::BindingIdentifier(id),
+                        Some(Expression::FunctionExpression(f)),
+                    ) => (
+                        id.name.as_str(),
+                        Some(shift(id.span, base)),
+                        Some(&f.params),
+                        stmt.span().start,
+                        stmt.span().end,
+                        f.body.as_ref().map(|b| b.span.start).unwrap_or(f.span.end),
+                    ),
+                    _ => ("", None, None, 0, 0, 0),
+                }
+            }
+            _ => ("", None, None, 0, 0, 0),
+        };
+        let Some(params) = params else { continue };
+        let abs_start = stmt_start.saturating_add(base);
+        let abs_end = stmt_end.saturating_add(base);
+        let abs_header_end = header_end.saturating_add(base);
+        if cursor < abs_start || cursor > abs_end {
+            continue;
+        }
+        // Only trigger when cursor is on the function header (before body `{`), and no JSDoc yet.
+        if cursor > abs_header_end || jsdoc.block_at(stmt_start).is_some() {
+            continue;
+        }
+
+        let sig = id_span.and_then(|s| type_by_span.get(&s).copied());
+        let (sig_params, sig_ret) = sig
+            .and_then(split_function_signature)
+            .unwrap_or_else(|| (Vec::new(), String::new()));
+
+        let line_start = full_source[..abs_start as usize]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let indent = leading_indent(&full_source[line_start..abs_start as usize]);
+
+        let mut lines = vec!["/**".to_string()];
+        for (idx, item) in params.items.iter().enumerate() {
+            let pname = match &item.pattern {
+                BindingPattern::BindingIdentifier(id) => id.name.as_str().to_string(),
+                BindingPattern::AssignmentPattern(a) => match &a.left {
+                    BindingPattern::BindingIdentifier(id) => format!("[{}]", id.name.as_str()),
+                    _ => format!("[param{idx}]"),
+                },
+                BindingPattern::ObjectPattern(_) => "options".to_string(),
+                BindingPattern::ArrayPattern(_) => "items".to_string(),
+            };
+            let pty = match &item.pattern {
+                BindingPattern::BindingIdentifier(id) => type_by_span
+                    .get(&shift(id.span, base))
+                    .copied()
+                    .filter(|t| is_informative_hint_type(t)),
+                _ => None,
+            }
+            .or_else(|| {
+                sig_params
+                    .get(idx)
+                    .map(String::as_str)
+                    .filter(|t| is_informative_hint_type(t))
+            })
+            .unwrap_or("any");
+            lines.push(format!("{indent} * @param {{{pty}}} {pname}"));
+        }
+        if is_informative_hint_type(&sig_ret) {
+            lines.push(format!("{indent} * @returns {{{sig_ret}}}"));
+        }
+        lines.push(format!("{indent} */\n{indent}"));
+
+        return Some((
+            format!("Generate JSDoc for `{fn_name}`"),
+            IdeTextEdit {
+                span: Span::new(abs_start, abs_start),
+                new_text: lines.join("\n"),
+            },
+        ));
+    }
+    None
+}
+
+/// Plan `source.organizeImports` (remove unused named import specifiers, sort specifiers inside
+/// `{ ... }`, and sort ESM `import` declarations cleanly: bare packages first, then relative).
+pub fn plan_organize_imports_edit(
+    source: &str,
+    filename: &str,
+    referenced_decl_spans: &BTreeSet<Span>,
+) -> Option<IdeTextEdit> {
+    if is_html_filename(filename) || filename.ends_with(".cjs") {
+        return None;
+    }
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, source_type_for_filename(filename)).parse();
+    if parsed.fatal_error {
+        return None;
+    }
+
+    let mut import_stmts = Vec::new();
+    for stmt in &parsed.program.body {
+        if let Statement::ImportDeclaration(imp) = stmt {
+            import_stmts.push(imp.as_ref());
+        } else if !import_stmts.is_empty() {
+            // Stop at the first non-import statement to avoid touching interleaved side-effect code.
+            break;
+        }
+    }
+    if import_stmts.is_empty() {
+        return None;
+    }
+
+    let block_start = import_stmts.first()?.span.start;
+    let mut block_end = import_stmts.last()?.span.end as usize;
+    if source.as_bytes().get(block_end) == Some(&b'\r') {
+        block_end += 1;
+    }
+    if source.as_bytes().get(block_end) == Some(&b'\n') {
+        block_end += 1;
+    }
+
+    struct RebuiltImport {
+        is_relative: bool,
+        specifier: String,
+        line: String,
+    }
+
+    let mut rebuilt = Vec::new();
+    for imp in import_stmts {
+        let spec = imp.source.value.as_str().unwrap_or("").to_string();
+        let is_relative = spec.starts_with('.');
+        let Some(specifiers) = &imp.specifiers else {
+            // Side-effect import `import "./poly.js";` — preserve verbatim.
+            let raw = &source[imp.span.start as usize..imp.span.end as usize];
+            rebuilt.push(RebuiltImport {
+                is_relative,
+                specifier: spec,
+                line: raw.to_string(),
+            });
+            continue;
+        };
+
+        let mut default_part: Option<String> = None;
+        let mut ns_part: Option<String> = None;
+        let mut named_parts: Vec<String> = Vec::new();
+
+        for s in specifiers {
+            match s {
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
+                    let sp = Span::new(d.local.span.start, d.local.span.end);
+                    if referenced_decl_spans.contains(&sp) {
+                        default_part = Some(d.local.name.as_str().to_string());
+                    }
+                }
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(n) => {
+                    let sp = Span::new(n.local.span.start, n.local.span.end);
+                    if referenced_decl_spans.contains(&sp) {
+                        ns_part = Some(format!("* as {}", n.local.name.as_str()));
+                    }
+                }
+                ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                    let sp = Span::new(named.local.span.start, named.local.span.end);
+                    if referenced_decl_spans.contains(&sp) {
+                        let imported = export_name_str(&named.imported)
+                            .unwrap_or_else(|| named.local.name.as_str().to_string());
+                        let local = named.local.name.as_str();
+                        if imported == local {
+                            named_parts.push(local.to_string());
+                        } else {
+                            named_parts.push(format!("{imported} as {local}"));
+                        }
+                    }
+                }
+            }
+        }
+
+        named_parts.sort();
+        named_parts.dedup();
+
+        let mut clauses = Vec::new();
+        if let Some(def) = default_part {
+            clauses.push(def);
+        }
+        if let Some(ns) = ns_part {
+            clauses.push(ns);
+        }
+        if !named_parts.is_empty() {
+            clauses.push(format!("{{ {} }}", named_parts.join(", ")));
+        }
+        if clauses.is_empty() {
+            // Every binding in this import was unused -> drop it!
+            continue;
+        }
+        rebuilt.push(RebuiltImport {
+            is_relative,
+            specifier: spec.clone(),
+            line: format!("import {} from \"{spec}\";", clauses.join(", ")),
+        });
+    }
+
+    rebuilt.sort_by(|a, b| {
+        a.is_relative
+            .cmp(&b.is_relative)
+            .then_with(|| a.specifier.cmp(&b.specifier))
+            .then_with(|| a.line.cmp(&b.line))
+    });
+
+    let new_text = if rebuilt.is_empty() {
+        String::new()
+    } else {
+        let mut s = rebuilt
+            .into_iter()
+            .map(|r| r.line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        s.push('\n');
+        s
+    };
+
+    let orig_slice = &source[block_start as usize..block_end];
+    if new_text == orig_slice {
+        return None;
+    }
+
+    Some(IdeTextEdit {
+        span: Span::new(block_start, block_end as u32),
+        new_text,
+    })
 }
 
 /// Enclosing call site context for `textDocument/signatureHelp`.
