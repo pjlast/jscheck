@@ -24,9 +24,10 @@ use oxc_ast::ast::{
     TSTypeName, TSTypeOperatorOperator, TSTypeParameterDeclaration, TSTypeQueryExprName,
 };
 use oxc_parser::Parser;
-use oxc_span::SourceType;
+use oxc_span::{GetSpan, SourceType};
 
 use crate::infer::{BindingEntry, ClassMeta};
+use crate::jsdoc::JsdocIndex;
 use crate::module::ModuleSummary;
 
 /// Maximum recursive type-expansion depth before widening to `Dynamic` (AGENTS.md §1.2).
@@ -57,7 +58,121 @@ pub fn analyze_dts_with_imports(
     let _ = filename;
 
     let mut lowerer = DtsLowerer::new(&parsed.program, imports);
-    lowerer.lower_program()
+    let mut summary = lowerer.lower_program();
+
+    if !parsed.program.comments.is_empty() {
+        let jsdoc = JsdocIndex::from_comments(source, &parsed.program.comments);
+        if !jsdoc.is_empty() {
+            let mut decl_docs: BTreeMap<Span, String> = BTreeMap::new();
+            collect_dts_jsdocs(&parsed.program.body, &jsdoc, &mut decl_docs);
+            for (name, &span) in &summary.export_spans {
+                if let Some(doc) = decl_docs.get(&span) {
+                    summary.export_docs.insert(name.clone(), doc.clone());
+                }
+            }
+            for (name, &span) in &summary.global_spans {
+                if let Some(doc) = decl_docs.get(&span) {
+                    summary.global_docs.insert(name.clone(), doc.clone());
+                }
+            }
+        }
+    }
+
+    summary
+}
+
+fn collect_dts_jsdocs(
+    stmts: &[Statement<'_>],
+    jsdoc: &JsdocIndex,
+    out: &mut BTreeMap<Span, String>,
+) {
+    for stmt in stmts {
+        let stmt_doc = jsdoc.markdown_at(stmt.span().start);
+        match stmt {
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id
+                    && let Some(doc) = &stmt_doc
+                {
+                    out.entry(to_span(id.span)).or_insert_with(|| doc.clone());
+                }
+            }
+            Statement::ClassDeclaration(c) => {
+                if let Some(id) = &c.id
+                    && let Some(doc) = &stmt_doc
+                {
+                    out.entry(to_span(id.span)).or_insert_with(|| doc.clone());
+                }
+            }
+            Statement::VariableDeclaration(v) => {
+                for d in &v.declarations {
+                    let doc = jsdoc.markdown_at(d.span.start).or_else(|| stmt_doc.clone());
+                    if let Some(doc) = doc
+                        && let BindingPattern::BindingIdentifier(id) = &d.id
+                    {
+                        out.entry(to_span(id.span)).or_insert(doc);
+                    }
+                }
+            }
+            Statement::TSNamespaceDeclaration(ns) => {
+                if let Some(doc) = &stmt_doc {
+                    out.entry(to_span(ns.id.span))
+                        .or_insert_with(|| doc.clone());
+                }
+            }
+            Statement::TSEnumDeclaration(en) => {
+                if let Some(doc) = &stmt_doc {
+                    out.entry(to_span(en.id.span))
+                        .or_insert_with(|| doc.clone());
+                }
+            }
+            Statement::TSGlobalDeclaration(g) => {
+                collect_dts_jsdocs(&g.body.body, jsdoc, out);
+            }
+            Statement::ExportDeclaration(exp) => match &exp.declaration {
+                Declaration::FunctionDeclaration(f) => {
+                    let doc = stmt_doc.or_else(|| jsdoc.markdown_at(f.span.start));
+                    if let Some(id) = &f.id
+                        && let Some(doc) = doc
+                    {
+                        out.entry(to_span(id.span)).or_insert(doc);
+                    }
+                }
+                Declaration::ClassDeclaration(c) => {
+                    let doc = stmt_doc.or_else(|| jsdoc.markdown_at(c.span.start));
+                    if let Some(id) = &c.id
+                        && let Some(doc) = doc
+                    {
+                        out.entry(to_span(id.span)).or_insert(doc);
+                    }
+                }
+                Declaration::VariableDeclaration(v) => {
+                    let v_doc = stmt_doc.or_else(|| jsdoc.markdown_at(v.span.start));
+                    for d in &v.declarations {
+                        let doc = jsdoc.markdown_at(d.span.start).or_else(|| v_doc.clone());
+                        if let Some(doc) = doc
+                            && let BindingPattern::BindingIdentifier(id) = &d.id
+                        {
+                            out.entry(to_span(id.span)).or_insert(doc);
+                        }
+                    }
+                }
+                Declaration::TSNamespaceDeclaration(ns) => {
+                    let doc = stmt_doc.or_else(|| jsdoc.markdown_at(ns.span.start));
+                    if let Some(doc) = doc {
+                        out.entry(to_span(ns.id.span)).or_insert(doc);
+                    }
+                }
+                Declaration::TSEnumDeclaration(en) => {
+                    let doc = stmt_doc.or_else(|| jsdoc.markdown_at(en.span.start));
+                    if let Some(doc) = doc {
+                        out.entry(to_span(en.id.span)).or_insert(doc);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
 }
 
 /// Parse and lower a single TypeScript type expression string (e.g. from a JSDoc `{T}` tag)

@@ -318,12 +318,16 @@ impl LspServer {
         let map = LineMap::new(&source);
         let offset = map.position_to_offset(position);
 
-        let (ty, span) = self.workspace.hover_at(&path, offset)?;
-        let range = map.span_to_range(span);
+        let info = self.workspace.hover_info_at(&path, offset)?;
+        let range = map.span_to_range(info.span);
+        let value = match info.doc {
+            Some(doc) => format!("```js\n{}\n```\n\n---\n\n{doc}", info.ty),
+            None => format!("```js\n{}\n```", info.ty),
+        };
         Some(Hover {
             contents: HoverContents::Markup(MarkupContent {
                 kind: MarkupKind::Markdown,
-                value: format!("```js\n{ty}\n```"),
+                value,
             }),
             range: Some(range),
         })
@@ -414,6 +418,12 @@ impl LspServer {
                     CompletionKind::Variable => CompletionItemKind::VARIABLE,
                 }),
                 detail: Some(entry.detail),
+                documentation: entry.doc.map(|doc| {
+                    lsp_types::Documentation::MarkupContent(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: doc,
+                    })
+                }),
                 ..CompletionItem::default()
             })
             .collect();

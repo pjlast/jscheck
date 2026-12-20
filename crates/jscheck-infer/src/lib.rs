@@ -6,9 +6,12 @@ pub mod dts;
 mod frontend;
 pub mod html;
 mod infer;
+pub mod jsdoc;
 mod module;
 mod narrow;
 pub mod test_harness;
+
+use std::collections::BTreeMap;
 
 use jscheck_types::{Span, TypeConflict, TypeMember};
 
@@ -69,6 +72,8 @@ pub struct BindingInfo {
     pub span: Span,
     pub scope_id: u32,
     pub inferred_type: String,
+    /// Leading JSDoc Markdown documentation attached to this binding's declaration, if any.
+    pub doc: Option<String>,
 }
 
 /// A resolved identifier reference pointing to a lexical declaration in the same script/module.
@@ -111,6 +116,8 @@ pub struct AnalysisResult {
     pub import_links: Vec<ImportLink>,
     /// Available global bindings in scope (builtins + classic script globals) for completion.
     pub global_completions: Vec<(String, String)>,
+    /// Leading JSDoc Markdown documentation indexed by declaration span.
+    pub docs_by_decl_span: BTreeMap<Span, String>,
     pub diagnostics: Vec<Diagnostic>,
     pub type_conflicts: Vec<TypeConflict>,
     pub fatal_parse_error: bool,
@@ -154,6 +161,23 @@ impl AnalysisResult {
     /// Find an import link matching a local declaration span.
     pub fn import_link_for_decl(&self, decl_span: Span) -> Option<&ImportLink> {
         self.import_links.iter().find(|l| l.local_span == decl_span)
+    }
+
+    /// Look up leading JSDoc Markdown documentation for the declaration or reference at `offset`.
+    pub fn doc_for_offset(&self, offset: u32) -> Option<&str> {
+        if let Some(r) = self.reference_at_offset(offset)
+            && let Some(doc) = self.docs_by_decl_span.get(&r.target_span)
+        {
+            return Some(doc.as_str());
+        }
+        self.bindings
+            .iter()
+            .find(|b| b.span.start <= offset && offset < b.span.end)
+            .and_then(|b| {
+                b.doc
+                    .as_deref()
+                    .or_else(|| self.docs_by_decl_span.get(&b.span).map(String::as_str))
+            })
     }
 }
 

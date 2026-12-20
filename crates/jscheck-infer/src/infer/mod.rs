@@ -538,6 +538,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                         span,
                         scope_id,
                         inferred_type,
+                        doc: None,
                     });
                 }
             }

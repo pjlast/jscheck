@@ -44,6 +44,10 @@ pub struct ModuleSummary {
     pub export_spans: BTreeMap<String, Span>,
     /// Declaration byte spans of top-level classic script globals in the defining file.
     pub global_spans: BTreeMap<String, Span>,
+    /// Leading JSDoc Markdown documentation for exported symbols (including `"default"`).
+    pub export_docs: BTreeMap<String, String>,
+    /// Leading JSDoc Markdown documentation for top-level classic script / ambient globals.
+    pub global_docs: BTreeMap<String, String>,
     /// Deterministic structural signature of all exported and global types.
     ///
     /// When a file is re-analyzed after an edit and `fingerprint` is unchanged, dependent
@@ -154,6 +158,8 @@ impl ModuleSummary {
             class_meta: out_class_meta,
             export_spans,
             global_spans,
+            export_docs: BTreeMap::new(),
+            global_docs: BTreeMap::new(),
             fingerprint,
         }
     }
@@ -166,6 +172,16 @@ impl ModuleSummary {
     /// Look up the declaration span of a top-level classic script global.
     pub fn global_span(&self, name: &str) -> Option<Span> {
         self.global_spans.get(name).copied()
+    }
+
+    /// Look up leading JSDoc Markdown documentation for an exported symbol.
+    pub fn export_doc(&self, name: &str) -> Option<&str> {
+        self.export_docs.get(name).map(String::as_str)
+    }
+
+    /// Look up leading JSDoc Markdown documentation for a classic script or ambient global.
+    pub fn global_doc(&self, name: &str) -> Option<&str> {
+        self.global_docs.get(name).map(String::as_str)
     }
 
     /// Names of ESM named exports captured in this summary.

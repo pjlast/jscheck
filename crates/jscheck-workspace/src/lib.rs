@@ -34,12 +34,22 @@ pub enum CompletionKind {
     Variable,
 }
 
+/// Rich hover response combining the simplified inferred type, source span, and optional
+/// JSDoc Markdown documentation.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct HoverInfo {
+    pub ty: String,
+    pub span: Span,
+    pub doc: Option<String>,
+}
+
 /// A single editor completion item produced from inferred structural types and lexical scope.
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
 pub struct CompletionEntry {
     pub label: String,
     pub detail: String,
     pub kind: CompletionKind,
+    pub doc: Option<String>,
 }
 
 /// Multi-file analyzer managing module resolution, HTML `<script src="...">` chaining,
@@ -207,6 +217,100 @@ impl Workspace {
         let res = self.analyze_file_ref(&norm).ok()?;
         res.type_at_offset(offset)
             .map(|(ty, span)| (ty.to_string(), span))
+    }
+
+    /// Look up the simplified inferred hover type, span, and leading JSDoc Markdown documentation
+    /// (supporting local declarations, cross-file imports, HTML `<script src>`, and `.d.ts` files).
+    pub fn hover_info_at(&mut self, path: impl AsRef<Path>, offset: u32) -> Option<HoverInfo> {
+        let norm = normalize_path(path.as_ref(), Some(&self.root));
+        let (ty, span, local_doc, import_link, global_ref_name) = {
+            let res = self.analyze_file_ref(&norm).ok()?;
+            let (ty, span) = res.type_at_offset(offset)?;
+            let local_doc = res.doc_for_offset(offset).map(str::to_string);
+            let decl = res
+                .reference_at_offset(offset)
+                .map(|r| r.target_span)
+                .or_else(|| {
+                    res.bindings
+                        .iter()
+                        .find(|b| b.span.start <= offset && offset < b.span.end)
+                        .map(|b| b.span)
+                });
+            let link = decl.and_then(|d| res.import_link_for_decl(d).cloned());
+            let gref = res
+                .global_reference_at_offset(offset)
+                .map(|g| g.name.clone());
+            (ty.to_string(), span, local_doc, link, gref)
+        };
+
+        let mut doc = local_doc;
+        if doc.is_none()
+            && let Some(link) = import_link
+        {
+            let import_map = self.html_import_map_for(&norm);
+            if let Some(target_path) =
+                self.resolve_js_specifier(&norm, &link.specifier, import_map.as_ref())
+            {
+                if !self.summaries.contains_key(&target_path) {
+                    let _ = self.check_file(&target_path);
+                }
+                doc = self.summaries.get(&target_path).and_then(|summary| {
+                    match &link.imported_name {
+                        Some(name) => summary
+                            .export_doc(name)
+                            .or_else(|| summary.global_doc(name))
+                            .map(str::to_string),
+                        None => None,
+                    }
+                });
+            }
+        }
+        if doc.is_none()
+            && let Some(gref_name) = global_ref_name
+        {
+            doc = self.find_global_doc(&norm, &gref_name);
+        }
+
+        Some(HoverInfo { ty, span, doc })
+    }
+
+    fn find_global_doc(&mut self, from_file: &Path, name: &str) -> Option<String> {
+        if is_html_filename(from_file.to_string_lossy().as_ref())
+            && let Ok(source) = self.read_file_content(from_file)
+        {
+            let extracted = extract_html_scripts(&source);
+            let mut ext_paths = Vec::new();
+            for entry in extracted.entries {
+                if let ScriptEntry::External {
+                    kind: ScriptKind::Classic,
+                    src,
+                    ..
+                } = entry
+                    && let Some(dep_path) = self.resolve_html_script_src(from_file, &src)
+                {
+                    ext_paths.push(dep_path);
+                }
+            }
+            for dep_path in ext_paths.into_iter().rev() {
+                if let Some(doc) = self
+                    .summaries
+                    .get(&dep_path)
+                    .and_then(|s| s.global_doc(name))
+                {
+                    return Some(doc.to_string());
+                }
+            }
+        }
+        for dts_path in self.discover_ambient_dts_paths() {
+            if let Some(doc) = self
+                .summaries
+                .get(&dts_path)
+                .and_then(|s| s.global_doc(name))
+            {
+                return Some(doc.to_string());
+            }
+        }
+        None
     }
 
     /// Resolve go-to-definition at UTF-8 byte `offset` in `path` (supports local bindings,
@@ -505,6 +609,7 @@ impl Workspace {
                         MemberKind::Method => CompletionKind::Method,
                         MemberKind::Property => CompletionKind::Property,
                     },
+                    doc: None,
                 })
                 .collect();
         }
@@ -521,24 +626,44 @@ impl Workspace {
 
         for (name, ty) in &res.global_completions {
             if prefix_lower.is_empty() || name.to_ascii_lowercase().starts_with(&prefix_lower) {
+                let doc = self.find_global_doc(&norm, name);
                 by_name.insert(
                     name.clone(),
                     CompletionEntry {
                         label: name.clone(),
                         detail: ty.clone(),
                         kind: classify_completion_kind(name, ty),
+                        doc,
                     },
                 );
             }
         }
+        let import_map = self.html_import_map_for(&norm);
         for b in &res.bindings {
             if prefix_lower.is_empty() || b.name.to_ascii_lowercase().starts_with(&prefix_lower) {
+                let mut doc = b.doc.clone();
+                if doc.is_none()
+                    && let Some(link) = res.import_link_for_decl(b.span)
+                    && let Some(target_path) =
+                        self.resolve_js_specifier(&norm, &link.specifier, import_map.as_ref())
+                {
+                    doc = self.summaries.get(&target_path).and_then(|summary| {
+                        match &link.imported_name {
+                            Some(name) => summary
+                                .export_doc(name)
+                                .or_else(|| summary.global_doc(name))
+                                .map(str::to_string),
+                            None => None,
+                        }
+                    });
+                }
                 by_name.insert(
                     b.name.clone(),
                     CompletionEntry {
                         label: b.name.clone(),
                         detail: b.inferred_type.clone(),
                         kind: classify_completion_kind(&b.name, &b.inferred_type),
+                        doc,
                     },
                 );
             }
@@ -1660,5 +1785,69 @@ if (el) {
         assert!(labels.contains(&"version"), "got: {comps:?}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn surfaces_jsdoc_prose_in_local_cross_file_dts_and_html_hover_and_completion() {
+        let mut ws = Workspace::new("/jsdoc-proj");
+        let math_dts = r#"
+/**
+ * Linearly interpolates between `a` and `b`.
+ * @param {number} a - Start value
+ * @param {number} b - End value
+ * @returns {number} Interpolated number
+ */
+export function lerp(a: number, b: number, t: number): number;
+"#;
+        ws.set_overlay("math.d.ts", math_dts);
+
+        let app_src = r#"import { lerp } from "./math.d.ts";
+
+/** Greets a user by display name. */
+function greet(name) {
+  return "Hello, " + name;
+}
+
+const r = lerp(0, 10, 0.5);
+const g = greet("Ada");
+"#;
+        let app_path = ws.set_overlay("app.js", app_src);
+
+        // 1. Cross-file `.d.ts` JSDoc appears when hovering `lerp(...)` in `app.js`!
+        let lerp_off = app_src.find("lerp(0").unwrap() as u32;
+        let lerp_hover = ws
+            .hover_info_at(&app_path, lerp_off)
+            .expect("expected lerp hover");
+        let lerp_doc = lerp_hover.doc.expect("expected cross-file d.ts JSDoc");
+        assert!(
+            lerp_doc.contains("Linearly interpolates"),
+            "got: {lerp_doc}"
+        );
+        assert!(
+            lerp_doc.contains("`@param` `a` — Start value"),
+            "got: {lerp_doc}"
+        );
+
+        // 2. Local JS JSDoc appears when hovering `greet(...)`!
+        let greet_off = app_src.find("greet(\"Ada\")").unwrap() as u32;
+        let greet_hover = ws
+            .hover_info_at(&app_path, greet_off)
+            .expect("expected greet hover");
+        assert_eq!(
+            greet_hover.doc.as_deref(),
+            Some("Greets a user by display name.")
+        );
+
+        // 3. Identifier completions include JSDoc documentation for both local & imported symbols!
+        let comp_off = app_src.find("greet(\"Ada\")").unwrap() as u32 + 2;
+        let comps = ws.completions_at(&app_path, comp_off);
+        let greet_item = comps
+            .iter()
+            .find(|c| c.label == "greet")
+            .expect("expected greet completion");
+        assert_eq!(
+            greet_item.doc.as_deref(),
+            Some("Greets a user by display name.")
+        );
     }
 }

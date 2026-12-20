@@ -9,6 +9,7 @@ use oxc_span::{GetSpan, SourceType};
 
 use crate::html::{ScriptEntry, ScriptKind, extract_html_scripts, is_html_filename};
 use crate::infer::{ScriptEnv, infer_program_with_env};
+use crate::jsdoc::JsdocIndex;
 use crate::module::ModuleSummary;
 use crate::{AnalysisResult, Diagnostic, GlobalReference, SymbolReference};
 
@@ -250,6 +251,7 @@ pub fn analyze_html_with_ambient(
                 combined.references.extend(part.references);
                 combined.global_references.extend(part.global_references);
                 combined.import_links.extend(part.import_links);
+                combined.docs_by_decl_span.extend(part.docs_by_decl_span);
                 if !part.global_completions.is_empty() {
                     combined.global_completions = part.global_completions;
                 }
@@ -315,6 +317,7 @@ fn analyze_js_slice(
     let mut global_references = Vec::new();
     let mut import_links = Vec::new();
     let mut global_completions = Vec::new();
+    let mut docs_by_decl_span = BTreeMap::new();
     let mut type_conflicts = Vec::new();
     let mut summary = ModuleSummary::default();
 
@@ -380,6 +383,38 @@ fn analyze_js_slice(
         diagnostics.extend(inferred.diagnostics);
         type_conflicts = inferred.type_conflicts;
         summary = inferred.summary;
+
+        // Collect leading JSDoc Markdown prose for local hover/completions & exported summaries.
+        if (options.collect_hovers || options.collect_bindings || options.collect_summary)
+            && !parsed.program.comments.is_empty()
+        {
+            let jsdoc_index = JsdocIndex::from_comments(source, &parsed.program.comments);
+            if !jsdoc_index.is_empty() {
+                collect_program_jsdocs(
+                    &parsed.program.body,
+                    &jsdoc_index,
+                    base_offset,
+                    &mut docs_by_decl_span,
+                );
+                for b in &mut bindings {
+                    if let Some(doc) = docs_by_decl_span.get(&b.span) {
+                        b.doc = Some(doc.clone());
+                    }
+                }
+                if options.collect_summary {
+                    for (name, &span) in &summary.export_spans {
+                        if let Some(doc) = docs_by_decl_span.get(&span) {
+                            summary.export_docs.insert(name.clone(), doc.clone());
+                        }
+                    }
+                    for (name, &span) in &summary.global_spans {
+                        if let Some(doc) = docs_by_decl_span.get(&span) {
+                            summary.global_docs.insert(name.clone(), doc.clone());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     (
@@ -391,12 +426,131 @@ fn analyze_js_slice(
             global_references,
             import_links,
             global_completions,
+            docs_by_decl_span,
             diagnostics,
             type_conflicts,
             fatal_parse_error: parsed.fatal_error,
         },
         summary,
     )
+}
+
+fn collect_program_jsdocs(
+    stmts: &[oxc_ast::ast::Statement<'_>],
+    jsdoc: &JsdocIndex,
+    base_offset: u32,
+    out: &mut BTreeMap<Span, String>,
+) {
+    use oxc_ast::ast::{BindingPattern, Declaration, ExportDefaultDeclarationKind, Statement};
+
+    let record = |raw_span: oxc_span::Span, doc: &str, out: &mut BTreeMap<Span, String>| {
+        let shifted = shift_span(Span::new(raw_span.start, raw_span.end), base_offset);
+        out.entry(shifted).or_insert_with(|| doc.to_string());
+    };
+
+    for stmt in stmts {
+        let stmt_doc = jsdoc.markdown_at(stmt.span().start);
+        match stmt {
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id
+                    && let Some(doc) = &stmt_doc
+                {
+                    record(id.span, doc, out);
+                }
+                if let Some(body) = &f.body {
+                    collect_program_jsdocs(&body.statements, jsdoc, base_offset, out);
+                }
+            }
+            Statement::ClassDeclaration(c) => {
+                if let Some(id) = &c.id
+                    && let Some(doc) = &stmt_doc
+                {
+                    record(id.span, doc, out);
+                }
+            }
+            Statement::VariableDeclaration(v) => {
+                for decl in &v.declarations {
+                    let doc = jsdoc
+                        .markdown_at(decl.span.start)
+                        .or_else(|| stmt_doc.clone());
+                    if let Some(doc) = doc
+                        && let BindingPattern::BindingIdentifier(id) = &decl.id
+                    {
+                        record(id.span, &doc, out);
+                    }
+                }
+            }
+            Statement::ExportDeclaration(exp) => match &exp.declaration {
+                Declaration::FunctionDeclaration(f) => {
+                    let doc = stmt_doc.or_else(|| jsdoc.markdown_at(f.span.start));
+                    if let Some(id) = &f.id
+                        && let Some(doc) = &doc
+                    {
+                        record(id.span, doc, out);
+                    }
+                    if let Some(body) = &f.body {
+                        collect_program_jsdocs(&body.statements, jsdoc, base_offset, out);
+                    }
+                }
+                Declaration::ClassDeclaration(c) => {
+                    let doc = stmt_doc.or_else(|| jsdoc.markdown_at(c.span.start));
+                    if let Some(id) = &c.id
+                        && let Some(doc) = &doc
+                    {
+                        record(id.span, doc, out);
+                    }
+                }
+                Declaration::VariableDeclaration(v) => {
+                    let v_doc = stmt_doc.or_else(|| jsdoc.markdown_at(v.span.start));
+                    for decl in &v.declarations {
+                        let doc = jsdoc.markdown_at(decl.span.start).or_else(|| v_doc.clone());
+                        if let Some(doc) = doc
+                            && let BindingPattern::BindingIdentifier(id) = &decl.id
+                        {
+                            record(id.span, &doc, out);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(exp) => {
+                if let Some(doc) = stmt_doc {
+                    match &exp.declaration {
+                        ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                            if let Some(id) = &f.id {
+                                record(id.span, &doc, out);
+                            }
+                            record(f.span, &doc, out);
+                        }
+                        ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                            if let Some(id) = &c.id {
+                                record(id.span, &doc, out);
+                            }
+                            record(c.span, &doc, out);
+                        }
+                        _ => {
+                            record(exp.span, &doc, out);
+                        }
+                    }
+                }
+            }
+            Statement::BlockStatement(b) => {
+                collect_program_jsdocs(&b.body, jsdoc, base_offset, out);
+            }
+            Statement::IfStatement(i) => {
+                collect_program_jsdocs(
+                    std::slice::from_ref(&i.consequent),
+                    jsdoc,
+                    base_offset,
+                    out,
+                );
+                if let Some(alt) = &i.alternate {
+                    collect_program_jsdocs(std::slice::from_ref(alt), jsdoc, base_offset, out);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn shift_span(span: Span, base_offset: u32) -> Span {
