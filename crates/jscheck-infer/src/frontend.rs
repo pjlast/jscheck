@@ -131,8 +131,23 @@ pub fn analyze_module_with_options(
     imports: &HashMap<String, &ModuleSummary>,
     options: AnalyzeOptions,
 ) -> (AnalysisResult, ModuleSummary) {
+    analyze_module_with_ambient(source, filename, imports, &[], options)
+}
+
+/// Analyze a single JavaScript module or script with explicit [`AnalyzeOptions`] and
+/// optional ambient `.d.ts` global summaries injected into the environment.
+pub fn analyze_module_with_ambient(
+    source: &str,
+    filename: &str,
+    imports: &HashMap<String, &ModuleSummary>,
+    ambient_globals: &[&ModuleSummary],
+    options: AnalyzeOptions,
+) -> (AnalysisResult, ModuleSummary) {
     let source_type = source_type_for_filename(filename);
     let mut env = ScriptEnv::with_builtins(options.include_dom);
+    for &ambient in ambient_globals {
+        env.inject_classic_script_summary(ambient);
+    }
     analyze_js_slice(
         source,
         source_type,
@@ -172,9 +187,24 @@ pub fn analyze_html_with_options(
     module_imports: &HashMap<String, &ModuleSummary>,
     options: AnalyzeOptions,
 ) -> AnalysisResult {
+    analyze_html_with_ambient(html, external_scripts, module_imports, &[], options)
+}
+
+/// Analyze an HTML document with explicit [`AnalyzeOptions`] and optional ambient `.d.ts`
+/// global summaries (e.g., workspace `globals.d.ts` typing CDN `<script>` libraries).
+pub fn analyze_html_with_ambient(
+    html: &str,
+    external_scripts: &HashMap<String, &ModuleSummary>,
+    module_imports: &HashMap<String, &ModuleSummary>,
+    ambient_globals: &[&ModuleSummary],
+    options: AnalyzeOptions,
+) -> AnalysisResult {
     let extracted = extract_html_scripts(html);
     let mut combined = AnalysisResult::default();
     let mut shared_env = ScriptEnv::with_builtins(true);
+    for &ambient in ambient_globals {
+        shared_env.inject_classic_script_summary(ambient);
+    }
 
     for entry in extracted.entries {
         match entry {
@@ -392,7 +422,9 @@ fn convert_oxc_diagnostic(err: &OxcDiagnostic, base_offset: u32) -> Diagnostic {
 }
 
 pub(crate) fn source_type_for_filename(filename: &str) -> SourceType {
-    if filename.ends_with(".cjs") {
+    if crate::dts::is_dts_filename(filename) {
+        SourceType::d_ts()
+    } else if filename.ends_with(".cjs") {
         SourceType::cjs()
     } else if filename.ends_with(".mjs") {
         SourceType::mjs()

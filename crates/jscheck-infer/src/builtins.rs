@@ -4,10 +4,21 @@
 //! rather than surrendering to silent `any` (see `AGENTS.md` §1.3).
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 
 use jscheck_types::{ClassId, Solver, Span, TypeId, TypeScheme};
 
+use crate::dts::analyze_dts_source;
 use crate::infer::BindingEntry;
+use crate::module::ModuleSummary;
+
+static DOM_LIB_SUMMARY: OnceLock<ModuleSummary> = OnceLock::new();
+
+/// Built-in browser DOM & Web Platform API declarations compiled once from `libs/dom.d.ts`.
+pub(crate) fn dom_lib_summary() -> &'static ModuleSummary {
+    DOM_LIB_SUMMARY
+        .get_or_init(|| analyze_dts_source(include_str!("libs/dom.d.ts"), "lib.dom.d.ts"))
+}
 
 fn insert_mono(globals: &mut HashMap<String, BindingEntry>, name: &str, ty: TypeId) {
     globals
@@ -21,13 +32,11 @@ fn insert_poly(globals: &mut HashMap<String, BindingEntry>, name: &str, body: Ty
         .or_insert(BindingEntry::Poly(TypeScheme { level: 0, body }));
 }
 
-/// Populate core JavaScript global bindings (and browser/DOM globals when `include_dom` is true)
-/// into `globals` and `global_classes`.
+/// Populate core JavaScript global bindings into `globals` and `global_classes`.
 pub(crate) fn populate_builtins(
     solver: &mut Solver,
     globals: &mut HashMap<String, BindingEntry>,
     global_classes: &mut HashMap<String, ClassId>,
-    include_dom: bool,
 ) {
     let span = Span::default();
     let num = solver.arena.number();
@@ -258,218 +267,4 @@ pub(crate) fn populate_builtins(
         .arena
         .func_with_rest(vec![], Some(unknown), prom_resp);
     insert_mono(globals, "fetch", fetch_fn);
-
-    if include_dom {
-        populate_dom_globals(solver, globals, global_classes);
-    }
-}
-
-fn populate_dom_globals(
-    solver: &mut Solver,
-    globals: &mut HashMap<String, BindingEntry>,
-    global_classes: &mut HashMap<String, ClassId>,
-) {
-    let span = Span::default();
-    let num = solver.arena.number();
-    let str_ty = solver.arena.string();
-    let bool_ty = solver.arena.boolean();
-    let null_ty = solver.arena.null();
-    let undef = solver.arena.undefined();
-    let unknown = solver.arena.unknown();
-    let dynamic = solver.arena.dynamic();
-
-    let fn_to_num = solver.arena.func_with_rest(vec![], Some(unknown), num);
-    let fn_to_undef = solver.arena.func_with_rest(vec![], Some(unknown), undef);
-    let fn_to_bool = solver.arena.func_with_rest(vec![], Some(unknown), bool_ty);
-    let str_or_null = solver.arena.union(vec![str_ty, null_ty]);
-    let fn_to_str_or_null = solver
-        .arena
-        .func_with_rest(vec![], Some(unknown), str_or_null);
-
-    let elem_cid = solver.arena.alloc_class("HTMLElement", None);
-    global_classes
-        .entry("HTMLElement".to_string())
-        .or_insert(elem_cid);
-    let event_cid = solver.arena.alloc_class("Event", None);
-    global_classes
-        .entry("Event".to_string())
-        .or_insert(event_cid);
-
-    let (_, elem_self_var) = solver.arena.fresh_var(0, span);
-    let elem_or_null = solver.arena.union(vec![elem_self_var, null_ty]);
-    let elem_arr = solver.arena.array(elem_self_var);
-
-    // Event
-    let mut event_fields = BTreeMap::new();
-    event_fields.insert("type".to_string(), str_ty);
-    event_fields.insert("target".to_string(), elem_or_null);
-    event_fields.insert("currentTarget".to_string(), elem_or_null);
-    event_fields.insert("preventDefault".to_string(), fn_to_undef);
-    event_fields.insert("stopPropagation".to_string(), fn_to_undef);
-    event_fields.insert("key".to_string(), str_ty);
-    event_fields.insert("code".to_string(), str_ty);
-    event_fields.insert("clientX".to_string(), num);
-    event_fields.insert("clientY".to_string(), num);
-    let event_inst = solver.arena.class_instance(event_fields, event_cid);
-    let event_cb = solver.arena.func(vec![event_inst], unknown);
-    let add_listener_fn = solver
-        .arena
-        .func_with_rest(vec![str_ty, event_cb], Some(unknown), undef);
-
-    // classList
-    let mut class_list_fields = BTreeMap::new();
-    class_list_fields.insert("add".to_string(), fn_to_undef);
-    class_list_fields.insert("remove".to_string(), fn_to_undef);
-    class_list_fields.insert("toggle".to_string(), fn_to_bool);
-    class_list_fields.insert("contains".to_string(), fn_to_bool);
-    let class_list_obj = solver.arena.object(class_list_fields, false);
-
-    // HTMLElement
-    let mut elem_fields = BTreeMap::new();
-    elem_fields.insert("id".to_string(), str_ty);
-    elem_fields.insert("tagName".to_string(), str_ty);
-    elem_fields.insert("className".to_string(), str_ty);
-    elem_fields.insert("innerHTML".to_string(), str_ty);
-    elem_fields.insert("innerText".to_string(), str_ty);
-    elem_fields.insert("textContent".to_string(), str_or_null);
-    elem_fields.insert("value".to_string(), str_ty);
-    elem_fields.insert("href".to_string(), str_ty);
-    elem_fields.insert("src".to_string(), str_ty);
-    elem_fields.insert("disabled".to_string(), bool_ty);
-    elem_fields.insert("checked".to_string(), bool_ty);
-    elem_fields.insert("hidden".to_string(), bool_ty);
-    elem_fields.insert("style".to_string(), dynamic);
-    elem_fields.insert("dataset".to_string(), dynamic);
-    elem_fields.insert("classList".to_string(), class_list_obj);
-    elem_fields.insert("children".to_string(), elem_arr);
-    elem_fields.insert("parentElement".to_string(), elem_or_null);
-    elem_fields.insert("addEventListener".to_string(), add_listener_fn);
-    elem_fields.insert("removeEventListener".to_string(), fn_to_undef);
-    elem_fields.insert(
-        "querySelector".to_string(),
-        solver.arena.func(vec![str_ty], elem_or_null),
-    );
-    elem_fields.insert(
-        "querySelectorAll".to_string(),
-        solver.arena.func(vec![str_ty], elem_arr),
-    );
-    elem_fields.insert("getAttribute".to_string(), fn_to_str_or_null);
-    elem_fields.insert("setAttribute".to_string(), fn_to_undef);
-    elem_fields.insert("removeAttribute".to_string(), fn_to_undef);
-    elem_fields.insert(
-        "appendChild".to_string(),
-        solver.arena.func(vec![unknown], elem_self_var),
-    );
-    elem_fields.insert("remove".to_string(), fn_to_undef);
-    elem_fields.insert("focus".to_string(), fn_to_undef);
-    elem_fields.insert("blur".to_string(), fn_to_undef);
-    elem_fields.insert("click".to_string(), fn_to_undef);
-    elem_fields.insert("width".to_string(), num);
-    elem_fields.insert("height".to_string(), num);
-    elem_fields.insert("clientWidth".to_string(), num);
-    elem_fields.insert("clientHeight".to_string(), num);
-    elem_fields.insert(
-        "getContext".to_string(),
-        solver.arena.func_with_rest(vec![], Some(unknown), dynamic),
-    );
-
-    // Keep `HTMLElement` open so tag-specific DOM APIs (`HTMLCanvasElement`, `HTMLVideoElement`,
-    // `HTMLInputElement`, custom elements) never trigger false-positive `undefined` errors.
-    let elem_inst = solver
-        .arena
-        .class_instance_open(elem_fields, elem_cid, true);
-    solver.constrain(elem_inst, elem_self_var, span);
-
-    // Storage (`localStorage` / `sessionStorage`)
-    let mut storage_fields = BTreeMap::new();
-    storage_fields.insert("getItem".to_string(), fn_to_str_or_null);
-    storage_fields.insert("setItem".to_string(), fn_to_undef);
-    storage_fields.insert("removeItem".to_string(), fn_to_undef);
-    storage_fields.insert("clear".to_string(), fn_to_undef);
-    storage_fields.insert("length".to_string(), num);
-    let storage_obj = solver.arena.object(storage_fields, false);
-
-    // Location
-    let mut loc_fields = BTreeMap::new();
-    for prop in [
-        "href", "origin", "protocol", "host", "hostname", "port", "pathname", "search", "hash",
-    ] {
-        loc_fields.insert(prop.to_string(), str_ty);
-    }
-    loc_fields.insert("reload".to_string(), fn_to_undef);
-    loc_fields.insert("assign".to_string(), fn_to_undef);
-    loc_fields.insert("replace".to_string(), fn_to_undef);
-    let loc_obj = solver.arena.object(loc_fields, false);
-
-    // Document
-    let mut doc_fields = BTreeMap::new();
-    doc_fields.insert(
-        "getElementById".to_string(),
-        solver.arena.func(vec![str_ty], elem_or_null),
-    );
-    doc_fields.insert(
-        "querySelector".to_string(),
-        solver.arena.func(vec![str_ty], elem_or_null),
-    );
-    doc_fields.insert(
-        "querySelectorAll".to_string(),
-        solver.arena.func(vec![str_ty], elem_arr),
-    );
-    doc_fields.insert(
-        "createElement".to_string(),
-        solver.arena.func(vec![str_ty], elem_inst),
-    );
-    doc_fields.insert("body".to_string(), elem_inst);
-    doc_fields.insert("head".to_string(), elem_inst);
-    doc_fields.insert("documentElement".to_string(), elem_inst);
-    doc_fields.insert("title".to_string(), str_ty);
-    doc_fields.insert("cookie".to_string(), str_ty);
-    doc_fields.insert("readyState".to_string(), str_ty);
-    doc_fields.insert("addEventListener".to_string(), add_listener_fn);
-    doc_fields.insert("removeEventListener".to_string(), fn_to_undef);
-    let doc_obj = solver.arena.object(doc_fields, true);
-
-    // Window
-    let mut win_fields = BTreeMap::new();
-    win_fields.insert("document".to_string(), doc_obj);
-    win_fields.insert("location".to_string(), loc_obj);
-    win_fields.insert("localStorage".to_string(), storage_obj);
-    win_fields.insert("sessionStorage".to_string(), storage_obj);
-    win_fields.insert("innerWidth".to_string(), num);
-    win_fields.insert("innerHeight".to_string(), num);
-    win_fields.insert("alert".to_string(), fn_to_undef);
-    win_fields.insert("confirm".to_string(), fn_to_bool);
-    win_fields.insert("prompt".to_string(), fn_to_str_or_null);
-    win_fields.insert("addEventListener".to_string(), add_listener_fn);
-    win_fields.insert("removeEventListener".to_string(), fn_to_undef);
-    win_fields.insert("requestAnimationFrame".to_string(), fn_to_num);
-    let win_obj = solver.arena.object(win_fields, true);
-
-    globals
-        .entry("document".to_string())
-        .or_insert(BindingEntry::Mono(doc_obj));
-    globals
-        .entry("window".to_string())
-        .or_insert(BindingEntry::Mono(win_obj));
-    globals
-        .entry("location".to_string())
-        .or_insert(BindingEntry::Mono(loc_obj));
-    globals
-        .entry("localStorage".to_string())
-        .or_insert(BindingEntry::Mono(storage_obj));
-    globals
-        .entry("sessionStorage".to_string())
-        .or_insert(BindingEntry::Mono(storage_obj));
-    globals
-        .entry("alert".to_string())
-        .or_insert(BindingEntry::Mono(fn_to_undef));
-    globals
-        .entry("confirm".to_string())
-        .or_insert(BindingEntry::Mono(fn_to_bool));
-    globals
-        .entry("prompt".to_string())
-        .or_insert(BindingEntry::Mono(fn_to_str_or_null));
-    globals
-        .entry("requestAnimationFrame".to_string())
-        .or_insert(BindingEntry::Mono(fn_to_num));
 }

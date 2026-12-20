@@ -182,6 +182,12 @@ impl ModuleSummary {
     pub fn global_names(&self) -> Vec<&str> {
         self.globals.keys().map(String::as_str).collect()
     }
+
+    /// Returns `true` if this summary exposes ambient global declarations (e.g. from a
+    /// script-mode `.d.ts` file or `declare global { ... }` block).
+    pub fn has_ambient_globals(&self) -> bool {
+        !self.globals.is_empty()
+    }
 }
 
 fn format_entry(solver: &Solver, entry: BindingEntry) -> String {

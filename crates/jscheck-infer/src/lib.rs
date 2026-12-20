@@ -14,8 +14,9 @@ use jscheck_types::{Span, TypeConflict, TypeMember};
 
 pub use dts::{analyze_dts_source, analyze_dts_with_imports, is_dts_filename};
 pub use frontend::{
-    AnalyzeOptions, analyze_html_with_deps, analyze_html_with_options, analyze_module_with_imports,
-    analyze_module_with_options, analyze_source,
+    AnalyzeOptions, analyze_html_with_ambient, analyze_html_with_deps, analyze_html_with_options,
+    analyze_module_with_ambient, analyze_module_with_imports, analyze_module_with_options,
+    analyze_source,
 };
 pub use module::{ModuleSummary, extract_js_specifiers};
 

@@ -252,35 +252,66 @@ impl<'a, 'm, 's> DtsLowerer<'a, 'm, 's> {
             self.collect_type_decl_stmt(stmt);
         }
 
-        // Pre-allocate ClassIds for all declared classes (and interfaces that have a matching
-        // `declare var Name` constructor, matching lib.dom.d.ts style) so inheritance & cyclic
-        // references resolve cleanly.
-        let class_names: Vec<String> = self.classes_ast.keys().cloned().collect();
-        for name in &class_names {
+        // Pre-allocate ClassIds for all declared classes AND for `declare var Name` values that
+        // pair with an `interface Name` (matching the standard `lib.dom.d.ts` constructor pattern)
+        // so inheritance & cyclic references resolve cleanly.
+        let mut class_like_names: BTreeSet<String> = self.classes_ast.keys().cloned().collect();
+        for stmt in &self.program.body {
+            let var_decl_opt = match stmt {
+                Statement::VariableDeclaration(v) => Some(v.as_ref()),
+                Statement::ExportDeclaration(exp) => match &exp.declaration {
+                    Declaration::VariableDeclaration(v) => Some(v.as_ref()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(var_decl) = var_decl_opt {
+                for d in &var_decl.declarations {
+                    if let BindingPattern::BindingIdentifier(id) = &d.id {
+                        let name = id.name.as_str();
+                        if self.interfaces.contains_key(name) {
+                            class_like_names.insert(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for name in &class_like_names {
             let cid = self.solver.as_mut().arena.alloc_class(name.clone(), None);
             self.class_ids.insert(name.clone(), cid);
         }
 
-        // Resolve parent class links now that all ClassIds exist.
-        for name in &class_names {
-            let parent_name = self.classes_ast.get(name).and_then(|c| {
-                c.heritage.as_ref().and_then(|h| match &h.expression {
-                    Expression::Identifier(id) => Some(id.name.as_str().to_string()),
-                    _ => None,
+        // Resolve parent class links (both `class A extends B` and `interface A extends B`)
+        // now that all ClassIds exist.
+        for name in &class_like_names {
+            let parent_name = self
+                .classes_ast
+                .get(name)
+                .and_then(|c| {
+                    c.heritage.as_ref().and_then(|h| match &h.expression {
+                        Expression::Identifier(id) => Some(id.name.as_str().to_string()),
+                        _ => None,
+                    })
                 })
-            });
+                .or_else(|| {
+                    self.interfaces.get(name).and_then(|decls| {
+                        decls.iter().find_map(|d| {
+                            d.extends.iter().find_map(|ext| {
+                                let base = ts_type_name_str(&ext.type_name);
+                                self.class_ids.contains_key(&base).then_some(base)
+                            })
+                        })
+                    })
+                });
             if let Some(pname) = parent_name
                 && let Some(&parent_cid) = self.class_ids.get(&pname)
-                && let Some(&cid) = self.class_ids.get(name)
             {
-                let mut_def = self
+                let linked_cid = self
                     .solver
                     .as_mut()
                     .arena
                     .alloc_class(name.clone(), Some(parent_cid));
-                // Replace the pre-allocated placeholder with the parent-linked ClassId.
-                self.class_ids.insert(name.clone(), mut_def);
-                let _ = cid;
+                self.class_ids.insert(name.clone(), linked_cid);
             }
         }
 
@@ -662,11 +693,17 @@ impl<'a, 'm, 's> DtsLowerer<'a, 'm, 's> {
             };
 
             // If this `declare var Name: { new(...): Name; prototype: Name; ... }` pairs with an
-            // `interface Name` (the standard `lib.dom.d.ts` class pattern!), register a nominal
-            // `ClassId` so `x instanceof Name` works cleanly!
-            if self.interfaces.contains_key(&name) && !self.class_ids.contains_key(&name) {
-                let cid = self.solver.as_mut().arena.alloc_class(name.clone(), None);
-                self.class_ids.insert(name.clone(), cid);
+            // `interface Name` (the standard `lib.dom.d.ts` class pattern!), register its nominal
+            // `ClassId` in `user_classes` / `exported_classes` so `x instanceof Name` works!
+            if self.interfaces.contains_key(&name) {
+                let cid = match self.class_ids.get(&name).copied() {
+                    Some(c) => c,
+                    None => {
+                        let c = self.solver.as_mut().arena.alloc_class(name.clone(), None);
+                        self.class_ids.insert(name.clone(), c);
+                        c
+                    }
+                };
                 if force_global || !self.is_module {
                     self.user_classes.insert(name.clone(), cid);
                 }

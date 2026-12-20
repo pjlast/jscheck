@@ -82,8 +82,10 @@ impl ScriptEnv {
             &mut env.solver,
             &mut env.globals,
             &mut env.global_classes,
-            include_dom,
         );
+        if include_dom {
+            env.inject_classic_script_summary(crate::builtins::dom_lib_summary());
+        }
         env
     }
 

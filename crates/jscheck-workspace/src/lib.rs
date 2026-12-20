@@ -11,8 +11,8 @@ use std::path::{Component, Path, PathBuf};
 
 use jscheck_infer::html::{ScriptEntry, ScriptKind, extract_html_scripts, is_html_filename};
 use jscheck_infer::{
-    AnalysisResult, AnalyzeOptions, ModuleSummary, analyze_html_with_options,
-    analyze_module_with_options, extract_js_specifiers,
+    AnalysisResult, AnalyzeOptions, ModuleSummary, analyze_dts_with_imports,
+    analyze_html_with_ambient, analyze_module_with_ambient, extract_js_specifiers, is_dts_filename,
 };
 use jscheck_types::{MemberKind, Span, TypeMember};
 use oxc_resolver::{ResolveOptions, Resolver};
@@ -47,6 +47,7 @@ pub struct CompletionEntry {
 pub struct Workspace {
     root: PathBuf,
     resolver: Resolver,
+    dts_resolver: Resolver,
     /// In-memory file content overrides (used by LSP unsaved buffers and tests).
     overlays: HashMap<PathBuf, String>,
     /// Cached per-file analysis results paired with whether full IDE tables were collected.
@@ -77,10 +78,27 @@ impl Workspace {
             main_fields: vec!["module".into(), "main".into()],
             ..ResolveOptions::default()
         });
+        let dts_resolver = Resolver::new(ResolveOptions {
+            extensions: vec![".d.ts".into(), ".d.mts".into(), ".d.cts".into()],
+            condition_names: vec![
+                "types".into(),
+                "import".into(),
+                "require".into(),
+                "default".into(),
+            ],
+            main_fields: vec![
+                "types".into(),
+                "typings".into(),
+                "module".into(),
+                "main".into(),
+            ],
+            ..ResolveOptions::default()
+        });
 
         Self {
             root: root_path,
             resolver,
+            dts_resolver,
             overlays: HashMap::new(),
             results: HashMap::new(),
             summaries: HashMap::new(),
@@ -246,36 +264,57 @@ impl Workspace {
             });
         }
 
-        // 2. Unbound global reference inside an HTML `<script>` referring to an external `<script src="...">`.
-        if let Some(gref_name) = global_ref_name
-            && is_html_filename(norm.to_string_lossy().as_ref())
-        {
-            let source = self.read_file_content(&norm).ok()?;
-            let extracted = extract_html_scripts(&source);
-            let mut ext_paths = Vec::new();
-            for entry in extracted.entries {
-                if let ScriptEntry::External {
-                    kind: ScriptKind::Classic,
-                    src,
-                    ..
-                } = entry
-                    && let Some(dep_path) = self.resolve_html_script_src(&norm, &src)
-                {
-                    ext_paths.push(dep_path);
+        // 2. Unbound global reference referring to an external HTML `<script src="...">` or
+        //    an ambient workspace `.d.ts` declaration (e.g. `globals.d.ts` for CDN scripts).
+        if let Some(gref_name) = global_ref_name {
+            if is_html_filename(norm.to_string_lossy().as_ref())
+                && let Ok(source) = self.read_file_content(&norm)
+            {
+                let extracted = extract_html_scripts(&source);
+                let mut ext_paths = Vec::new();
+                for entry in extracted.entries {
+                    if let ScriptEntry::External {
+                        kind: ScriptKind::Classic,
+                        src,
+                        ..
+                    } = entry
+                        && let Some(dep_path) = self.resolve_html_script_src(&norm, &src)
+                    {
+                        ext_paths.push(dep_path);
+                    }
+                }
+                // Browser load order: last classic `<script src>` defining the global wins.
+                for dep_path in ext_paths.into_iter().rev() {
+                    if !self.summaries.contains_key(&dep_path) {
+                        let _ = self.check_file(&dep_path);
+                    }
+                    if let Some(span) = self
+                        .summaries
+                        .get(&dep_path)
+                        .and_then(|s| s.global_span(&gref_name))
+                    {
+                        return Some(FileLocation {
+                            path: dep_path,
+                            span,
+                        });
+                    }
                 }
             }
-            // Browser load order: last classic `<script src>` defining the global wins.
-            for dep_path in ext_paths.into_iter().rev() {
-                if !self.summaries.contains_key(&dep_path) {
-                    let _ = self.check_file(&dep_path);
+
+            for dts_path in self.discover_ambient_dts_paths() {
+                if dts_path == norm {
+                    continue;
+                }
+                if !self.summaries.contains_key(&dts_path) {
+                    let _ = self.check_file(&dts_path);
                 }
                 if let Some(span) = self
                     .summaries
-                    .get(&dep_path)
+                    .get(&dts_path)
                     .and_then(|s| s.global_span(&gref_name))
                 {
                     return Some(FileLocation {
-                        path: dep_path,
+                        path: dts_path,
                         span,
                     });
                 }
@@ -577,10 +616,13 @@ impl Workspace {
                 ext_summaries.iter().map(|(k, v)| (k.clone(), v)).collect();
             let mod_refs: HashMap<String, &ModuleSummary> =
                 mod_summaries.iter().map(|(k, v)| (k.clone(), v)).collect();
-            Some(analyze_html_with_options(
+            let ambient = self.collect_ambient_dts_summaries(path, &mut visiting);
+            let ambient_refs: Vec<&ModuleSummary> = ambient.iter().map(|(_, s)| s).collect();
+            Some(analyze_html_with_ambient(
                 patched_source,
                 &ext_refs,
                 &mod_refs,
+                &ambient_refs,
                 options,
             ))
         } else {
@@ -595,7 +637,18 @@ impl Workspace {
             }
             let import_refs: HashMap<String, &ModuleSummary> =
                 dep_summaries.iter().map(|(k, v)| (k.clone(), v)).collect();
-            Some(analyze_module_with_options(patched_source, &filename, &import_refs, options).0)
+            let ambient = self.collect_ambient_dts_summaries(path, &mut visiting);
+            let ambient_refs: Vec<&ModuleSummary> = ambient.iter().map(|(_, s)| s).collect();
+            Some(
+                analyze_module_with_ambient(
+                    patched_source,
+                    &filename,
+                    &import_refs,
+                    &ambient_refs,
+                    options,
+                )
+                .0,
+            )
         }
     }
 
@@ -634,6 +687,8 @@ impl Workspace {
 
         let result = if is_html_filename(&filename) {
             self.analyze_html_file(path, &source, visiting, options)
+        } else if is_dts_filename(&filename) {
+            self.analyze_dts_file(path, &filename, &source, visiting)
         } else {
             self.analyze_js_file(path, &filename, &source, visiting, options)
         };
@@ -670,6 +725,76 @@ impl Workspace {
         None
     }
 
+    fn analyze_dts_file(
+        &mut self,
+        path: &Path,
+        filename: &str,
+        source: &str,
+        visiting: &mut HashSet<PathBuf>,
+    ) -> AnalysisResult {
+        let specifiers = extract_js_specifiers(source, filename);
+        let mut resolved_deps = BTreeSet::new();
+        let mut dep_summaries: HashMap<String, ModuleSummary> = HashMap::new();
+
+        for spec in specifiers {
+            if let Some(target_path) = self.resolve_js_specifier(path, &spec, None) {
+                resolved_deps.insert(target_path.clone());
+                if let Some(summary) = self.ensure_summary(&target_path, visiting, false) {
+                    dep_summaries.insert(spec, summary);
+                }
+            }
+        }
+
+        self.set_file_deps(path, resolved_deps);
+
+        let import_refs: HashMap<String, &ModuleSummary> =
+            dep_summaries.iter().map(|(k, v)| (k.clone(), v)).collect();
+
+        self.analysis_runs += 1;
+        let summary = analyze_dts_with_imports(source, filename, &import_refs);
+        self.summaries.insert(path.to_path_buf(), summary);
+        AnalysisResult::default()
+    }
+
+    fn discover_ambient_dts_paths(&self) -> Vec<PathBuf> {
+        let mut paths = BTreeSet::new();
+        for p in self.overlays.keys() {
+            if is_dts_filename(p.to_string_lossy().as_ref()) {
+                paths.insert(p.clone());
+            }
+        }
+        for dir in [self.root.clone(), self.root.join("types")] {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() && is_dts_filename(p.to_string_lossy().as_ref()) {
+                        paths.insert(normalize_path(&p, None));
+                    }
+                }
+            }
+        }
+        paths.into_iter().collect()
+    }
+
+    fn collect_ambient_dts_summaries(
+        &mut self,
+        exclude: &Path,
+        visiting: &mut HashSet<PathBuf>,
+    ) -> Vec<(PathBuf, ModuleSummary)> {
+        let mut out = Vec::new();
+        for dts_path in self.discover_ambient_dts_paths() {
+            if dts_path == exclude {
+                continue;
+            }
+            if let Some(summary) = self.ensure_summary(&dts_path, visiting, false)
+                && summary.has_ambient_globals()
+            {
+                out.push((dts_path, summary));
+            }
+        }
+        out
+    }
+
     fn analyze_js_file(
         &mut self,
         path: &Path,
@@ -693,14 +818,20 @@ impl Workspace {
             }
         }
 
+        let ambient = self.collect_ambient_dts_summaries(path, visiting);
+        for (dts_path, _) in &ambient {
+            resolved_deps.insert(dts_path.clone());
+        }
+
         self.set_file_deps(path, resolved_deps);
 
         let import_refs: HashMap<String, &ModuleSummary> =
             dep_summaries.iter().map(|(k, v)| (k.clone(), v)).collect();
+        let ambient_refs: Vec<&ModuleSummary> = ambient.iter().map(|(_, s)| s).collect();
 
         self.analysis_runs += 1;
         let (result, summary) =
-            analyze_module_with_options(source, filename, &import_refs, options);
+            analyze_module_with_ambient(source, filename, &import_refs, &ambient_refs, options);
         self.summaries.insert(path.to_path_buf(), summary);
         result
     }
@@ -752,15 +883,21 @@ impl Workspace {
             }
         }
 
+        let ambient = self.collect_ambient_dts_summaries(path, visiting);
+        for (dts_path, _) in &ambient {
+            resolved_deps.insert(dts_path.clone());
+        }
+
         self.set_file_deps(path, resolved_deps);
 
         let ext_refs: HashMap<String, &ModuleSummary> =
             ext_summaries.iter().map(|(k, v)| (k.clone(), v)).collect();
         let mod_refs: HashMap<String, &ModuleSummary> =
             mod_summaries.iter().map(|(k, v)| (k.clone(), v)).collect();
+        let ambient_refs: Vec<&ModuleSummary> = ambient.iter().map(|(_, s)| s).collect();
 
         self.analysis_runs += 1;
-        analyze_html_with_options(source, &ext_refs, &mod_refs, options)
+        analyze_html_with_ambient(source, &ext_refs, &mod_refs, &ambient_refs, options)
     }
 
     fn resolve_html_script_src(&self, html_path: &Path, raw_src: &str) -> Option<PathBuf> {
@@ -815,13 +952,34 @@ impl Workspace {
             }
         }
 
-        // 3. Spec-compliant resolution via `oxc_resolver` (handles extensions, package.json,
+        // 3. For bare package specifiers (`lodash`, `@scope/pkg`), prefer `.d.ts` declarations
+        //    via `package.json` `"types"`/`"typings"`/`exports.types` or `@types/<pkg>` before
+        //    falling back to inferring the package's JS source directly.
+        if !spec.starts_with("./") && !spec.starts_with("../") && !spec.starts_with('/') {
+            if let Ok(resolution) = self.dts_resolver.resolve(base_dir, spec) {
+                let p = normalize_path(resolution.path(), None);
+                if is_dts_filename(p.to_string_lossy().as_ref()) {
+                    return Some(p);
+                }
+            }
+            if let Some(at_types_spec) = definitely_typed_specifier(spec)
+                && let Ok(resolution) = self.dts_resolver.resolve(base_dir, &at_types_spec)
+            {
+                let p = normalize_path(resolution.path(), None);
+                if is_dts_filename(p.to_string_lossy().as_ref()) {
+                    return Some(p);
+                }
+            }
+        }
+
+        // 4. Spec-compliant JS resolution via `oxc_resolver` (handles extensions, package.json,
         //    `exports`, `main`/`module`, `index.js`, and `node_modules`).
         if let Ok(resolution) = self.resolver.resolve(base_dir, spec) {
             return Some(normalize_path(resolution.path(), None));
         }
 
-        // 4. Fallback disk probe for relative paths when `base_dir` is virtual or canonicalization differs.
+        // 5. Fallback disk probe for relative paths (including `.d.ts` declarations when no
+        //    local `.js` file exists).
         if spec.starts_with("./") || spec.starts_with("../") {
             let clean = spec.split(['?', '#']).next().unwrap_or("");
             let candidate = normalize_path(&base_dir.join(clean), None);
@@ -953,14 +1111,35 @@ fn classify_completion_kind(name: &str, detail: &str) -> CompletionKind {
 fn js_candidate_paths(base: &Path) -> Vec<PathBuf> {
     let mut out = vec![base.to_path_buf()];
     if base.extension().is_none() {
-        for ext in ["js", "mjs", "cjs"] {
+        for ext in ["js", "mjs", "cjs", "d.ts", "d.mts", "d.cts"] {
             out.push(base.with_extension(ext));
         }
-        for index in ["index.js", "index.mjs", "index.cjs"] {
+        for index in ["index.js", "index.mjs", "index.cjs", "index.d.ts"] {
             out.push(base.join(index));
         }
     }
     out
+}
+
+/// Convert a bare npm specifier (`foo`, `foo/bar`, `@scope/pkg`) into its DefinitelyTyped
+/// `@types/...` lookup specifier (`@types/foo`, `@types/foo/bar`, `@types/scope__pkg`).
+fn definitely_typed_specifier(spec: &str) -> Option<String> {
+    if spec.starts_with("@types/") {
+        return None;
+    }
+    if let Some(rest) = spec.strip_prefix('@') {
+        let mut parts = rest.splitn(3, '/');
+        let scope = parts.next()?;
+        let pkg = parts.next()?;
+        let subpath = parts.next();
+        let mangled = format!("@types/{scope}__{pkg}");
+        Some(match subpath {
+            Some(sub) => format!("{mangled}/{sub}"),
+            None => mangled,
+        })
+    } else {
+        Some(format!("@types/{spec}"))
+    }
 }
 
 fn apply_import_map(specifier: &str, import_map: Option<&BTreeMap<String, String>>) -> String {
@@ -1359,5 +1538,127 @@ function greet(user) {
             .expect("expected definition");
         assert_eq!(def.path, lib_path);
         assert_eq!(ws.analysis_runs(), runs_after_open);
+    }
+
+    #[test]
+    fn resolves_package_types_at_types_ambient_dts_and_rich_dom_libs() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("jscheck_dts_ws_test_{unique}"));
+        fs::create_dir_all(dir.join("node_modules/cool-pkg")).unwrap();
+        fs::create_dir_all(dir.join("node_modules/@types/tiny-util")).unwrap();
+
+        // 1. Package with `package.json` `"types"` pointing to `.d.ts` (even though JS is minified/opaque)
+        fs::write(
+            dir.join("node_modules/cool-pkg/package.json"),
+            r#"{"name":"cool-pkg","main":"index.js","types":"index.d.ts"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("node_modules/cool-pkg/index.js"),
+            "module.exports = eval('opaque');\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("node_modules/cool-pkg/index.d.ts"),
+            "export function greet(name: string): string;\nexport function box<T>(v: T): T[];\n",
+        )
+        .unwrap();
+
+        // 2. Package typed via `@types/tiny-util`
+        fs::write(
+            dir.join("node_modules/@types/tiny-util/package.json"),
+            r#"{"name":"@types/tiny-util","types":"index.d.ts"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("node_modules/@types/tiny-util/index.d.ts"),
+            "export function double(n: number): number;\n",
+        )
+        .unwrap();
+
+        // 3. Ambient workspace `globals.d.ts` typing a CDN library loaded in HTML
+        let globals_dts = r#"
+declare namespace gsap {
+    export function to(target: any, vars: { x?: number; duration?: number }): { pause(): void };
+    export const version: string;
+}
+"#;
+        let globals_path = normalize_path(&dir.join("globals.d.ts"), None);
+        fs::write(&globals_path, globals_dts).unwrap();
+
+        fs::write(
+            dir.join("app.js"),
+            r#"
+import { greet, box } from "cool-pkg";
+import { double } from "tiny-util";
+
+const msg = greet("world");
+const nums = box(42);
+const strs = box("hi");
+const doubled = double(21);
+"#,
+        )
+        .unwrap();
+
+        let html_src = r##"<!doctype html>
+<script src="https://cdn.example.com/gsap.min.js"></script>
+<script>
+const tw = gsap.to("#box", { x: 100, duration: 1 });
+const ver = gsap.version;
+const u = new URL("https://example.com/a?x=1");
+const host = u.hostname;
+const cloned = structuredClone("hello");
+const el = document.getElementById("box");
+if (el) {
+  const rect = el.getBoundingClientRect();
+  const w = rect.width;
+}
+</script>
+"##;
+        fs::write(dir.join("index.html"), html_src).unwrap();
+
+        let mut ws = Workspace::new(&dir);
+
+        let app_res = ws.analyze_file(dir.join("app.js")).unwrap();
+        assert!(
+            app_res.diagnostics.is_empty(),
+            "unexpected app.js diagnostics: {:?}",
+            app_res.diagnostics
+        );
+        assert_eq!(binding_type(&app_res, "msg"), "string");
+        assert_eq!(binding_type(&app_res, "nums"), "number[]");
+        assert_eq!(binding_type(&app_res, "strs"), "string[]");
+        assert_eq!(binding_type(&app_res, "doubled"), "number");
+
+        let html_path = dir.join("index.html");
+        let html_res = ws.analyze_file(&html_path).unwrap();
+        assert!(
+            html_res.diagnostics.is_empty(),
+            "unexpected index.html diagnostics: {:?}",
+            html_res.diagnostics
+        );
+        assert_eq!(binding_type(&html_res, "ver"), "string");
+        assert_eq!(binding_type(&html_res, "host"), "string");
+        assert_eq!(binding_type(&html_res, "cloned"), "string");
+        assert_eq!(binding_type(&html_res, "w"), "number");
+
+        // Go-to-definition on `gsap` inside HTML jumps straight into `globals.d.ts`!
+        let gsap_off = html_src.find("gsap.to").unwrap() as u32;
+        let gsap_def = ws
+            .goto_definition(&html_path, gsap_off)
+            .expect("expected ambient dts definition");
+        assert_eq!(gsap_def.path, globals_path);
+
+        // Dot completion on `gsap.` lists `to` and `version`!
+        let gsap_dot_off = (html_src.find("gsap.to").unwrap() + 5) as u32;
+        let comps = ws.completions_at(&html_path, gsap_dot_off);
+        let labels: Vec<&str> = comps.iter().map(|c| c.label.as_str()).collect();
+        assert!(labels.contains(&"to"), "got: {comps:?}");
+        assert!(labels.contains(&"version"), "got: {comps:?}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
