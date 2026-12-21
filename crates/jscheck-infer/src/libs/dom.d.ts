@@ -258,6 +258,12 @@ interface History {
     replaceState(data: any, unused: string, url?: string | null): void;
 }
 
+interface GPU {
+    getPreferredCanvasFormat(): string;
+    requestAdapter(options?: any): Promise<any>;
+    [key: string]: any;
+}
+
 interface Navigator {
     readonly userAgent: string;
     readonly language: string;
@@ -265,6 +271,7 @@ interface Navigator {
     readonly onLine: boolean;
     readonly hardwareConcurrency: number;
     readonly maxTouchPoints: number;
+    readonly gpu: GPU;
     readonly clipboard: {
         readText(): Promise<string>;
         writeText(data: string): Promise<void>;

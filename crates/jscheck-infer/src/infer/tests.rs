@@ -2682,3 +2682,40 @@ const idx = "hello".search(/l/);
 "#,
     );
 }
+
+#[test]
+fn infers_static_class_methods_properties_blocks_and_navigator_gpu() {
+    assert_inline(
+        r#"
+let _ltcLib = null;
+
+class RectLight {
+  static version = 2;
+  static get kind() {
+    return "rect";
+  }
+  static setLTC(lib) {
+    _ltcLib = lib;
+  }
+  setup() {
+    return _ltcLib.LTC_FLOAT_1;
+  }
+}
+
+const ver = RectLight.version;
+//    ^? number
+const k = RectLight.kind;
+//    ^? string
+const inst = new RectLight();
+// @no-error
+"#,
+    );
+
+    assert_inline_html(
+        r#"<script>
+const fmt = navigator.gpu.getPreferredCanvasFormat();
+//    ^? string
+// @no-error
+</script>"#,
+    );
+}

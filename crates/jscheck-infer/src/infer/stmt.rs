@@ -1217,6 +1217,8 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
         let mut ctor_method = None;
         let mut getter_this_tys: Vec<(TypeId, Span)> = Vec::new();
+        let mut static_fields: BTreeMap<String, TypeId> = BTreeMap::new();
+        let mut static_getter_this_tys: Vec<(TypeId, Span)> = Vec::new();
         let prev_method_this_writes = self.class_method_this_writes.replace(BTreeMap::new());
         for elem in &class.body.body {
             match elem {
@@ -1231,6 +1233,21 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                         let (_, cell_ty) = self.solver.arena.fresh_var(self.level, prop_span);
                         self.solver.constrain(val_ty, cell_ty, prop_span);
                         proto_fields.insert(key_name, cell_ty);
+                    }
+                }
+                ClassElement::PropertyDefinition(prop) => {
+                    let saved_mw = self.class_method_this_writes.take();
+                    let prop_span = self.shift_raw_span(prop.span);
+                    let val_ty = prop
+                        .value
+                        .as_ref()
+                        .map(|v| self.infer_expression(v))
+                        .unwrap_or_else(|| self.solver.arena.undefined());
+                    self.class_method_this_writes = saved_mw;
+                    if let Some(key_name) = static_property_key(&prop.key) {
+                        let (_, cell_ty) = self.solver.arena.fresh_var(self.level, prop_span);
+                        self.solver.constrain(val_ty, cell_ty, prop_span);
+                        static_fields.insert(key_name, cell_ty);
                     }
                 }
                 ClassElement::MethodDefinition(method) if !method.r#static => match method.kind {
@@ -1302,6 +1319,68 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                         }
                     }
                 },
+                ClassElement::MethodDefinition(method) => {
+                    let saved_mw = self.class_method_this_writes.take();
+                    let fn_ty = self.infer_function_parts(
+                        &method.value.params,
+                        method.value.body.as_deref(),
+                        method.value.r#async,
+                    );
+                    self.class_method_this_writes = saved_mw;
+                    let method_span = self.shift_raw_span(method.span);
+                    if let Some(key_name) = static_property_key(&method.key) {
+                        match method.kind {
+                            MethodDefinitionKind::Method | MethodDefinitionKind::Constructor => {
+                                static_fields.insert(key_name, fn_ty);
+                            }
+                            MethodDefinitionKind::Get => {
+                                let (getter_this, ret_ty) = match self.solver.arena.get(fn_ty) {
+                                    TypeData::Func { this_ty, ret, .. } => (*this_ty, *ret),
+                                    _ => (None, self.solver.arena.unknown()),
+                                };
+                                if let Some(gt) = getter_this {
+                                    static_getter_this_tys.push((gt, method_span));
+                                }
+                                let cell_ty = match static_fields.get(&key_name).copied() {
+                                    Some(existing)
+                                        if matches!(
+                                            self.solver.arena.get(existing),
+                                            TypeData::Var(_)
+                                        ) =>
+                                    {
+                                        existing
+                                    }
+                                    _ => {
+                                        let (_, cell) =
+                                            self.solver.arena.fresh_var(self.level, method_span);
+                                        cell
+                                    }
+                                };
+                                self.solver.constrain(ret_ty, cell_ty, method_span);
+                                static_fields.insert(key_name, cell_ty);
+                            }
+                            MethodDefinitionKind::Set => {
+                                let keep_existing =
+                                    static_fields.get(&key_name).is_some_and(|&t| {
+                                        matches!(self.solver.arena.get(t), TypeData::Var(_))
+                                    });
+                                if !keep_existing {
+                                    let (_, cell) =
+                                        self.solver.arena.fresh_var(self.level, method_span);
+                                    static_fields.insert(key_name, cell);
+                                }
+                            }
+                        }
+                    }
+                }
+                ClassElement::StaticBlock(block) => {
+                    let saved_mw = self.class_method_this_writes.take();
+                    let prev_terminated = self.terminated;
+                    self.terminated = false;
+                    self.infer_statements(&block.body);
+                    self.terminated = prev_terminated;
+                    self.class_method_this_writes = saved_mw;
+                }
                 _ => {}
             }
         }
@@ -1397,11 +1476,24 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             .solver
             .arena
             .func_full(None, ctor_params, ctor_rest, instance_ty);
+        let class_val = if static_fields.is_empty() {
+            ctor_fn
+        } else {
+            let static_obj = self.solver.arena.object(static_fields, true);
+            for (getter_this, gspan) in static_getter_this_tys {
+                self.solver.constrain(static_obj, getter_this, gspan);
+            }
+            self.solver.arena.inter(vec![ctor_fn, static_obj])
+        };
         self.level = outer_level;
 
         let ctor_scheme = TypeScheme {
             level: outer_level,
             body: ctor_fn,
+        };
+        let class_scheme = TypeScheme {
+            level: outer_level,
+            body: class_val,
         };
         self.solver.set_class_ctor(class_id, ctor_scheme);
         self.class_meta.insert(
@@ -1416,16 +1508,16 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         if let Some(id) = &class.id
             && let Some(sym_id) = id.symbol_id.get()
         {
-            self.record_symbol(sym_id, BindingEntry::Poly(ctor_scheme));
+            self.record_symbol(sym_id, BindingEntry::Poly(class_scheme));
             if self.scoping.symbol_scope_id(sym_id) == self.scoping.root_scope_id() {
                 self.user_classes
                     .insert(id.name.as_str().to_string(), class_id);
             }
             self.hover_types
-                .push((self.shift_raw_span(id.span), ctor_fn, Polarity::Positive));
+                .push((self.shift_raw_span(id.span), class_val, Polarity::Positive));
         }
 
-        ctor_fn
+        class_val
     }
 
     fn resolve_super_class_id(&self, super_class: Option<&Expression<'_>>) -> Option<ClassId> {
