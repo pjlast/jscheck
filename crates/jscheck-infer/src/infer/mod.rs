@@ -17,8 +17,8 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jscheck_types::{
-    ClassId, ConflictReason, GraftMap, Polarity, Prim, Solver, Span, TypeConflict, TypeData,
-    TypeId, TypeMember, TypeScheme, VarId, collect_type_members, format_type,
+    ClassId, ConflictReason, GraftMap, GuardKind, Polarity, Prim, Solver, Span, TypeConflict,
+    TypeData, TypeId, TypeMember, TypeScheme, VarId, collect_type_members, format_type,
     format_type_with_polarity,
 };
 use oxc_ast::ast::{
@@ -194,6 +194,8 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
         mutable_cells: HashMap::new(),
         closure_written_symbols: HashSet::new(),
         class_ids: HashMap::new(),
+        typeof_aliases: HashMap::new(),
+        fn_predicates: HashMap::new(),
         pending_functions: HashMap::new(),
         pending_fn_jsdoc_starts: HashMap::new(),
         in_progress_functions: HashMap::new(),
@@ -213,6 +215,7 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
         cjs_named: BTreeMap::new(),
         exported_classes: BTreeMap::new(),
         default_class: None,
+        exported_predicates: BTreeMap::new(),
         user_globals: BTreeMap::new(),
         user_classes: BTreeMap::new(),
         export_spans: BTreeMap::new(),
@@ -260,6 +263,10 @@ pub(super) struct InferCtx<'a, 'e> {
     pub(super) closure_written_symbols: HashSet<SymbolId>,
     /// Maps local class declaration symbols to their arena [`ClassId`].
     pub(super) class_ids: HashMap<SymbolId, ClassId>,
+    /// `const t = typeof o.prop` aliases mapping `t` -> `(base_sym, prop_path)`.
+    pub(super) typeof_aliases: HashMap<SymbolId, (SymbolId, Vec<String>)>,
+    /// Auto-inferred type-guard predicate functions mapping `fn_sym` -> `(param_idx, guard)`.
+    pub(super) fn_predicates: HashMap<SymbolId, (usize, GuardKind)>,
     /// Hoisted function declarations in enclosing blocks not yet inferred (demand-driven hoisting).
     pub(super) pending_functions: HashMap<SymbolId, (&'a Function<'a>, u32)>,
     /// Optional outer `export` statement start offset for JSDoc attached to exported functions.
@@ -299,6 +306,8 @@ pub(super) struct InferCtx<'a, 'e> {
     pub(super) exported_classes: BTreeMap<String, ClassId>,
     /// Optional nominal class ID for default export.
     pub(super) default_class: Option<ClassId>,
+    /// Exported auto-inferred type-guard predicate functions.
+    pub(super) exported_predicates: BTreeMap<String, (usize, GuardKind)>,
     /// Top-level bindings declared by THIS file (for classic `<script src="...">` summaries).
     pub(super) user_globals: BTreeMap<String, BindingEntry>,
     /// Top-level classes declared by THIS file.
@@ -913,6 +922,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 &all_classes,
                 self.default_class,
                 self.class_meta,
+                &self.exported_predicates,
                 self.export_spans,
                 self.global_spans,
             )

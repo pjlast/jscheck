@@ -515,6 +515,7 @@ impl<'a, 'm, 's> DtsLowerer<'a, 'm, 's> {
             all_classes.insert(k.clone(), *v);
         }
 
+        let no_predicates = BTreeMap::new();
         ModuleSummary::compact_from(
             self.solver.as_ref(),
             &self.exported_named,
@@ -524,6 +525,7 @@ impl<'a, 'm, 's> DtsLowerer<'a, 'm, 's> {
             &all_classes,
             self.default_class,
             &self.class_meta,
+            &no_predicates,
             self.export_spans.clone(),
             self.global_spans.clone(),
         )

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use jscheck_types::{
-    ClassId, GraftMap, Polarity, Solver, Span, TypeScheme, format_type_with_polarity,
+    ClassId, GraftMap, GuardKind, Polarity, Solver, Span, TypeScheme, format_type_with_polarity,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, Statement};
@@ -40,6 +40,8 @@ pub struct ModuleSummary {
     pub(crate) default_class: Option<ClassId>,
     /// Constructor/prototype metadata for classes retained in this summary.
     pub(crate) class_meta: BTreeMap<ClassId, ClassMeta>,
+    /// Auto-inferred exported type-guard predicate functions (`export const isStr = x => typeof x === "string"`).
+    pub(crate) exported_predicates: BTreeMap<String, (usize, GuardKind)>,
     /// Declaration byte spans of exported names (and `"default"`) in the defining file.
     pub export_spans: BTreeMap<String, Span>,
     /// Declaration byte spans of top-level classic script globals in the defining file.
@@ -67,6 +69,7 @@ impl ModuleSummary {
         classes: &BTreeMap<String, ClassId>,
         default_class: Option<ClassId>,
         src_class_meta: &std::collections::HashMap<ClassId, ClassMeta>,
+        src_predicates: &BTreeMap<String, (usize, GuardKind)>,
         export_spans: BTreeMap<String, Span>,
         global_spans: BTreeMap<String, Span>,
     ) -> Self {
@@ -138,7 +141,15 @@ impl ModuleSummary {
 
         solver.finish_graft(src_solver, &mut map, true);
 
-        let fingerprint = compute_fingerprint(
+        let mut out_predicates = BTreeMap::new();
+        for (name, (param_idx, guard)) in src_predicates {
+            out_predicates.insert(
+                name.clone(),
+                (*param_idx, solver.graft_guard(src_solver, guard, &mut map)),
+            );
+        }
+
+        let mut fingerprint = compute_fingerprint(
             &solver,
             &out_named,
             out_default,
@@ -146,6 +157,9 @@ impl ModuleSummary {
             &out_globals,
             &out_classes,
         );
+        for (name, (pidx, g)) in &out_predicates {
+            let _ = writeln!(fingerprint, "pred:{name}={pidx}:{g:?}");
+        }
 
         Self {
             solver,
@@ -156,6 +170,7 @@ impl ModuleSummary {
             classes: out_classes,
             default_class: out_default_class,
             class_meta: out_class_meta,
+            exported_predicates: out_predicates,
             export_spans,
             global_spans,
             export_docs: BTreeMap::new(),

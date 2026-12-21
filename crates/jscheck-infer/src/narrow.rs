@@ -7,8 +7,20 @@
 use std::collections::HashMap;
 
 use jscheck_types::{ClassId, GuardKind, Prim, Solver, Span, TypeData, TypeId};
-use oxc_ast::ast::{BinaryOperator, Expression, LogicalOperator, UnaryOperator};
+use oxc_ast::ast::{
+    BinaryOperator, BindingPattern, Expression, FormalParameters, LogicalOperator, UnaryOperator,
+};
 use oxc_semantic::{Scoping, SymbolId};
+
+/// Shared read-only context passed to exact branch-guard extraction.
+pub(crate) struct GuardContext<'a> {
+    pub(crate) scoping: &'a Scoping,
+    pub(crate) class_ids: &'a HashMap<SymbolId, ClassId>,
+    /// `const t = typeof o.prop` aliases mapping `t` -> `(base_sym, prop_path)`.
+    pub(crate) typeof_aliases: &'a HashMap<SymbolId, (SymbolId, Vec<String>)>,
+    /// Auto-inferred type-guard predicate functions mapping `fn_sym` -> `(param_idx, guard)`.
+    pub(crate) fn_predicates: &'a HashMap<SymbolId, (usize, GuardKind)>,
+}
 
 /// A single flow-sensitive narrowing fact extracted from a branch condition.
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -117,20 +129,31 @@ pub(crate) fn extract_expr_path(
 /// (`AlwaysTrue` / `AlwaysFalse` / `Either`) is sound for pruning dead polymorphic branches.
 pub(crate) fn extract_branch_guard(
     expr: &Expression<'_>,
-    scoping: &Scoping,
-    class_ids: &HashMap<SymbolId, ClassId>,
+    ctx: &GuardContext<'_>,
 ) -> Option<(SymbolId, GuardKind)> {
+    extract_branch_guard_depth(expr, ctx, 0)
+}
+
+fn extract_branch_guard_depth(
+    expr: &Expression<'_>,
+    ctx: &GuardContext<'_>,
+    depth: u8,
+) -> Option<(SymbolId, GuardKind)> {
+    if depth >= 16 {
+        return None;
+    }
+    let scoping = ctx.scoping;
     match expr {
         Expression::ParenthesizedExpression(paren) => {
-            extract_branch_guard(&paren.expression, scoping, class_ids)
+            extract_branch_guard_depth(&paren.expression, ctx, depth + 1)
         }
         Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::LogicalNot => {
-            let (sym, inner) = extract_branch_guard(&unary.argument, scoping, class_ids)?;
+            let (sym, inner) = extract_branch_guard_depth(&unary.argument, ctx, depth + 1)?;
             Some((sym, negate_guard(inner)))
         }
         Expression::LogicalExpression(logical) => {
-            let (sym_l, g_l) = extract_branch_guard(&logical.left, scoping, class_ids)?;
-            let (sym_r, g_r) = extract_branch_guard(&logical.right, scoping, class_ids)?;
+            let (sym_l, g_l) = extract_branch_guard_depth(&logical.left, ctx, depth + 1)?;
+            let (sym_r, g_r) = extract_branch_guard_depth(&logical.right, ctx, depth + 1)?;
             if sym_l != sym_r {
                 return None;
             }
@@ -165,6 +188,22 @@ pub(crate) fn extract_branch_guard(
                 if let Some((sym, path, tag)) =
                     extract_typeof_path_pair(&bin.left, &bin.right, scoping)
                         .or_else(|| extract_typeof_path_pair(&bin.right, &bin.left, scoping))
+                {
+                    return Some((
+                        sym,
+                        GuardKind::prop_path(
+                            &path,
+                            GuardKind::Typeof {
+                                tag,
+                                positive: is_eq,
+                            },
+                        ),
+                    ));
+                }
+                // Stored `const t = typeof o.prop; if (t === "string") ...`
+                if let Some((sym, path, tag)) =
+                    extract_typeof_alias_pair(&bin.left, &bin.right, ctx)
+                        .or_else(|| extract_typeof_alias_pair(&bin.right, &bin.left, ctx))
                 {
                     return Some((
                         sym,
@@ -227,7 +266,7 @@ pub(crate) fn extract_branch_guard(
             BinaryOperator::Instanceof => {
                 let (sym, path) = extract_expr_path(&bin.left, scoping)?;
                 let class_sym = ident_symbol(unwrap_parens(&bin.right), scoping)?;
-                let &cid = class_ids.get(&class_sym)?;
+                let &cid = ctx.class_ids.get(&class_sym)?;
                 Some((sym, GuardKind::prop_path(&path, GuardKind::InstanceOf(cid))))
             }
             _ => None,
@@ -242,10 +281,60 @@ pub(crate) fn extract_branch_guard(
             {
                 return Some((sym, GuardKind::prop_path(&path, GuardKind::IsArray)));
             }
+            // `Boolean(expr)` has identical truthiness to `expr`.
+            if let Expression::Identifier(id) = unwrap_parens(&call.callee) {
+                let callee_sym = scoping.get_reference(id.reference_id()).symbol_id();
+                if id.name.as_str() == "Boolean"
+                    && callee_sym.is_none()
+                    && let Some(arg) = call.arguments.first().and_then(|a| a.as_expression())
+                {
+                    return extract_branch_guard_depth(arg, ctx, depth + 1);
+                }
+                // Auto-inferred type-guard predicate function call (`isString(o.prop)`).
+                if let Some(sym) = callee_sym
+                    && let Some((param_idx, pred_guard)) = ctx.fn_predicates.get(&sym)
+                    && let Some(arg) = call
+                        .arguments
+                        .get(*param_idx)
+                        .and_then(|a| a.as_expression())
+                    && let Some((arg_sym, arg_path)) = extract_expr_path(arg, scoping)
+                {
+                    return Some((arg_sym, GuardKind::prop_path(&arg_path, pred_guard.clone())));
+                }
+            }
             None
         }
         _ => None,
     }
+}
+
+fn extract_typeof_alias_pair(
+    alias_side: &Expression<'_>,
+    lit_side: &Expression<'_>,
+    ctx: &GuardContext<'_>,
+) -> Option<(SymbolId, Vec<String>, String)> {
+    let sym = ident_symbol(unwrap_parens(alias_side), ctx.scoping)?;
+    let (base_sym, path) = ctx.typeof_aliases.get(&sym)?;
+    let tag = string_literal_value(unwrap_parens(lit_side))?;
+    Some((*base_sym, path.clone(), tag))
+}
+
+/// If `body_expr` is a pure guard predicate on one of `params`, return `(param_idx, guard)`
+/// so callers of this helper function get automatic type narrowing with zero annotations.
+pub(crate) fn extract_function_predicate(
+    params: &FormalParameters<'_>,
+    body_expr: &Expression<'_>,
+    ctx: &GuardContext<'_>,
+) -> Option<(usize, GuardKind)> {
+    let (guard_sym, guard) = extract_branch_guard(body_expr, ctx)?;
+    for (idx, item) in params.items.iter().enumerate() {
+        if let BindingPattern::BindingIdentifier(id) = &item.pattern
+            && id.symbol_id.get() == Some(guard_sym)
+        {
+            return Some((idx, guard));
+        }
+    }
+    None
 }
 
 /// Extract a string literal value (unwrapping outer parentheses), if `expr` is a string literal.

@@ -2222,3 +2222,96 @@ const dynRes = unwrap({ ok: dynOk, value: 10, error: "bad" });
 "#,
     );
 }
+
+#[test]
+fn infers_stored_typeof_temps_and_auto_inferred_predicate_functions() {
+    assert_inline(
+        r#"
+// 1. Stored `const t = typeof o.property;` used in `if` and `switch`
+function checkStored(o) {
+  const t = typeof o.property;
+  if (t === "string") {
+    return o.property.toUpperCase();
+  }
+  return null;
+}
+const cs1 = checkStored({ property: "yay" });
+//    ^? string
+const cs2 = checkStored({ property: 42 });
+//    ^? null
+
+function switchStored(o) {
+  const t = typeof o.val;
+  switch (t) {
+    case "string":
+      return o.val.length;
+    case "number":
+      return o.val * 2;
+    default:
+      return null;
+  }
+}
+const ss1 = switchStored({ val: "abc" });
+//    ^? number
+const ss2 = switchStored({ val: 21 });
+//    ^? number
+const ss3 = switchStored({ val: false });
+//    ^? null
+
+// 2. Auto-inferred type-guard predicate functions (zero `x is string` annotations!)
+function isString(x) {
+  return typeof x === "string";
+}
+const hasDoSomething = (o) => Boolean(o && typeof o.doSomething === "function");
+
+function usePreds(v) {
+  if (isString(v)) {
+    return v.toUpperCase();
+  }
+  return 0;
+}
+const up1 = usePreds("hello");
+//    ^? string
+const up2 = usePreds(123);
+//    ^? number
+
+function usePropPred(o) {
+  if (isString(o.property)) {
+    return o.property.toUpperCase();
+  }
+  return null;
+}
+const upp1 = usePropPred({ property: "yay" });
+//    ^? string
+const upp2 = usePropPred({});
+//    ^? null
+
+function runSafe(o) {
+  if (hasDoSomething(o)) {
+    return o.doSomething();
+  }
+  return null;
+}
+const rs1 = runSafe({ doSomething: () => 10 });
+//    ^? number
+const rs2 = runSafe({});
+//    ^? null
+const rs3 = runSafe(null);
+//    ^? null
+
+// 3. Hoisted predicate function called before its declaration + negated predicate!
+function earlyPred(o) {
+  if (!isCallable(o)) return null;
+  return o();
+}
+function isCallable(f) {
+  return typeof f === "function";
+}
+const ep1 = earlyPred(() => "done");
+//    ^? string
+const ep2 = earlyPred(42);
+//    ^? null
+// @no-error
+"#,
+    );
+}

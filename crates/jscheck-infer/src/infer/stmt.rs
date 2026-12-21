@@ -15,8 +15,9 @@ use oxc_semantic::SymbolId;
 
 use crate::ImportLink;
 use crate::narrow::{
-    NarrowFact, and_guards, extract_branch_guard, extract_expr_path, extract_facts,
-    extract_string_literal, narrow_type, negate_guard, or_guards, unwrap_parens,
+    GuardContext, NarrowFact, and_guards, extract_branch_guard, extract_expr_path, extract_facts,
+    extract_function_predicate, extract_string_literal, narrow_type, negate_guard, or_guards,
+    unwrap_parens,
 };
 
 use super::{
@@ -56,6 +57,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 if let Some(es) = export_start {
                     self.pending_fn_jsdoc_starts.insert(sym_id, es);
                 }
+                self.try_record_function_body_predicate(sym_id, &f.params, f.body.as_deref());
             }
         }
 
@@ -98,6 +100,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                         {
                             let name = id.name.as_str().to_string();
                             self.exported_named.insert(name.clone(), entry);
+                            if let Some(pred) = self.fn_predicates.get(&sym_id).cloned() {
+                                self.exported_predicates.insert(name.clone(), pred);
+                            }
                             self.export_spans.insert(name, self.shift_raw_span(id.span));
                         }
                     }
@@ -148,6 +153,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.level = saved_level;
 
         self.in_progress_functions.remove(&sym_id);
+        self.try_record_function_body_predicate(sym_id, &func.params, func.body.as_deref());
         self.solver.constrain(fn_ty, placeholder, span);
         let scheme_entry = BindingEntry::Poly(TypeScheme {
             level: outer_level,
@@ -221,11 +227,38 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
     }
 
+    pub(super) fn guard_ctx(&self) -> GuardContext<'_> {
+        GuardContext {
+            scoping: self.scoping,
+            class_ids: &self.class_ids,
+            typeof_aliases: &self.typeof_aliases,
+            fn_predicates: &self.fn_predicates,
+        }
+    }
+
+    fn try_record_function_body_predicate(
+        &mut self,
+        sym_id: SymbolId,
+        params: &oxc_ast::ast::FormalParameters<'_>,
+        body: Option<&oxc_ast::ast::FunctionBody<'_>>,
+    ) {
+        let Some(body) = body else { return };
+        if body.statements.len() != 1 {
+            return;
+        }
+        if let Statement::ReturnStatement(ret) = &body.statements[0]
+            && let Some(arg) = &ret.argument
+            && let Some(pred) = extract_function_predicate(params, arg, &self.guard_ctx())
+        {
+            self.fn_predicates.insert(sym_id, pred);
+        }
+    }
+
     pub(super) fn extract_resolved_branch_guard(
         &mut self,
         test: &'a Expression<'a>,
     ) -> Option<(SymbolId, TypeId, GuardKind)> {
-        let (sym, guard) = extract_branch_guard(test, self.scoping, &self.class_ids)?;
+        let (sym, guard) = extract_branch_guard(test, &self.guard_ctx())?;
         let entry = *self.symbols.get(&sym)?;
         let scrutinee_ty = self.resolve_entry(entry);
         Some((sym, scrutinee_ty, guard))
@@ -613,7 +646,13 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 let Some((sym, path)) = extract_expr_path(disc_expr, self.scoping) else {
                     return false;
                 };
-                (sym, SwitchDisc::Path(path))
+                if path.is_empty()
+                    && let Some((base_sym, base_path)) = self.typeof_aliases.get(&sym)
+                {
+                    (*base_sym, SwitchDisc::Typeof(base_path.clone()))
+                } else {
+                    (sym, SwitchDisc::Path(path))
+                }
             }
         };
         let Some(&disc_entry) = self.symbols.get(&disc_sym) else {
@@ -1438,6 +1477,50 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             }
 
             self.bind_pattern(&declarator.id, init_ty, false, outer_level);
+            if decl.kind == VariableDeclarationKind::Const
+                && let BindingPattern::BindingIdentifier(ident) = &declarator.id
+                && let Some(sym_id) = ident.symbol_id.get()
+                && let Some(init) = &declarator.init
+            {
+                match unwrap_parens(init) {
+                    Expression::UnaryExpression(u)
+                        if u.operator == oxc_ast::ast::UnaryOperator::Typeof =>
+                    {
+                        if let Some((base_sym, path)) = extract_expr_path(&u.argument, self.scoping)
+                        {
+                            self.typeof_aliases.insert(sym_id, (base_sym, path));
+                        }
+                    }
+                    Expression::ArrowFunctionExpression(arrow) => match &arrow.body {
+                        oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => {
+                            self.try_record_function_body_predicate(
+                                sym_id,
+                                &arrow.params,
+                                Some(body.as_ref()),
+                            );
+                        }
+                        other => {
+                            if let Some(expr) = other.as_expression()
+                                && let Some(pred) = extract_function_predicate(
+                                    &arrow.params,
+                                    expr,
+                                    &self.guard_ctx(),
+                                )
+                            {
+                                self.fn_predicates.insert(sym_id, pred);
+                            }
+                        }
+                    },
+                    Expression::FunctionExpression(f) => {
+                        self.try_record_function_body_predicate(
+                            sym_id,
+                            &f.params,
+                            f.body.as_deref(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
             if is_alias
                 && let oxc_ast::ast::BindingPattern::BindingIdentifier(ident) = &declarator.id
                 && let Some(sym_id) = ident.symbol_id.get()
@@ -1628,6 +1711,10 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                         if let Some(cid) = cls {
                             self.class_ids.insert(sym_id, cid);
                         }
+                        if let Some((pidx, g)) = summary.exported_predicates.get(&imported_name) {
+                            let mapped_g = self.solver.graft_guard(&summary.solver, g, &mut map);
+                            self.fn_predicates.insert(sym_id, (*pidx, mapped_g));
+                        }
                         let hover_ty = match entry {
                             BindingEntry::Mono(t) => t,
                             BindingEntry::Poly(sc) => sc.body,
@@ -1645,6 +1732,10 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                         self.record_symbol(sym_id, entry);
                         if let Some(cid) = cls {
                             self.class_ids.insert(sym_id, cid);
+                        }
+                        if let Some((pidx, g)) = summary.exported_predicates.get("default") {
+                            let mapped_g = self.solver.graft_guard(&summary.solver, g, &mut map);
+                            self.fn_predicates.insert(sym_id, (*pidx, mapped_g));
                         }
                         let hover_ty = match entry {
                             BindingEntry::Mono(t) => t,
@@ -1757,6 +1848,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     self.exported_named.insert(name.clone(), entry);
                     if let Some(&cid) = self.class_ids.get(&sym_id) {
                         self.exported_classes.insert(name.clone(), cid);
+                    }
+                    if let Some(pred) = self.fn_predicates.get(&sym_id).cloned() {
+                        self.exported_predicates.insert(name.clone(), pred);
                     }
                     self.export_spans
                         .insert(name, self.shift_raw_span(ident.span));

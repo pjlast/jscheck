@@ -3029,4 +3029,28 @@ total = mul(total,
         assert_eq!(y_ty, Some("number"));
         assert_eq!(n_ty, Some("null"));
     }
+
+    #[test]
+    fn exports_and_imports_auto_inferred_predicate_functions_across_modules() {
+        let mut ws = Workspace::new("/pred-proj");
+        ws.set_overlay(
+            "guards.js",
+            "export const isString = (x) => typeof x === \"string\";\nexport function hasRunner(o) {\n  return Boolean(o && typeof o.run === \"function\");\n}\n",
+        );
+        let app_src = "import { isString, hasRunner } from \"./guards.js\";\nfunction f(o) {\n  if (isString(o.label)) return o.label.toUpperCase();\n  return null;\n}\nfunction g(o) {\n  if (hasRunner(o)) return o.run();\n  return null;\n}\nconst a = f({ label: \"ok\" });\nconst b = f({});\nconst c = g({ run: () => 7 });\nconst d = g(null);\n";
+        let app_path = ws.set_overlay("app.js", app_src);
+        let res = ws.analyze_file(&app_path).expect("analyze app.js");
+        assert!(res.diagnostics.is_empty(), "got: {:?}", res.diagnostics);
+
+        let ty_of = |name: &str| {
+            res.bindings
+                .iter()
+                .find(|b| b.name == name)
+                .map(|b| b.inferred_type.as_str())
+        };
+        assert_eq!(ty_of("a"), Some("string"));
+        assert_eq!(ty_of("b"), Some("null"));
+        assert_eq!(ty_of("c"), Some("number"));
+        assert_eq!(ty_of("d"), Some("null"));
+    }
 }

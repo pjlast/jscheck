@@ -624,7 +624,12 @@ impl Solver {
         }
     }
 
-    fn graft_guard(&mut self, src: &Solver, guard: &GuardKind, map: &mut GraftMap) -> GuardKind {
+    pub fn graft_guard(
+        &mut self,
+        src: &Solver,
+        guard: &GuardKind,
+        map: &mut GraftMap,
+    ) -> GuardKind {
         match guard {
             GuardKind::InstanceOf(cid) => GuardKind::InstanceOf(self.graft_class(src, *cid, map)),
             GuardKind::Prop { prop, inner } => GuardKind::Prop {
