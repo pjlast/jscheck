@@ -2,6 +2,7 @@
 //!
 //! Usage:
 //!   cargo run --release -p jscheck-workspace --example bench_workspace
+//!   cargo run --release -p jscheck-workspace --example bench_workspace -- --check
 //!   cargo run --release -p jscheck-workspace --example bench_workspace -- /path/to/repo
 
 use std::env;
@@ -12,17 +13,39 @@ use std::time::{Duration, Instant};
 use jscheck_workspace::Workspace;
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() {
-        run_synthetic_benchmark();
+    let mut check_budgets = false;
+    let mut targets: Vec<String> = Vec::new();
+    for arg in env::args().skip(1) {
+        if arg == "--check" {
+            check_budgets = true;
+        } else {
+            targets.push(arg);
+        }
+    }
+
+    let mut failures: Vec<String> = Vec::new();
+    if targets.is_empty() {
+        run_synthetic_benchmark(check_budgets, &mut failures);
     } else {
-        for target in &args {
-            run_real_repo_benchmark(Path::new(target));
+        for target in &targets {
+            run_real_repo_benchmark(Path::new(target), check_budgets, &mut failures);
+        }
+    }
+
+    if check_budgets {
+        if failures.is_empty() {
+            println!("\nALL PERFORMANCE BUDGETS PASSED.");
+        } else {
+            eprintln!("\nPERFORMANCE BUDGET FAILURES ({}):", failures.len());
+            for f in &failures {
+                eprintln!("  - {f}");
+            }
+            std::process::exit(1);
         }
     }
 }
 
-fn run_synthetic_benchmark() {
+fn run_synthetic_benchmark(check_budgets: bool, failures: &mut Vec<String>) {
     println!("=== Synthetic 500-File Workspace Benchmark (450 JS + 50 HTML) ===");
     let mut ws = Workspace::new("/bench-synthetic");
 
@@ -140,10 +163,10 @@ fn run_synthetic_benchmark() {
         }
     }
 
-    print_percentiles("Hover (warm)", &mut hover_times);
-    print_percentiles("Go-to-definition (cross-file)", &mut def_times);
-    print_percentiles("Find references (cross-file)", &mut ref_times);
-    print_percentiles("Dot completion (on-demand)", &mut comp_times);
+    let hover_p95 = print_percentiles("Hover (warm)", &mut hover_times);
+    let def_p95 = print_percentiles("Go-to-definition (cross-file)", &mut def_times);
+    let _ref_p95 = print_percentiles("Find references (cross-file)", &mut ref_times);
+    let comp_p95 = print_percentiles("Dot completion (on-demand)", &mut comp_times);
 
     // 3. Warm edit — internal body change on hot leaf_0.js (export fingerprint unchanged!)
     let hot_leaf = &leaf_paths[0];
@@ -154,14 +177,26 @@ fn run_synthetic_benchmark() {
     let invalidated_internal = ws.update_file(hot_leaf, internal_edit);
     let internal_dt = t.elapsed();
     let runs_after = ws.analysis_runs();
+    let internal_runs = runs_after - runs_before;
     println!(
         "Warm internal edit (hot leaf_0.js): {:.2}ms | invalidated={} file(s) | analysis_runs=+{}",
         ms(internal_dt),
         invalidated_internal.len(),
-        runs_after - runs_before
+        internal_runs
     );
 
-    // 4. Warm edit — export signature change on hot leaf_0.js (invalidates transitive dependents!)
+    // 4. Warm edit — adding an unused export on hot leaf_0.js (per-export fingerprint cutoff!)
+    let unused_export_edit = format!("{orig_leaf}\nexport const __bench_unused = 1;\n");
+    let t = Instant::now();
+    let invalidated_unused = ws.update_file(hot_leaf, unused_export_edit);
+    let unused_dt = t.elapsed();
+    println!(
+        "Warm unused-export edit (hot leaf_0.js): {:.2}ms | invalidated={} file(s)",
+        ms(unused_dt),
+        invalidated_unused.len()
+    );
+
+    // 5. Warm edit — export signature change on hot leaf_0.js (invalidates only wrap0 dependents!)
     let sig_edit = orig_leaf.replace("return [x];", "return 'changed';");
     let t = Instant::now();
     let invalidated_sig = ws.update_file(hot_leaf, sig_edit);
@@ -184,9 +219,37 @@ fn run_synthetic_benchmark() {
     if let Some(rss_mb) = read_peak_rss_mb() {
         println!("Peak RSS: {rss_mb:.1} MB");
     }
+
+    if check_budgets {
+        check_max_ms(
+            failures,
+            "synthetic cold check (500 files)",
+            ms(cold_dt),
+            2500.0,
+        );
+        check_max_ms(failures, "synthetic warm hover p95", hover_p95, 5.0);
+        check_max_ms(failures, "synthetic go-to-definition p95", def_p95, 5.0);
+        check_max_ms(failures, "synthetic dot completion p95", comp_p95, 150.0);
+        if invalidated_internal.len() != 1 || internal_runs != 1 {
+            failures.push(format!(
+                "warm internal edit expected invalidated=1, runs=+1; got invalidated={}, runs=+{}",
+                invalidated_internal.len(),
+                internal_runs
+            ));
+        }
+        let non_html_inv = invalidated_unused
+            .iter()
+            .filter(|p| p.extension().and_then(|e| e.to_str()) != Some("html"))
+            .count();
+        if non_html_inv != 1 {
+            failures.push(format!(
+                "warm unused-export edit invalidated {non_html_inv} JS files (expected 1)"
+            ));
+        }
+    }
 }
 
-fn run_real_repo_benchmark(root: &Path) {
+fn run_real_repo_benchmark(root: &Path, check_budgets: bool, failures: &mut Vec<String>) {
     println!("=== Real Repo Benchmark: {} ===", root.display());
     let mut files = Vec::new();
     collect_files(root, &mut files);
@@ -253,9 +316,9 @@ fn run_real_repo_benchmark(root: &Path) {
         }
     }
 
-    print_percentiles("Hover (warm)", &mut hover_times);
-    print_percentiles("Go-to-definition", &mut def_times);
-    print_percentiles("Dot completion (on-demand)", &mut comp_times);
+    let hover_p95 = print_percentiles("Hover (warm)", &mut hover_times);
+    let def_p95 = print_percentiles("Go-to-definition", &mut def_times);
+    let _comp_p95 = print_percentiles("Dot completion (on-demand)", &mut comp_times);
 
     // 3. Hot-module edit benchmark (prefer Vector3.js if present, else first JS file).
     let hot_file = files
@@ -306,6 +369,19 @@ fn run_real_repo_benchmark(root: &Path) {
 
     if let Some(rss_mb) = read_peak_rss_mb() {
         println!("Peak RSS: {rss_mb:.1} MB");
+    }
+
+    if check_budgets {
+        check_max_ms(failures, "real repo warm hover p95", hover_p95, 5.0);
+        check_max_ms(failures, "real repo go-to-definition p95", def_p95, 5.0);
+    }
+}
+
+fn check_max_ms(failures: &mut Vec<String>, label: &str, actual: f64, budget: f64) {
+    if actual > budget {
+        failures.push(format!(
+            "{label}: {actual:.2}ms exceeded budget {budget:.2}ms"
+        ));
     }
 }
 
@@ -359,10 +435,10 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-fn print_percentiles(label: &str, samples: &mut [Duration]) {
+fn print_percentiles(label: &str, samples: &mut [Duration]) -> f64 {
     if samples.is_empty() {
         println!("{label}: (no samples)");
-        return;
+        return 0.0;
     }
     samples.sort();
     let n = samples.len();
@@ -375,6 +451,7 @@ fn print_percentiles(label: &str, samples: &mut [Duration]) {
         ms(p95),
         ms(max)
     );
+    ms(p95)
 }
 
 fn read_peak_rss_mb() -> Option<f64> {

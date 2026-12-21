@@ -3249,4 +3249,111 @@ total = mul(total,
         );
         assert_eq!(inv_noop, vec![hub]);
     }
+
+    #[test]
+    fn deterministic_incremental_and_ide_work_count_regression_gate() {
+        let mut ws = Workspace::new("/perf-gate");
+
+        // 5 hub modules, each exporting two independent functions (`alpha{i}`, `beta{i}`).
+        let mut hubs = Vec::new();
+        for i in 0..5 {
+            hubs.push(ws.set_overlay(
+                format!("src/hub_{i}.js"),
+                format!(
+                    "export function alpha{i}(x) {{ return [x]; }}\n\
+                     export function beta{i}(n) {{ return n + 1; }}\n"
+                ),
+            ));
+        }
+
+        // 20 feature modules (10 import only `alpha`, 10 import only `beta`) forming a diamond.
+        let mut features = Vec::new();
+        for i in 0..20 {
+            let h = i % 5;
+            let src = if i < 10 {
+                format!(
+                    "import {{ alpha{h} }} from './hub_{h}.js';\n\
+                     export const res{i} = alpha{h}({i});\n"
+                )
+            } else {
+                format!(
+                    "import {{ beta{h} }} from './hub_{h}.js';\n\
+                     export const res{i} = beta{h}({i});\n"
+                )
+            };
+            features.push(ws.set_overlay(format!("src/feat_{i}.js"), src));
+        }
+
+        // 5 HTML pages importing a single feature module via `<script type="module">`.
+        let mut pages = Vec::new();
+        for i in 0..5 {
+            pages.push(ws.set_overlay(
+                format!("page_{i}.html"),
+                format!(
+                    "<script type=\"module\">\n\
+                     import {{ res{i} }} from './src/feat_{i}.js';\n\
+                     const out = res{i};\n\
+                     </script>\n"
+                ),
+            ));
+        }
+
+        // 1. Cold check analyzes every file at most once (no redundant diamond re-analysis).
+        for f in hubs.iter().chain(&features).chain(&pages) {
+            let res = ws.check_file(f).expect("check_file");
+            assert!(res.diagnostics.is_empty(), "{f:?}: {:?}", res.diagnostics);
+        }
+        assert_eq!(ws.analysis_runs(), 30);
+
+        // 2. Warm hover & cross-file go-to-definition must trigger ZERO re-analyses.
+        let feat0 = &features[0];
+        let _ = ws.analyze_file(feat0);
+        let runs_after_open = ws.analysis_runs();
+        let feat0_src = ws.read_file_content(feat0).unwrap();
+        let hover_off = feat0_src.find("res0").unwrap() as u32;
+        let def_off = feat0_src.find("alpha0").unwrap() as u32;
+        assert!(ws.hover_at(feat0, hover_off).is_some());
+        assert!(ws.goto_definition(feat0, def_off).is_some());
+        assert_eq!(
+            ws.analysis_runs(),
+            runs_after_open,
+            "warm hover and go-to-definition must not trigger re-analysis"
+        );
+
+        // 3. Internal body edit on `hub_0.js` invalidates ONLY `hub_0.js` (+1 run).
+        let hub0 = &hubs[0];
+        let runs_before = ws.analysis_runs();
+        let inv_internal = ws.update_file(
+            hub0,
+            "export function alpha0(x) { const y = x; return [y]; }\n\
+             export function beta0(n) { return n + 1; }\n",
+        );
+        assert_eq!(inv_internal.len(), 1);
+        assert_eq!(ws.analysis_runs() - runs_before, 1);
+
+        // 4. Adding an unused export on `hub_0.js` invalidates ONLY `hub_0.js` (0 dependents).
+        let runs_before = ws.analysis_runs();
+        let inv_unused = ws.update_file(
+            hub0,
+            "export function alpha0(x) { const y = x; return [y]; }\n\
+             export function beta0(n) { return n + 1; }\n\
+             export const unusedProbe = 123;\n",
+        );
+        assert_eq!(inv_unused, vec![hub0.clone()]);
+        assert_eq!(ws.analysis_runs() - runs_before, 1);
+
+        // 5. Changing `alpha0`'s signature invalidates ONLY `alpha0` importers (feat_0, feat_5,
+        //    page_0) and NOT `beta0` importers (feat_10, feat_15)!
+        let inv_alpha = ws.update_file(
+            hub0,
+            "export function alpha0(x) { return 'changed'; }\n\
+             export function beta0(n) { return n + 1; }\n\
+             export const unusedProbe = 123;\n",
+        );
+        assert!(inv_alpha.contains(&features[0]));
+        assert!(inv_alpha.contains(&features[5]));
+        assert!(inv_alpha.contains(&pages[0]));
+        assert!(!inv_alpha.contains(&features[10]));
+        assert!(!inv_alpha.contains(&features[15]));
+    }
 }
