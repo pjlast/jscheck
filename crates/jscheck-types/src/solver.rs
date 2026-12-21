@@ -3100,6 +3100,7 @@ impl Solver {
                 let out = self.arena.array(pair_arr);
                 Some(self.arena.func(vec![], out))
             }
+            "constructor" => Some(self.arena.func_with_rest(vec![], Some(unknown), arr_self)),
             _ => None,
         }
     }
@@ -3341,6 +3342,7 @@ fn is_builtin_array_prop(prop: &str) -> bool {
             | "values"
             | "entries"
             | "at"
+            | "constructor"
     )
 }
 

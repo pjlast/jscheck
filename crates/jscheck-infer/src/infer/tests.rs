@@ -2691,6 +2691,9 @@ let _ltcLib = null;
 
 class RectLight {
   static version = 2;
+  static {
+    this.prototype.isRectLight = true;
+  }
   static get kind() {
     return "rect";
   }
@@ -2707,6 +2710,30 @@ const ver = RectLight.version;
 const k = RectLight.kind;
 //    ^? string
 const inst = new RectLight();
+
+// Array.prototype.constructor (`new arr.constructor(n)`) preserves element type
+function cloneArr(xs) {
+  return new xs.constructor(xs.length);
+}
+const clonedNums = cloneArr([1, 2, 3]);
+//    ^? number[]
+
+// Self-referential object init inside a block (`WebGLBackground.js` pattern)
+const entryCache = new Map();
+function getEntry(key, tex) {
+  let entry = entryCache.get(key);
+  if (entry === undefined) {
+    entry = {
+      texture: null,
+      onDispose: function () {
+        entry.texture.removeEventListener("dispose", entry.onDispose);
+      },
+    };
+    entryCache.set(key, entry);
+  }
+  entry.texture = tex;
+  return entry;
+}
 // @no-error
 "#,
     );

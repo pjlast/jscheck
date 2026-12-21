@@ -1389,10 +1389,18 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 }
                 ClassElement::StaticBlock(block) => {
                     let saved_mw = self.class_method_this_writes.take();
+                    let prev_narrowed_this = std::mem::take(&mut self.narrowed_this_props);
+                    let proto_placeholder = self.solver.arena.object(BTreeMap::new(), true);
+                    let mut static_this_fields = BTreeMap::new();
+                    static_this_fields.insert("prototype".to_string(), proto_placeholder);
+                    let static_this_obj = self.solver.arena.object(static_this_fields, true);
+                    self.this_stack.push(static_this_obj);
                     let prev_terminated = self.terminated;
                     self.terminated = false;
                     self.infer_statements(&block.body);
                     self.terminated = prev_terminated;
+                    self.this_stack.pop();
+                    self.narrowed_this_props = prev_narrowed_this;
                     self.class_method_this_writes = saved_mw;
                 }
                 _ => {}

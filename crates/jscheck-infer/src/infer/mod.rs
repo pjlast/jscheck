@@ -520,10 +520,10 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             && self.level > decl_level
         {
             self.escaped_symbols.insert(sym_id);
-            // If this outer `let`/`var` is mutated elsewhere in the file, read its shared
+            // If this outer `let`/`var` is mutated anywhere in its enclosing scope (including
+            // self-referential init like `if (!e) { e = { fn() { e.x } }; }`), read its shared
             // lifetime cell unless it was locally narrowed/assigned inside this closure.
             if let Some(&(_, cell_ty)) = self.mutable_cells.get(&sym_id)
-                && self.closure_written_symbols.contains(&sym_id)
                 && !self.is_locally_narrowed_or_assigned(sym_id)
             {
                 return cell_ty;
