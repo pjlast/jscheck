@@ -2631,3 +2631,54 @@ const r3 = checkUnresolved({ tag: "a", fallback: "b" });
 "#,
     );
 }
+
+#[test]
+fn models_promise_optional_then_handlers_map_set_iterators_and_array_string_methods() {
+    assert_inline(
+        r#"
+// 1. Promise.then with 1 argument (omitted onRejected) & Response methods
+const p1 = Promise.resolve(42).then((n) => n + 1);
+//    ^? Promise<number>
+const p2 = fetch("/api/data")
+  .then((res) => {
+    const len = res.headers.get("Content-Length");
+    return res.blob();
+  })
+  .then((b) => b);
+const p3 = Promise.all([p1]).then(() => "done");
+//    ^? Promise<string>
+
+// 2. Map & Set keys/values/entries/forEach preserve inferred element types
+const m = new Map();
+m.set("a", 10);
+for (const k of m.keys()) {
+  const ku = k.toUpperCase();
+  //    ^? string
+}
+for (const v of m.values()) {
+  const v2 = v + 1;
+  //    ^? number
+}
+const s = new Set();
+s.add("hello");
+for (const item of s.values()) {
+  const len = item.length;
+  //    ^? number
+}
+
+// 3. Array splice / fill / flatMap / reduce / at & String match / search
+const arr = [1, 2, 3];
+const removed = arr.splice(0, 1);
+//    ^? number[]
+const filled = Array(4).fill(0);
+const itemAt = arr.at(-1);
+//    ^? number | undefined
+
+const matchRes = "foo-123".match(/\d+/);
+//    ^? null | string[]
+const idx = "hello".search(/l/);
+//    ^? number
+// @no-error
+"#,
+    );
+}

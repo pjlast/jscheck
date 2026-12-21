@@ -2874,22 +2874,44 @@ impl Solver {
         match prim {
             Prim::String => match name {
                 "length" => Some(self.arena.number()),
-                "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd" | "slice"
-                | "substring" | "replace" | "replaceAll" | "concat" | "repeat" | "padStart"
-                | "padEnd" | "charAt" | "toString" | "valueOf" => {
+                "toUpperCase" | "toLowerCase" | "toLocaleUpperCase" | "toLocaleLowerCase"
+                | "trim" | "trimStart" | "trimEnd" | "trimLeft" | "trimRight" | "slice"
+                | "substring" | "substr" | "replace" | "replaceAll" | "concat" | "repeat"
+                | "padStart" | "padEnd" | "charAt" | "normalize" | "toWellFormed" | "toString"
+                | "valueOf" => {
                     let s = self.arena.string();
                     Some(self.arena.func_with_rest(vec![], Some(unknown), s))
+                }
+                "at" => {
+                    let s = self.arena.string();
+                    let u = self.arena.undefined();
+                    let res = self.arena.union(vec![s, u]);
+                    Some(self.arena.func_with_rest(vec![], Some(unknown), res))
                 }
                 "split" => {
                     let s = self.arena.string();
                     let arr = self.arena.array(s);
                     Some(self.arena.func_with_rest(vec![], Some(unknown), arr))
                 }
-                "includes" | "startsWith" | "endsWith" => {
+                "match" => {
+                    let s = self.arena.string();
+                    let arr = self.arena.array(s);
+                    let null_ty = self.arena.null();
+                    let res = self.arena.union(vec![arr, null_ty]);
+                    Some(self.arena.func_with_rest(vec![], Some(unknown), res))
+                }
+                "matchAll" => {
+                    let s = self.arena.string();
+                    let arr = self.arena.array(s);
+                    let arr2 = self.arena.array(arr);
+                    Some(self.arena.func_with_rest(vec![], Some(unknown), arr2))
+                }
+                "includes" | "startsWith" | "endsWith" | "isWellFormed" => {
                     let b = self.arena.boolean();
                     Some(self.arena.func_with_rest(vec![], Some(unknown), b))
                 }
-                "indexOf" | "lastIndexOf" | "charCodeAt" | "codePointAt" | "localeCompare" => {
+                "indexOf" | "lastIndexOf" | "search" | "charCodeAt" | "codePointAt"
+                | "localeCompare" => {
                     let n = self.arena.number();
                     Some(self.arena.func_with_rest(vec![], Some(unknown), n))
                 }
@@ -2953,12 +2975,16 @@ impl Solver {
         span: Span,
     ) -> Option<TypeId> {
         let unknown = self.arena.unknown();
+        let undef = self.arena.undefined();
+        let null_ty = self.arena.null();
         let level = self.arena.type_level(rhs_ty);
         match name {
             "then" => {
                 let (_, next_val) = self.arena.fresh_var(level, span);
-                let on_fulfilled = self.arena.func(vec![inner], next_val);
-                let on_rejected = self.arena.func(vec![unknown], next_val);
+                let on_fulfilled_fn = self.arena.func(vec![inner], next_val);
+                let on_fulfilled = self.arena.union(vec![on_fulfilled_fn, undef, null_ty]);
+                let on_rejected_fn = self.arena.func(vec![unknown], next_val);
+                let on_rejected = self.arena.union(vec![on_rejected_fn, undef, null_ty]);
                 let out_promise = self.arena.promise(next_val);
                 Some(
                     self.arena
@@ -2967,13 +2993,15 @@ impl Solver {
             }
             "catch" => {
                 let (_, fallback) = self.arena.fresh_var(level, span);
-                let on_rejected = self.arena.func(vec![unknown], fallback);
+                let on_rejected_fn = self.arena.func(vec![unknown], fallback);
+                let on_rejected = self.arena.union(vec![on_rejected_fn, undef, null_ty]);
                 let merged = self.arena.union(vec![inner, fallback]);
                 let out_promise = self.arena.promise(merged);
                 Some(self.arena.func(vec![on_rejected], out_promise))
             }
             "finally" => {
-                let cb = self.arena.func(vec![], unknown);
+                let cb_fn = self.arena.func(vec![], unknown);
+                let cb = self.arena.union(vec![cb_fn, undef, null_ty]);
                 let out_promise = self.arena.promise(inner);
                 Some(self.arena.func(vec![cb], out_promise))
             }
@@ -2994,7 +3022,7 @@ impl Solver {
         let level = self.arena.type_level(rhs_ty);
         match name {
             "length" => Some(num),
-            "join" | "toString" => {
+            "join" | "toString" | "toLocaleString" => {
                 let s = self.arena.string();
                 Some(self.arena.func_with_rest(vec![], Some(unknown), s))
             }
@@ -3010,8 +3038,26 @@ impl Solver {
                 let res = self.arena.union(vec![elem, u]);
                 Some(self.arena.func(vec![], res))
             }
-            "slice" | "concat" | "reverse" | "sort" => {
+            "at" => {
+                let u = self.arena.undefined();
+                let res = self.arena.union(vec![elem, u]);
+                Some(self.arena.func_with_rest(vec![], Some(unknown), res))
+            }
+            "slice" | "splice" | "concat" | "reverse" | "sort" | "fill" | "copyWithin"
+            | "toReversed" | "toSorted" | "toSpliced" | "with" => {
                 Some(self.arena.func_with_rest(vec![], Some(unknown), arr_self))
+            }
+            "flat" => {
+                let flat_arr = self.arena.array(unknown);
+                Some(self.arena.func_with_rest(vec![], Some(unknown), flat_arr))
+            }
+            "flatMap" => {
+                let cb = self.arena.func(vec![elem, num, arr_self], unknown);
+                let out_arr = self.arena.array(unknown);
+                Some(self.arena.func(vec![cb], out_arr))
+            }
+            "reduce" | "reduceRight" => {
+                Some(self.arena.func_with_rest(vec![], Some(unknown), unknown))
             }
             "map" => {
                 let (_, mapped_elem) = self.arena.fresh_var(level, span);
@@ -3023,11 +3069,15 @@ impl Solver {
                 let cb = self.arena.func(vec![elem, num, arr_self], unknown);
                 Some(self.arena.func(vec![cb], arr_self))
             }
-            "find" => {
+            "find" | "findLast" => {
                 let cb = self.arena.func(vec![elem, num, arr_self], unknown);
                 let u = self.arena.undefined();
                 let res = self.arena.union(vec![elem, u]);
                 Some(self.arena.func(vec![cb], res))
+            }
+            "findIndex" | "findLastIndex" => {
+                let cb = self.arena.func(vec![elem, num, arr_self], unknown);
+                Some(self.arena.func(vec![cb], num))
             }
             "forEach" => {
                 let cb = self.arena.func(vec![elem, num, arr_self], unknown);
@@ -3038,6 +3088,17 @@ impl Solver {
                 let cb = self.arena.func(vec![elem, num, arr_self], unknown);
                 let b = self.arena.boolean();
                 Some(self.arena.func(vec![cb], b))
+            }
+            "keys" => {
+                let num_arr = self.arena.array(num);
+                Some(self.arena.func(vec![], num_arr))
+            }
+            "values" => Some(self.arena.func(vec![], arr_self)),
+            "entries" => {
+                let pair_elem = self.arena.union(vec![num, elem]);
+                let pair_arr = self.arena.array(pair_elem);
+                let out = self.arena.array(pair_arr);
+                Some(self.arena.func(vec![], out))
             }
             _ => None,
         }
@@ -3115,11 +3176,16 @@ impl Solver {
                 "length"
                     | "toUpperCase"
                     | "toLowerCase"
+                    | "toLocaleUpperCase"
+                    | "toLocaleLowerCase"
                     | "trim"
                     | "trimStart"
                     | "trimEnd"
+                    | "trimLeft"
+                    | "trimRight"
                     | "slice"
                     | "substring"
+                    | "substr"
                     | "replace"
                     | "replaceAll"
                     | "concat"
@@ -3127,9 +3193,16 @@ impl Solver {
                     | "padStart"
                     | "padEnd"
                     | "charAt"
+                    | "at"
+                    | "normalize"
+                    | "toWellFormed"
+                    | "isWellFormed"
                     | "toString"
                     | "valueOf"
                     | "split"
+                    | "match"
+                    | "matchAll"
+                    | "search"
                     | "includes"
                     | "startsWith"
                     | "endsWith"
@@ -3237,20 +3310,36 @@ fn is_builtin_array_prop(prop: &str) -> bool {
             | "map"
             | "filter"
             | "find"
+            | "findLast"
+            | "findIndex"
+            | "findLastIndex"
             | "forEach"
             | "some"
             | "every"
             | "includes"
             | "indexOf"
+            | "lastIndexOf"
             | "join"
+            | "toString"
+            | "toLocaleString"
             | "slice"
             | "concat"
             | "reduce"
+            | "reduceRight"
             | "flat"
             | "flatMap"
             | "sort"
             | "reverse"
             | "splice"
+            | "fill"
+            | "copyWithin"
+            | "toReversed"
+            | "toSorted"
+            | "toSpliced"
+            | "with"
+            | "keys"
+            | "values"
+            | "entries"
             | "at"
     )
 }

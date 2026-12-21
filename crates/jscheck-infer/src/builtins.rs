@@ -158,8 +158,13 @@ pub(crate) fn populate_builtins(
     promise_fields.insert("resolve".to_string(), resolve_fn);
     promise_fields.insert("reject".to_string(), reject_fn);
     promise_fields.insert("all".to_string(), all_fn);
+    promise_fields.insert("allSettled".to_string(), all_fn);
     promise_fields.insert(
         "race".to_string(),
+        solver.arena.func(vec![unknown], prom_unknown),
+    );
+    promise_fields.insert(
+        "any".to_string(),
         solver.arena.func(vec![unknown], prom_unknown),
     );
     let promise_global = solver.arena.object(promise_fields, true);
@@ -206,6 +211,27 @@ pub(crate) fn populate_builtins(
         "set".to_string(),
         solver.arena.func(vec![map_k, map_v], map_inst_placeholder),
     );
+    let map_keys_arr = solver.arena.array(map_k);
+    let map_vals_arr = solver.arena.array(map_v);
+    let map_entry_elem = solver.arena.union(vec![map_k, map_v]);
+    let map_entry_arr = solver.arena.array(map_entry_elem);
+    let map_entries_arr = solver.arena.array(map_entry_arr);
+    let map_foreach_cb = solver
+        .arena
+        .func(vec![map_v, map_k, map_inst_placeholder], unknown);
+    map_fields.insert("keys".to_string(), solver.arena.func(vec![], map_keys_arr));
+    map_fields.insert(
+        "values".to_string(),
+        solver.arena.func(vec![], map_vals_arr),
+    );
+    map_fields.insert(
+        "entries".to_string(),
+        solver.arena.func(vec![], map_entries_arr),
+    );
+    map_fields.insert(
+        "forEach".to_string(),
+        solver.arena.func(vec![map_foreach_cb], undef),
+    );
     let map_inst = solver.arena.class_instance(map_fields, map_cid);
     solver.constrain(map_inst, map_inst_placeholder, span);
     let map_ctor = solver.arena.func_with_rest(vec![], Some(unknown), map_inst);
@@ -226,6 +252,24 @@ pub(crate) fn populate_builtins(
     set_fields.insert(
         "add".to_string(),
         solver.arena.func(vec![set_v], set_inst_placeholder),
+    );
+    let set_vals_arr = solver.arena.array(set_v);
+    let set_entries_arr = solver.arena.array(set_vals_arr);
+    let set_foreach_cb = solver
+        .arena
+        .func(vec![set_v, set_v, set_inst_placeholder], unknown);
+    set_fields.insert("keys".to_string(), solver.arena.func(vec![], set_vals_arr));
+    set_fields.insert(
+        "values".to_string(),
+        solver.arena.func(vec![], set_vals_arr),
+    );
+    set_fields.insert(
+        "entries".to_string(),
+        solver.arena.func(vec![], set_entries_arr),
+    );
+    set_fields.insert(
+        "forEach".to_string(),
+        solver.arena.func(vec![set_foreach_cb], undef),
     );
     let set_inst = solver.arena.class_instance(set_fields, set_cid);
     solver.constrain(set_inst, set_inst_placeholder, span);
@@ -252,16 +296,52 @@ pub(crate) fn populate_builtins(
     global_classes
         .entry("Response".to_string())
         .or_insert(resp_cid);
+    let null_ty = solver.arena.null();
+    let str_or_null = solver.arena.union(vec![str_ty, null_ty]);
+    let mut headers_fields = BTreeMap::new();
+    headers_fields.insert(
+        "get".to_string(),
+        solver.arena.func(vec![str_ty], str_or_null),
+    );
+    headers_fields.insert("has".to_string(), solver.arena.func(vec![str_ty], bool_ty));
+    headers_fields.insert("set".to_string(), fn_to_undef);
+    headers_fields.insert("append".to_string(), fn_to_undef);
+    headers_fields.insert("delete".to_string(), fn_to_undef);
+    headers_fields.insert("forEach".to_string(), fn_to_undef);
+    headers_fields.insert("keys".to_string(), solver.arena.func(vec![], str_arr));
+    headers_fields.insert("values".to_string(), solver.arena.func(vec![], str_arr));
+    let str_arr2 = solver.arena.array(str_arr);
+    headers_fields.insert("entries".to_string(), solver.arena.func(vec![], str_arr2));
+    let headers_obj = solver.arena.object(headers_fields, true);
+
     let mut resp_fields = BTreeMap::new();
     resp_fields.insert("ok".to_string(), bool_ty);
     resp_fields.insert("status".to_string(), num);
     resp_fields.insert("statusText".to_string(), str_ty);
     resp_fields.insert("url".to_string(), str_ty);
+    resp_fields.insert("redirected".to_string(), bool_ty);
+    resp_fields.insert("type".to_string(), str_ty);
+    resp_fields.insert("bodyUsed".to_string(), bool_ty);
+    resp_fields.insert("headers".to_string(), headers_obj);
+    resp_fields.insert("body".to_string(), dynamic);
     let prom_str = solver.arena.promise(str_ty);
     let prom_dyn = solver.arena.promise(dynamic);
     resp_fields.insert("text".to_string(), solver.arena.func(vec![], prom_str));
     resp_fields.insert("json".to_string(), solver.arena.func(vec![], prom_dyn));
+    resp_fields.insert(
+        "arrayBuffer".to_string(),
+        solver.arena.func(vec![], prom_dyn),
+    );
+    resp_fields.insert("blob".to_string(), solver.arena.func(vec![], prom_dyn));
+    resp_fields.insert("bytes".to_string(), solver.arena.func(vec![], prom_dyn));
+    resp_fields.insert("formData".to_string(), solver.arena.func(vec![], prom_dyn));
+    let resp_placeholder = solver.arena.fresh_var(1, span).1;
+    resp_fields.insert(
+        "clone".to_string(),
+        solver.arena.func(vec![], resp_placeholder),
+    );
     let resp_inst = solver.arena.class_instance(resp_fields, resp_cid);
+    solver.constrain(resp_inst, resp_placeholder, span);
     let prom_resp = solver.arena.promise(resp_inst);
     let fetch_fn = solver
         .arena
