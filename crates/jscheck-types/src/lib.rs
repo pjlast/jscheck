@@ -15,7 +15,8 @@ pub use pretty::{
     MemberKind, TypeMember, collect_type_members, format_type, format_type_with_polarity,
 };
 pub use solver::{
-    ConflictReason, DeferredConstraint, GraftMap, GuardKind, Polarity, Solver, TypeConflict,
+    ConflictReason, DeferredConstraint, GraftMap, GuardKind, GuardOutcome, Polarity, Solver,
+    TypeConflict,
 };
 
 /// Source span (byte offsets into a source file), decoupled from parser lifetimes.

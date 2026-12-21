@@ -200,7 +200,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     ret_ty,
                     saw_return: false,
                 });
-                self.infer_statements(&body.statements);
+                self.infer_statements_with_tail(&body.statements, true);
                 let frame = self.return_stack.pop().expect("return frame balanced");
                 let body_span = self.shift_raw_span(arrow.span);
                 self.finalize_function_return(frame, body_span);
@@ -267,7 +267,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 ret_ty,
                 saw_return: false,
             });
-            self.infer_statements(&body.statements);
+            self.infer_statements_with_tail(&body.statements, true);
             let frame = self.return_stack.pop().expect("return frame balanced");
             self.finalize_function_return(frame, body_span);
         } else {
@@ -1153,6 +1153,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         cond: &'a ConditionalExpression<'a>,
         span: Span,
     ) -> TypeId {
+        let branch_guard = self.extract_resolved_branch_guard(&cond.test);
         self.infer_expression(&cond.test);
         let base_symbols = self.symbols.clone();
         let then_facts = extract_facts(&cond.test, self.scoping, true);
@@ -1169,10 +1170,21 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.symbols = self.merge_env_list(vec![cons_symbols, alt_symbols], span);
 
         let (_, out) = self.solver.arena.fresh_var(self.level, span);
-        self.solver
-            .constrain(cons_ty, out, self.span_of(&cond.consequent));
-        self.solver
-            .constrain(alt_ty, out, self.span_of(&cond.alternate));
+        if let Some((_, scrutinee_ty, guard)) = branch_guard {
+            self.solver.add_deferred_conditional_flow(
+                scrutinee_ty,
+                guard,
+                cons_ty,
+                alt_ty,
+                out,
+                span,
+            );
+        } else {
+            self.solver
+                .constrain(cons_ty, out, self.span_of(&cond.consequent));
+            self.solver
+                .constrain(alt_ty, out, self.span_of(&cond.alternate));
+        }
         out
     }
 

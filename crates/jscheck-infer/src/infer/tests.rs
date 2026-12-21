@@ -798,7 +798,9 @@ function getScore(k) {
 const sc = getScore("anyone");
 //    ^? number | undefined
 
-// Open/empty object with dynamic string key falls back explicitly to `Dynamic` (never `any`)
+// Open/empty object with dynamic string key falls back explicitly to `Dynamic` (never `any`).
+// With deferred conditional branch pruning, `typeof "k" === "string"` is provably always true,
+// eliminating the dead `return null;` branch; non-string keys select `null` and unions keep both.
 function readDynamic(obj, key) {
   if (typeof key === "string") {
     return obj[key];
@@ -806,6 +808,10 @@ function readDynamic(obj, key) {
   return null;
 }
 const dynVal = readDynamic({}, "k");
+//    ^? Dynamic
+const nonStrVal = readDynamic({}, 123);
+//    ^? null
+const mixedKeyVal = readDynamic({}, true ? "k" : 123);
 //    ^? null | Dynamic
 
 // Built-in String, Number, and Array prototype methods (TEST_CORPUS §4 & §9)
@@ -1786,6 +1792,146 @@ let opt = undefined;
 opt ||= { label: "default" };
 const ol = opt.label;
 //    ^? string
+// @no-error
+"#,
+    );
+}
+
+#[test]
+fn infers_polymorphic_conditional_branch_return_types() {
+    assert_inline(
+        r#"
+// 1. Classic if/else property truthiness guard (eliminates `null` when property is provably truthy)
+function maybeReturn(o) {
+  if (o.doSomething) {
+    return o.doSomething();
+  } else {
+    return null;
+  }
+}
+
+const withFn = { doSomething: () => 10 };
+const yNum = maybeReturn(withFn);
+//    ^? number
+
+const emptyObj = {};
+const yNull = maybeReturn(emptyObj);
+//    ^? null
+
+const maybeCb = true ? () => 10 : null;
+const yUnion = maybeReturn({ doSomething: maybeCb });
+//    ^? number | null
+
+// 2. Early-return guard clause (positive and negated)
+function earlyPos(o) {
+  if (o.doSomething) {
+    return o.doSomething();
+  }
+  return null;
+}
+const ep1 = earlyPos({ doSomething: () => "ok" });
+//    ^? string
+const ep2 = earlyPos({});
+//    ^? null
+
+function earlyNeg(o) {
+  if (!o.doSomething) return null;
+  return o.doSomething();
+}
+const en1 = earlyNeg({ doSomething: () => true });
+//    ^? boolean
+const en2 = earlyNeg({});
+//    ^? null
+
+// 3. Ternary expression and SSA phi-merged reassignment
+const maybeTern = (o) => (o.doSomething ? o.doSomething() : null);
+const t1 = maybeTern({ doSomething: () => 42 });
+//    ^? number
+const t2 = maybeTern({});
+//    ^? null
+
+function maybePhi(o) {
+  let res = null;
+  if (o.doSomething) {
+    res = o.doSomething();
+  }
+  return res;
+}
+const p1 = maybePhi({ doSomething: () => 99 });
+//    ^? number
+const p2 = maybePhi({});
+//    ^? null
+
+// 4. Compound `&&` guard on same scrutinee (`if (o && o.doSomething)`)
+function safeMaybeReturn(o) {
+  if (o && o.doSomething) {
+    return o.doSomething();
+  }
+  return null;
+}
+const s1 = safeMaybeReturn({ doSomething: () => 7 });
+//    ^? number
+const s2 = safeMaybeReturn({});
+//    ^? null
+const s3 = safeMaybeReturn(null);
+//    ^? null
+
+// 5. Transitive polymorphic forwarding across wrappers & `typeof` guards
+function forward(x) {
+  return maybeReturn(x);
+}
+const f1 = forward({ doSomething: () => "hi" });
+//    ^? string
+const f2 = forward({});
+//    ^? null
+
+function lenOrSelf(v) {
+  if (typeof v === "string") {
+    return v.length;
+  }
+  return v;
+}
+const l1 = lenOrSelf("hello");
+//    ^? number
+const l2 = lenOrSelf(true);
+//    ^? boolean
+const l3 = lenOrSelf(true ? "hello" : false);
+//    ^? number | boolean
+
+// 6. Soundness: potentially-falsy `number` property MUST keep both branches!
+function maybeCount(o) {
+  if (o.count) {
+    return o.count;
+  }
+  return null;
+}
+const mc = maybeCount({ count: 10 });
+//    ^? number | null
+
+// 7. Soundness: aliased/escaped object whose field is weakly mutated to `null` MUST keep both branches!
+function hasTag(o) {
+  if (o.tag) {
+    return 1;
+  }
+  return null;
+}
+const mutObj = { tag: "ok" };
+const aliasObj = mutObj;
+aliasObj.tag = null;
+const ym = hasTag(mutObj);
+//    ^? number | null
+
+// 8. Termination: cyclic self-referential object guard terminates cleanly!
+const cyc = { self: null };
+cyc.self = cyc;
+function hasSelf(x) {
+  if (x.self) {
+    return 1;
+  }
+  return null;
+}
+const cycRes = hasSelf(cyc);
+//    ^? number | null
 // @no-error
 "#,
     );

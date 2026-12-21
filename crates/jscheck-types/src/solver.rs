@@ -74,8 +74,37 @@ pub enum ConflictReason {
     IncompatibleTypes,
 }
 
-/// Runtime guard predicate used by [`DeferredConstraint::GuardFilter`] to filter
-/// polymorphic call-site arguments before entering a guarded branch.
+/// Three-valued abstract evaluation of a runtime guard predicate on a concrete leaf type.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum GuardOutcome {
+    /// Every runtime value inhabiting this type is provably guaranteed to satisfy the guard.
+    AlwaysTrue,
+    /// Every runtime value inhabiting this type is provably guaranteed to fail the guard.
+    AlwaysFalse,
+    /// Runtime values inhabiting this type may satisfy or fail the guard.
+    Either,
+}
+
+impl GuardOutcome {
+    pub const fn negate(self) -> Self {
+        match self {
+            Self::AlwaysTrue => Self::AlwaysFalse,
+            Self::AlwaysFalse => Self::AlwaysTrue,
+            Self::Either => Self::Either,
+        }
+    }
+
+    pub const fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::AlwaysTrue, Self::AlwaysTrue) => Self::AlwaysTrue,
+            (Self::AlwaysFalse, _) | (_, Self::AlwaysFalse) => Self::AlwaysFalse,
+            _ => Self::Either,
+        }
+    }
+}
+
+/// Runtime guard predicate used by [`DeferredConstraint::GuardFilter`] and
+/// [`DeferredConstraint::ConditionalFlow`] to evaluate guarded polymorphic branches.
 #[derive(Clone, Eq, PartialEq, Hash, Debug)]
 pub enum GuardKind {
     Truthy,
@@ -83,12 +112,31 @@ pub enum GuardKind {
     NonNullish,
     NotNull,
     NotUndefined,
+    IsArray,
     Typeof {
         tag: String,
         positive: bool,
     },
-    /// Duck-typing property truthiness check (`if (x && x.isStackTrace)`).
+    /// Property presence check (`"prop" in x`).
+    HasProp(String),
+    /// Duck-typing property truthiness check (`if (x.doSomething)`).
     HasTruthyProp(String),
+    /// Property nullish check (`if (x.prop != null)`).
+    PropNonNullish(String),
+    /// Property strict null check (`if (x.prop !== null)`).
+    PropNotNull(String),
+    /// Property strict undefined check (`if (x.prop !== undefined)`).
+    PropNotUndefined(String),
+    /// Discriminated property string literal equality (`if (x.kind === "num")`).
+    PropEqualsStr {
+        prop: String,
+        value: String,
+        positive: bool,
+    },
+    /// Logical conjunction of two guards on the same scrutinee (`if (o && o.doSomething)`).
+    And(Box<GuardKind>, Box<GuardKind>),
+    /// Logical negation of a guard (`if (!o.doSomething)`).
+    Not(Box<GuardKind>),
 }
 
 /// A deferred type-level constraint attached to type variables that fires lazily
@@ -142,6 +190,20 @@ pub enum DeferredConstraint {
     GuardFilter {
         src: TypeId,
         guard: GuardKind,
+        out: TypeId,
+        span: Span,
+    },
+    /// Deferred conditional branch constraint: evaluates `guard` on concrete lower bounds of
+    /// `scrutinee` and flows `then_ty <: out` only when the guard can hold, and `else_ty <: out`
+    /// only when the guard can fail. Enables automatic, annotation-free conditional return types
+    /// (e.g. `maybeReturn({ doSomething: () => 10 })` -> `number`, `maybeReturn({})` -> `null`).
+    ///
+    /// See `docs/REFERENCES.md` §5 (Deferred Conditional Branch Constraints).
+    ConditionalFlow {
+        scrutinee: TypeId,
+        guard: GuardKind,
+        then_ty: TypeId,
+        else_ty: TypeId,
         out: TypeId,
         span: Span,
     },
@@ -491,11 +553,45 @@ impl Solver {
                         vec![ns],
                     )
                 }
+                DeferredConstraint::ConditionalFlow {
+                    scrutinee,
+                    guard,
+                    then_ty,
+                    else_ty,
+                    out,
+                    span,
+                } => {
+                    let nsc = self.graft_type(src, *scrutinee, map, clear_origins);
+                    let nth = self.graft_type(src, *then_ty, map, clear_origins);
+                    let nel = self.graft_type(src, *else_ty, map, clear_origins);
+                    let no = self.graft_type(src, *out, map, clear_origins);
+                    (
+                        DeferredConstraint::ConditionalFlow {
+                            scrutinee: nsc,
+                            guard: guard.clone(),
+                            then_ty: nth,
+                            else_ty: nel,
+                            out: no,
+                            span: map_span(*span),
+                        },
+                        vec![nsc],
+                    )
+                }
             };
             let new_idx = self.deferred.len();
+            let guard_watch = match &mapped {
+                DeferredConstraint::ConditionalFlow {
+                    scrutinee, guard, ..
+                } => Some((*scrutinee, guard.clone())),
+                DeferredConstraint::GuardFilter { src, guard, .. } => Some((*src, guard.clone())),
+                _ => None,
+            };
             self.deferred.push(mapped);
             for w in watched {
                 self.watch_vars_in(w, new_idx);
+            }
+            if let Some((sc, g)) = guard_watch {
+                self.watch_vars_for_guard(sc, &g, new_idx);
             }
         }
     }
@@ -613,14 +709,66 @@ impl Solver {
         }
         let constraint = DeferredConstraint::GuardFilter {
             src,
-            guard,
+            guard: guard.clone(),
             out,
             span,
         };
         let idx = self.deferred.len();
         self.deferred.push(constraint.clone());
-        self.watch_vars_in(src, idx);
+        self.watch_vars_for_guard(src, &guard, idx);
         self.fire_deferred_indexed(idx, &constraint);
+    }
+
+    /// Register a deferred conditional branch constraint `if guard(scrutinee) then then_ty else else_ty <: out`.
+    pub fn add_deferred_conditional_flow(
+        &mut self,
+        scrutinee: TypeId,
+        guard: GuardKind,
+        then_ty: TypeId,
+        else_ty: TypeId,
+        out: TypeId,
+        span: Span,
+    ) {
+        if self.deferred.len() >= MAX_DEFERRED_CONSTRAINTS {
+            self.constrain(then_ty, out, span);
+            self.constrain(else_ty, out, span);
+            return;
+        }
+        let constraint = DeferredConstraint::ConditionalFlow {
+            scrutinee,
+            guard: guard.clone(),
+            then_ty,
+            else_ty,
+            out,
+            span,
+        };
+        let idx = self.deferred.len();
+        self.deferred.push(constraint.clone());
+        self.watch_vars_for_guard(scrutinee, &guard, idx);
+        self.fire_deferred_indexed(idx, &constraint);
+    }
+
+    /// Watch `scrutinee` and, for property-inspecting guards, also watch the referenced field
+    /// cells on any concrete object lower bounds so late weak-update mutations wake the guard.
+    fn watch_vars_for_guard(&mut self, scrutinee: TypeId, guard: &GuardKind, deferred_idx: usize) {
+        self.watch_vars_in(scrutinee, deferred_idx);
+        let mut props = Vec::new();
+        collect_guard_props(guard, &mut props);
+        if props.is_empty() {
+            return;
+        }
+        let mut leaves = Vec::new();
+        let mut visited = HashSet::new();
+        self.collect_concrete_leaves(scrutinee, &mut leaves, &mut visited);
+        for leaf in leaves {
+            if let TypeData::Object { fields, .. } = self.arena.get(leaf).clone() {
+                for prop in &props {
+                    if let Some(&field_ty) = fields.get(*prop) {
+                        self.watch_vars_in(field_ty, deferred_idx);
+                    }
+                }
+            }
+        }
     }
 
     fn watch_vars_in(&mut self, ty: TypeId, deferred_idx: usize) {
@@ -690,8 +838,13 @@ impl Solver {
                     DeferredConstraint::ArrayPush { array, .. } => {
                         self.watch_vars_in(*array, idx);
                     }
-                    DeferredConstraint::GuardFilter { src, .. } => {
-                        self.watch_vars_in(*src, idx);
+                    DeferredConstraint::GuardFilter { src, guard, .. } => {
+                        self.watch_vars_for_guard(*src, guard, idx);
+                    }
+                    DeferredConstraint::ConditionalFlow {
+                        scrutinee, guard, ..
+                    } => {
+                        self.watch_vars_for_guard(*scrutinee, guard, idx);
                     }
                 }
                 self.fire_deferred_indexed(idx, &c);
@@ -904,6 +1057,121 @@ impl Solver {
                     }
                 }
             }
+            DeferredConstraint::ConditionalFlow {
+                scrutinee,
+                ref guard,
+                then_ty,
+                else_ty,
+                out,
+                span,
+            } => {
+                let mut leaves = Vec::new();
+                let mut saw_unknown = false;
+                let mut visited = HashSet::new();
+                self.collect_conditional_leaves(
+                    scrutinee,
+                    &mut leaves,
+                    &mut saw_unknown,
+                    &mut visited,
+                );
+                let mut need_then = saw_unknown;
+                let mut need_else = saw_unknown;
+                for leaf in leaves {
+                    let mut eval_visited = HashSet::new();
+                    match self.eval_guard_on_leaf(leaf, guard, &mut eval_visited) {
+                        GuardOutcome::AlwaysTrue => need_then = true,
+                        GuardOutcome::AlwaysFalse => need_else = true,
+                        GuardOutcome::Either => {
+                            need_then = true;
+                            need_else = true;
+                        }
+                    }
+                    if need_then && need_else {
+                        break;
+                    }
+                }
+                if need_then {
+                    self.constrain(then_ty, out, span);
+                }
+                if need_else {
+                    self.constrain(else_ty, out, span);
+                }
+            }
+        }
+    }
+
+    fn collect_conditional_leaves(
+        &self,
+        ty: TypeId,
+        out: &mut Vec<TypeId>,
+        saw_unknown: &mut bool,
+        visited: &mut HashSet<TypeId>,
+    ) {
+        if out.len() >= 64 || !visited.insert(ty) {
+            return;
+        }
+        match self.arena.get(ty) {
+            TypeData::Var(v) => {
+                for &lb in &self.arena.var(*v).lower_bounds {
+                    self.collect_conditional_leaves(lb, out, saw_unknown, visited);
+                }
+            }
+            TypeData::Union(ms) => {
+                for &m in ms {
+                    self.collect_conditional_leaves(m, out, saw_unknown, visited);
+                }
+            }
+            TypeData::Never => {}
+            TypeData::Unknown => {
+                *saw_unknown = true;
+            }
+            _ => {
+                if !out.contains(&ty) {
+                    out.push(ty);
+                }
+            }
+        }
+    }
+
+    fn collect_guard_value_leaves(
+        &self,
+        ty: TypeId,
+        out: &mut Vec<TypeId>,
+        has_unknown: &mut bool,
+        visited: &mut HashSet<TypeId>,
+    ) {
+        if out.len() >= 64 || !visited.insert(ty) {
+            return;
+        }
+        match self.arena.get(ty) {
+            TypeData::Var(v) => {
+                let lowers = &self.arena.var(*v).lower_bounds;
+                if lowers.is_empty() {
+                    *has_unknown = true;
+                } else {
+                    for &lb in lowers {
+                        self.collect_guard_value_leaves(lb, out, has_unknown, visited);
+                    }
+                }
+            }
+            TypeData::Union(ms) => {
+                if ms.is_empty() {
+                    *has_unknown = true;
+                } else {
+                    for &m in ms {
+                        self.collect_guard_value_leaves(m, out, has_unknown, visited);
+                    }
+                }
+            }
+            TypeData::Never => {}
+            TypeData::Unknown | TypeData::Dynamic | TypeData::Error => {
+                *has_unknown = true;
+            }
+            _ => {
+                if !out.contains(&ty) {
+                    out.push(ty);
+                }
+            }
         }
     }
 
@@ -949,18 +1217,74 @@ impl Solver {
     }
 
     fn leaf_passes_guard(&self, leaf: TypeId, guard: &GuardKind) -> bool {
+        let mut visited = HashSet::new();
+        self.eval_guard_on_leaf(leaf, guard, &mut visited) != GuardOutcome::AlwaysFalse
+    }
+
+    /// Cycle-safe 3-valued evaluation of `guard` on a concrete leaf type `leaf`.
+    pub fn eval_guard_on_leaf(
+        &self,
+        leaf: TypeId,
+        guard: &GuardKind,
+        visited: &mut HashSet<TypeId>,
+    ) -> GuardOutcome {
         use crate::Prim;
         let data = self.arena.get(leaf);
         match guard {
-            GuardKind::Truthy => !matches!(data, TypeData::Prim(Prim::Null | Prim::Undefined)),
-            GuardKind::Falsy => !matches!(
-                data,
-                TypeData::Object { .. } | TypeData::Array(_) | TypeData::Func { .. }
-            ),
-            GuardKind::NonNullish => !matches!(data, TypeData::Prim(Prim::Null | Prim::Undefined)),
-            GuardKind::NotNull => !matches!(data, TypeData::Prim(Prim::Null)),
-            GuardKind::NotUndefined => !matches!(data, TypeData::Prim(Prim::Undefined)),
+            GuardKind::Not(inner) => self.eval_guard_on_leaf(leaf, inner, visited).negate(),
+            GuardKind::And(a, b) => {
+                let oa = self.eval_guard_on_leaf(leaf, a, visited);
+                if oa == GuardOutcome::AlwaysFalse {
+                    return GuardOutcome::AlwaysFalse;
+                }
+                let ob = self.eval_guard_on_leaf(leaf, b, visited);
+                oa.and(ob)
+            }
+            GuardKind::Truthy => match data {
+                TypeData::Prim(Prim::Null | Prim::Undefined) => GuardOutcome::AlwaysFalse,
+                TypeData::Object { .. }
+                | TypeData::Array(_)
+                | TypeData::Func { .. }
+                | TypeData::Promise(_) => GuardOutcome::AlwaysTrue,
+                TypeData::LiteralStr(s) => {
+                    if s.is_empty() {
+                        GuardOutcome::AlwaysFalse
+                    } else {
+                        GuardOutcome::AlwaysTrue
+                    }
+                }
+                _ => GuardOutcome::Either,
+            },
+            GuardKind::Falsy => self
+                .eval_guard_on_leaf(leaf, &GuardKind::Truthy, visited)
+                .negate(),
+            GuardKind::NonNullish => match data {
+                TypeData::Prim(Prim::Null | Prim::Undefined) => GuardOutcome::AlwaysFalse,
+                TypeData::Dynamic | TypeData::Unknown | TypeData::Error => GuardOutcome::Either,
+                _ => GuardOutcome::AlwaysTrue,
+            },
+            GuardKind::NotNull => match data {
+                TypeData::Prim(Prim::Null) => GuardOutcome::AlwaysFalse,
+                TypeData::Dynamic | TypeData::Unknown | TypeData::Error => GuardOutcome::Either,
+                _ => GuardOutcome::AlwaysTrue,
+            },
+            GuardKind::NotUndefined => match data {
+                TypeData::Prim(Prim::Undefined) => GuardOutcome::AlwaysFalse,
+                TypeData::Dynamic | TypeData::Unknown | TypeData::Error => GuardOutcome::Either,
+                _ => GuardOutcome::AlwaysTrue,
+            },
+            GuardKind::IsArray => match data {
+                TypeData::Array(_) => GuardOutcome::AlwaysTrue,
+                TypeData::Dynamic | TypeData::Unknown | TypeData::Error => GuardOutcome::Either,
+                _ => GuardOutcome::AlwaysFalse,
+            },
             GuardKind::Typeof { tag, positive } => {
+                if matches!(
+                    data,
+                    TypeData::Dynamic | TypeData::Unknown | TypeData::Error
+                ) {
+                    return GuardOutcome::Either;
+                }
                 let matches = matches!(
                     (data, tag.as_str()),
                     (
@@ -975,38 +1299,239 @@ impl Solver {
                         | (
                             TypeData::Prim(Prim::Null)
                                 | TypeData::Object { .. }
-                                | TypeData::Array(_),
+                                | TypeData::Array(_)
+                                | TypeData::Promise(_),
                             "object"
                         )
                 );
-                if *positive { matches } else { !matches }
+                let result = if *positive { matches } else { !matches };
+                if result {
+                    GuardOutcome::AlwaysTrue
+                } else {
+                    GuardOutcome::AlwaysFalse
+                }
             }
-            GuardKind::HasTruthyProp(prop) => match data {
-                TypeData::Object { fields, open, .. } => *open || fields.contains_key(prop),
-                TypeData::Array(_) => matches!(
-                    prop.as_str(),
-                    "length"
-                        | "push"
-                        | "pop"
-                        | "shift"
-                        | "unshift"
-                        | "map"
-                        | "filter"
-                        | "find"
-                        | "forEach"
-                        | "some"
-                        | "every"
-                        | "includes"
-                        | "indexOf"
-                        | "join"
-                        | "slice"
-                        | "concat"
-                ),
-                TypeData::Prim(prim) => self.has_builtin_prim_member(*prim, prop),
-                TypeData::LiteralStr(_) => self.has_builtin_prim_member(Prim::String, prop),
-                TypeData::Dynamic | TypeData::Unknown | TypeData::Error => true,
-                _ => false,
+            GuardKind::HasProp(prop) => match data {
+                TypeData::Object { fields, open, .. } => {
+                    if let Some(&field_ty) = fields.get(prop) {
+                        // Conservative if field might be an optional `.d.ts` property (`T | undefined`).
+                        if !visited.insert(leaf) {
+                            return GuardOutcome::Either;
+                        }
+                        let mut fl = Vec::new();
+                        let mut has_unk = false;
+                        self.collect_guard_value_leaves(
+                            field_ty,
+                            &mut fl,
+                            &mut has_unk,
+                            &mut HashSet::new(),
+                        );
+                        visited.remove(&leaf);
+                        if !has_unk
+                            && !fl.is_empty()
+                            && fl.iter().all(|&f| {
+                                !matches!(self.arena.get(f), TypeData::Prim(Prim::Undefined))
+                            })
+                        {
+                            GuardOutcome::AlwaysTrue
+                        } else {
+                            GuardOutcome::Either
+                        }
+                    } else if *open {
+                        GuardOutcome::Either
+                    } else if is_object_proto_method(prop) {
+                        GuardOutcome::AlwaysTrue
+                    } else {
+                        GuardOutcome::AlwaysFalse
+                    }
+                }
+                TypeData::Array(_) => {
+                    if is_builtin_array_prop(prop) || is_object_proto_method(prop) {
+                        GuardOutcome::AlwaysTrue
+                    } else {
+                        GuardOutcome::Either
+                    }
+                }
+                _ => GuardOutcome::Either,
             },
+            GuardKind::HasTruthyProp(prop) => {
+                self.eval_prop_guard_on_leaf(leaf, prop, &GuardKind::Truthy, visited)
+            }
+            GuardKind::PropNonNullish(prop) => {
+                self.eval_prop_guard_on_leaf(leaf, prop, &GuardKind::NonNullish, visited)
+            }
+            GuardKind::PropNotNull(prop) => {
+                self.eval_prop_guard_on_leaf(leaf, prop, &GuardKind::NotNull, visited)
+            }
+            GuardKind::PropNotUndefined(prop) => {
+                self.eval_prop_guard_on_leaf(leaf, prop, &GuardKind::NotUndefined, visited)
+            }
+            GuardKind::PropEqualsStr {
+                prop,
+                value,
+                positive,
+            } => {
+                let raw = match data {
+                    TypeData::Object { fields, open, .. } => match fields.get(prop) {
+                        Some(&field_ty) => {
+                            let mut fl = Vec::new();
+                            let mut has_unk = false;
+                            self.collect_guard_value_leaves(
+                                field_ty,
+                                &mut fl,
+                                &mut has_unk,
+                                &mut HashSet::new(),
+                            );
+                            if has_unk || fl.is_empty() {
+                                GuardOutcome::Either
+                            } else {
+                                let mut saw_match = false;
+                                let mut saw_non = false;
+                                for f in fl {
+                                    match self.arena.get(f) {
+                                        TypeData::LiteralStr(s) => {
+                                            if s == value {
+                                                saw_match = true;
+                                            } else {
+                                                saw_non = true;
+                                            }
+                                        }
+                                        TypeData::Prim(Prim::String) => {
+                                            saw_match = true;
+                                            saw_non = true;
+                                        }
+                                        _ => saw_non = true,
+                                    }
+                                }
+                                match (saw_match, saw_non) {
+                                    (true, false) => GuardOutcome::AlwaysTrue,
+                                    (false, true) => GuardOutcome::AlwaysFalse,
+                                    _ => GuardOutcome::Either,
+                                }
+                            }
+                        }
+                        None => {
+                            if *open {
+                                GuardOutcome::Either
+                            } else {
+                                GuardOutcome::AlwaysFalse
+                            }
+                        }
+                    },
+                    TypeData::Dynamic | TypeData::Unknown | TypeData::Error => GuardOutcome::Either,
+                    _ => GuardOutcome::AlwaysFalse,
+                };
+                if *positive { raw } else { raw.negate() }
+            }
+        }
+    }
+
+    fn eval_prop_guard_on_leaf(
+        &self,
+        leaf: TypeId,
+        prop: &str,
+        value_guard: &GuardKind,
+        visited: &mut HashSet<TypeId>,
+    ) -> GuardOutcome {
+        use crate::Prim;
+        let data = self.arena.get(leaf);
+        match data {
+            TypeData::Object { fields, open, .. } => match fields.get(prop) {
+                Some(&field_ty) => {
+                    if !visited.insert(leaf) {
+                        return GuardOutcome::Either;
+                    }
+                    let mut fl = Vec::new();
+                    let mut has_unk = false;
+                    self.collect_guard_value_leaves(
+                        field_ty,
+                        &mut fl,
+                        &mut has_unk,
+                        &mut HashSet::new(),
+                    );
+                    let outcome = if has_unk || fl.is_empty() {
+                        GuardOutcome::Either
+                    } else {
+                        let mut saw_true = false;
+                        let mut saw_false = false;
+                        for f in fl {
+                            match self.eval_guard_on_leaf(f, value_guard, visited) {
+                                GuardOutcome::AlwaysTrue => saw_true = true,
+                                GuardOutcome::AlwaysFalse => saw_false = true,
+                                GuardOutcome::Either => {
+                                    saw_true = true;
+                                    saw_false = true;
+                                }
+                            }
+                        }
+                        match (saw_true, saw_false) {
+                            (true, false) => GuardOutcome::AlwaysTrue,
+                            (false, true) => GuardOutcome::AlwaysFalse,
+                            _ => GuardOutcome::Either,
+                        }
+                    };
+                    visited.remove(&leaf);
+                    outcome
+                }
+                None => {
+                    if *open {
+                        GuardOutcome::Either
+                    } else if is_object_proto_method(prop) {
+                        // Built-in `Object.prototype` methods are always defined functions.
+                        GuardOutcome::AlwaysTrue
+                    } else {
+                        // Missing property on a closed object evaluates to `undefined`.
+                        let undef = self.arena.undefined();
+                        self.eval_guard_on_leaf(undef, value_guard, visited)
+                    }
+                }
+            },
+            TypeData::Array(_) => {
+                if prop == "length" {
+                    // `arr.length` is `number` (can be `0` -> falsy, always non-nullish).
+                    let num = self.arena.number();
+                    self.eval_guard_on_leaf(num, value_guard, visited)
+                } else if is_builtin_array_prop(prop) || is_object_proto_method(prop) {
+                    GuardOutcome::AlwaysTrue
+                } else {
+                    GuardOutcome::Either
+                }
+            }
+            TypeData::Prim(Prim::Null | Prim::Undefined) => GuardOutcome::AlwaysFalse,
+            TypeData::Prim(prim) => {
+                if prop == "length" && *prim == Prim::String {
+                    let num = self.arena.number();
+                    self.eval_guard_on_leaf(num, value_guard, visited)
+                } else if self.has_builtin_prim_member(*prim, prop) {
+                    GuardOutcome::AlwaysTrue
+                } else {
+                    let undef = self.arena.undefined();
+                    self.eval_guard_on_leaf(undef, value_guard, visited)
+                }
+            }
+            TypeData::LiteralStr(s) => {
+                if prop == "length" {
+                    if matches!(value_guard, GuardKind::Truthy) {
+                        if s.is_empty() {
+                            GuardOutcome::AlwaysFalse
+                        } else {
+                            GuardOutcome::AlwaysTrue
+                        }
+                    } else {
+                        GuardOutcome::AlwaysTrue
+                    }
+                } else if self.has_builtin_prim_member(Prim::String, prop) {
+                    GuardOutcome::AlwaysTrue
+                } else {
+                    let undef = self.arena.undefined();
+                    self.eval_guard_on_leaf(undef, value_guard, visited)
+                }
+            }
+            TypeData::Dynamic | TypeData::Unknown | TypeData::Error => GuardOutcome::Either,
+            _ => {
+                let undef = self.arena.undefined();
+                self.eval_guard_on_leaf(undef, value_guard, visited)
+            }
         }
     }
 
@@ -1640,6 +2165,51 @@ impl Solver {
                                 &mut ty_cache,
                             );
                             self.add_deferred_guard_filter(new_src, guard, new_out, span);
+                        }
+                        DeferredConstraint::ConditionalFlow {
+                            scrutinee,
+                            guard,
+                            then_ty,
+                            else_ty,
+                            out,
+                            span,
+                        } => {
+                            let new_scrutinee = self.instantiate_rec(
+                                scrutinee,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            let new_then = self.instantiate_rec(
+                                then_ty,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            let new_else = self.instantiate_rec(
+                                else_ty,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            let new_out = self.instantiate_rec(
+                                out,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            self.add_deferred_conditional_flow(
+                                new_scrutinee,
+                                guard,
+                                new_then,
+                                new_else,
+                                new_out,
+                                span,
+                            );
                         }
                     }
                 }
@@ -2302,6 +2872,69 @@ impl Solver {
     }
 }
 
+fn collect_guard_props<'a>(guard: &'a GuardKind, out: &mut Vec<&'a str>) {
+    match guard {
+        GuardKind::HasProp(p)
+        | GuardKind::HasTruthyProp(p)
+        | GuardKind::PropNonNullish(p)
+        | GuardKind::PropNotNull(p)
+        | GuardKind::PropNotUndefined(p)
+        | GuardKind::PropEqualsStr { prop: p, .. } => {
+            if !out.contains(&p.as_str()) {
+                out.push(p.as_str());
+            }
+        }
+        GuardKind::And(a, b) => {
+            collect_guard_props(a, out);
+            collect_guard_props(b, out);
+        }
+        GuardKind::Not(inner) => collect_guard_props(inner, out),
+        _ => {}
+    }
+}
+
+fn is_object_proto_method(prop: &str) -> bool {
+    matches!(
+        prop,
+        "toString"
+            | "valueOf"
+            | "hasOwnProperty"
+            | "isPrototypeOf"
+            | "propertyIsEnumerable"
+            | "toLocaleString"
+            | "constructor"
+    )
+}
+
+fn is_builtin_array_prop(prop: &str) -> bool {
+    matches!(
+        prop,
+        "length"
+            | "push"
+            | "pop"
+            | "shift"
+            | "unshift"
+            | "map"
+            | "filter"
+            | "find"
+            | "forEach"
+            | "some"
+            | "every"
+            | "includes"
+            | "indexOf"
+            | "join"
+            | "slice"
+            | "concat"
+            | "reduce"
+            | "flat"
+            | "flatMap"
+            | "sort"
+            | "reverse"
+            | "splice"
+            | "at"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2502,5 +3135,87 @@ mod tests {
         // Cyclic type renders cleanly without hanging.
         let rendered_cyc = crate::format_type(&dst.arena, dst_cyc);
         assert!(!rendered_cyc.is_empty());
+    }
+
+    #[test]
+    fn conditional_flow_prunes_dead_branches_polymorphically_and_across_grafts() {
+        let mut src = Solver::new();
+        let span = Span::new(0, 10);
+
+        // Model `function maybeReturn(o) { if (o.doSomething) return o.doSomething(); else return null; }`
+        let (_, o_ty) = src.arena.fresh_var(1, span);
+        let (_, o_then) = src.arena.fresh_var(1, span);
+        let (_, fn_prop) = src.arena.fresh_var(1, span);
+        let (_, call_res) = src.arena.fresh_var(1, span);
+        let (_, ret_ty) = src.arena.fresh_var(1, span);
+
+        src.add_deferred_guard_filter(
+            o_ty,
+            GuardKind::HasTruthyProp("doSomething".to_string()),
+            o_then,
+            span,
+        );
+        let mut req_fields = BTreeMap::new();
+        req_fields.insert("doSomething".to_string(), fn_prop);
+        let req_obj = src.arena.object(req_fields, true);
+        src.constrain(o_then, req_obj, span);
+        let call_expect = src.arena.func(vec![], call_res);
+        src.constrain(fn_prop, call_expect, span);
+
+        src.add_deferred_conditional_flow(
+            o_ty,
+            GuardKind::HasTruthyProp("doSomething".to_string()),
+            call_res,
+            src.arena.null(),
+            ret_ty,
+            span,
+        );
+        let maybe_fn = src.arena.func(vec![o_ty], ret_ty);
+
+        // Graft into a fresh solver (simulating cross-file `ModuleSummary`).
+        let mut dst = Solver::new();
+        let mut map = GraftMap::new();
+        let dst_fn = dst.graft_type(&src, maybe_fn, &mut map, true);
+        dst.finish_graft(&src, &mut map, true);
+        let scheme = TypeScheme {
+            level: 0,
+            body: dst_fn,
+        };
+
+        // Call 1: `{ doSomething: () => number }` -> `number` (no `null`!)
+        let inst1 = dst.instantiate(scheme, 0);
+        let (_, r1) = dst.arena.fresh_var(0, span);
+        let mut f1 = BTreeMap::new();
+        f1.insert(
+            "doSomething".to_string(),
+            dst.arena.func(vec![], dst.arena.number()),
+        );
+        let arg1 = dst.arena.object(f1, false);
+        let call1 = dst.arena.func(vec![arg1], r1);
+        dst.constrain(inst1, call1, span);
+        assert_eq!(crate::format_type(&dst.arena, r1), "number");
+
+        // Call 2: `{}` (closed empty object) -> `null` (zero conflicts!)
+        let inst2 = dst.instantiate(scheme, 0);
+        let (_, r2) = dst.arena.fresh_var(0, span);
+        let arg2 = dst.arena.object(BTreeMap::new(), false);
+        let call2 = dst.arena.func(vec![arg2], r2);
+        dst.constrain(inst2, call2, span);
+        assert_eq!(crate::format_type(&dst.arena, r2), "null");
+        assert!(dst.conflicts().is_empty());
+
+        // Call 3: `{ doSomething: (() => number) | null }` -> `number | null`!
+        let inst3 = dst.instantiate(scheme, 0);
+        let (_, r3) = dst.arena.fresh_var(0, span);
+        let num_ty = dst.arena.number();
+        let cb_fn = dst.arena.func(vec![], num_ty);
+        let null_ty = dst.arena.null();
+        let maybe_cb = dst.arena.union(vec![cb_fn, null_ty]);
+        let mut f3 = BTreeMap::new();
+        f3.insert("doSomething".to_string(), maybe_cb);
+        let arg3 = dst.arena.object(f3, false);
+        let call3 = dst.arena.func(vec![arg3], r3);
+        dst.constrain(inst3, call3, span);
+        assert_eq!(crate::format_type(&dst.arena, r3), "number | null");
     }
 }

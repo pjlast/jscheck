@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use jscheck_types::{ClassId, GraftMap, Polarity, Span, TypeData, TypeId, TypeScheme};
+use jscheck_types::{ClassId, GraftMap, GuardKind, Polarity, Span, TypeData, TypeId, TypeScheme};
 use oxc_ast::ast::{
     AssignmentTarget, BindingPattern, Class, ClassElement, Declaration, DoWhileStatement,
     ExportAllDeclaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind,
@@ -14,15 +14,23 @@ use oxc_ast::ast::{
 use oxc_semantic::SymbolId;
 
 use crate::ImportLink;
-use crate::narrow::{NarrowFact, extract_facts, narrow_type};
+use crate::narrow::{NarrowFact, extract_branch_guard, extract_facts, narrow_type};
 
 use super::{
-    BindingEntry, ClassMeta, InferCtx, graft_binding_entry, module_export_name_str,
+    BindingEntry, ClassMeta, InferCtx, ReturnFrame, graft_binding_entry, module_export_name_str,
     static_property_key,
 };
 
 impl<'a, 'e> InferCtx<'a, 'e> {
     pub(super) fn infer_statements(&mut self, stmts: &'a [Statement<'a>]) {
+        self.infer_statements_with_tail(stmts, false);
+    }
+
+    pub(super) fn infer_statements_with_tail(
+        &mut self,
+        stmts: &'a [Statement<'a>],
+        is_fn_body_tail: bool,
+    ) {
         // Register hoisted function declarations in this block for demand-driven inference:
         // functions infer in source order (seeing earlier `const`/`let` bindings) unless
         // referenced earlier, in which case they are inferred on demand at first reference.
@@ -48,9 +56,29 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             }
         }
 
+        self.infer_statements_body(stmts, is_fn_body_tail);
+    }
+
+    fn infer_statements_body(&mut self, stmts: &'a [Statement<'a>], is_fn_body_tail: bool) {
         // Infer statements in source order, stopping live flow once terminated.
-        for stmt in stmts {
+        for (idx, stmt) in stmts.iter().enumerate() {
             if self.terminated {
+                break;
+            }
+            // Early-return guard clause (`if (guard) { return a; } <rest>` or
+            // `if (guard) { return a; }` at the tail of a function body):
+            // treat the remaining statements (or implicit `undefined` return) as the guarded
+            // `else` branch so `ConditionalFlow` prunes dead return types polymorphically!
+            if let Statement::IfStatement(if_stmt) = stmt
+                && if_stmt.alternate.is_none()
+                && !self.return_stack.is_empty()
+                && (idx + 1 < stmts.len() || is_fn_body_tail)
+                && self.try_infer_guarded_early_return_if(
+                    if_stmt,
+                    &stmts[idx + 1..],
+                    is_fn_body_tail,
+                )
+            {
                 break;
             }
             match stmt {
@@ -190,7 +218,141 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
     }
 
+    pub(super) fn extract_resolved_branch_guard(
+        &mut self,
+        test: &'a Expression<'a>,
+    ) -> Option<(SymbolId, TypeId, GuardKind)> {
+        let (sym, guard) = extract_branch_guard(test, self.scoping)?;
+        let entry = *self.symbols.get(&sym)?;
+        let scrutinee_ty = self.resolve_entry(entry);
+        Some((sym, scrutinee_ty, guard))
+    }
+
+    /// Handle early-return guard clauses (`if (guard) { return a; } <rest>`) by evaluating
+    /// `<rest>` as the guarded `else` continuation and connecting both return paths via
+    /// [`DeferredConstraint::ConditionalFlow`]. Returns `true` if `<rest>` was consumed.
+    fn try_infer_guarded_early_return_if(
+        &mut self,
+        if_stmt: &'a IfStatement<'a>,
+        rest: &'a [Statement<'a>],
+        is_fn_body_tail: bool,
+    ) -> bool {
+        let Some((guard_sym, scrutinee_ty, guard)) =
+            self.extract_resolved_branch_guard(&if_stmt.test)
+        else {
+            return false;
+        };
+
+        self.infer_expression(&if_stmt.test);
+        let span = self.shift_raw_span(if_stmt.span);
+        let base_symbols = self.symbols.clone();
+        let then_facts = extract_facts(&if_stmt.test, self.scoping, true);
+        let else_facts = extract_facts(&if_stmt.test, self.scoping, false);
+
+        // Consequent branch with its own sub-return frame.
+        let (_, then_ret) = self.solver.arena.fresh_var(self.level, span);
+        self.return_stack.push(ReturnFrame {
+            ret_ty: then_ret,
+            saw_return: false,
+        });
+        self.terminated = false;
+        self.apply_narrow_facts(&then_facts, span);
+        let post_then_narrow = self.symbols.clone();
+        self.infer_statement(&if_stmt.consequent);
+        let then_frame = self.return_stack.pop().expect("return frame balanced");
+        let then_symbols = std::mem::replace(&mut self.symbols, base_symbols.clone());
+        let then_terminated = self.terminated;
+
+        if then_terminated {
+            // `then` exited early -> the remaining statements `rest` ARE the `else` branch!
+            let (_, else_ret) = self.solver.arena.fresh_var(self.level, span);
+            self.return_stack.push(ReturnFrame {
+                ret_ty: else_ret,
+                saw_return: false,
+            });
+            self.terminated = false;
+            self.apply_narrow_facts(&else_facts, span);
+            self.infer_statements_body(rest, is_fn_body_tail);
+            let else_frame = self.return_stack.pop().expect("return frame balanced");
+            let else_terminated = self.terminated;
+
+            // If we are at the function body tail and `else` fell off the end without returning,
+            // that fallthrough produces implicit `undefined` on the `else` path only!
+            let (else_val, else_has_val, final_terminated) = if !else_terminated && is_fn_body_tail
+            {
+                let undef = self.solver.arena.undefined();
+                self.solver.constrain(undef, else_frame.ret_ty, span);
+                (else_frame.ret_ty, true, true)
+            } else if else_frame.saw_return {
+                (else_frame.ret_ty, true, else_terminated)
+            } else {
+                (self.solver.arena.never(), false, else_terminated)
+            };
+
+            if then_frame.saw_return || else_has_val {
+                let then_val = if then_frame.saw_return {
+                    then_frame.ret_ty
+                } else {
+                    self.solver.arena.never()
+                };
+                if let Some(parent) = self.return_stack.last_mut() {
+                    let parent_ret = parent.ret_ty;
+                    parent.saw_return = true;
+                    self.solver.add_deferred_conditional_flow(
+                        scrutinee_ty,
+                        guard,
+                        then_val,
+                        else_val,
+                        parent_ret,
+                        span,
+                    );
+                }
+            }
+
+            self.terminated = final_terminated;
+            return true;
+        }
+
+        // `then` did NOT terminate -> handle normally (merge `then` and implicit empty `else`),
+        // letting the loop continue with `rest`!
+        self.terminated = false;
+        self.apply_narrow_facts(&else_facts, span);
+        let post_else_narrow = self.symbols.clone();
+        let else_symbols = std::mem::take(&mut self.symbols);
+        let else_terminated = self.terminated;
+
+        if then_frame.saw_return
+            && let Some(parent) = self.return_stack.last_mut()
+        {
+            let parent_ret = parent.ret_ty;
+            parent.saw_return = true;
+            let never = self.solver.arena.never();
+            self.solver.add_deferred_conditional_flow(
+                scrutinee_ty,
+                guard.clone(),
+                then_frame.ret_ty,
+                never,
+                parent_ret,
+                span,
+            );
+        }
+
+        self.merge_branches_guarded(
+            &base_symbols,
+            &post_then_narrow,
+            then_symbols,
+            then_terminated,
+            &post_else_narrow,
+            else_symbols,
+            else_terminated,
+            Some((guard_sym, scrutinee_ty, guard)),
+            span,
+        );
+        false
+    }
+
     fn infer_if_statement(&mut self, if_stmt: &'a IfStatement<'a>) {
+        let branch_guard = self.extract_resolved_branch_guard(&if_stmt.test);
         self.infer_expression(&if_stmt.test);
         let span = self.shift_raw_span(if_stmt.span);
         let base_symbols = self.symbols.clone();
@@ -198,27 +360,92 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         let then_facts = extract_facts(&if_stmt.test, self.scoping, true);
         let else_facts = extract_facts(&if_stmt.test, self.scoping, false);
 
+        let track_guarded_returns = branch_guard.is_some() && !self.return_stack.is_empty();
+
         // Consequent branch with positive narrowing facts.
+        let then_sub_frame = if track_guarded_returns {
+            let (_, r) = self.solver.arena.fresh_var(self.level, span);
+            self.return_stack.push(ReturnFrame {
+                ret_ty: r,
+                saw_return: false,
+            });
+            true
+        } else {
+            false
+        };
         self.terminated = false;
         self.apply_narrow_facts(&then_facts, span);
+        let post_then_narrow = self.symbols.clone();
         self.infer_statement(&if_stmt.consequent);
-        let then_symbols = std::mem::replace(&mut self.symbols, base_symbols);
+        let then_frame = if then_sub_frame {
+            self.return_stack.pop()
+        } else {
+            None
+        };
+        let then_symbols = std::mem::replace(&mut self.symbols, base_symbols.clone());
         let then_terminated = self.terminated;
 
         // Alternate branch with negative narrowing facts.
+        let else_sub_frame = if track_guarded_returns {
+            let (_, r) = self.solver.arena.fresh_var(self.level, span);
+            self.return_stack.push(ReturnFrame {
+                ret_ty: r,
+                saw_return: false,
+            });
+            true
+        } else {
+            false
+        };
         self.terminated = false;
         self.apply_narrow_facts(&else_facts, span);
+        let post_else_narrow = self.symbols.clone();
         if let Some(alt) = &if_stmt.alternate {
             self.infer_statement(alt);
         }
+        let else_frame = if else_sub_frame {
+            self.return_stack.pop()
+        } else {
+            None
+        };
         let else_symbols = std::mem::take(&mut self.symbols);
         let else_terminated = self.terminated;
 
-        self.merge_branches(
+        if let (Some((_, scrutinee_ty, guard)), Some(tf), Some(ef)) =
+            (&branch_guard, then_frame, else_frame)
+            && (tf.saw_return || ef.saw_return)
+            && let Some(parent) = self.return_stack.last_mut()
+        {
+            let parent_ret = parent.ret_ty;
+            parent.saw_return = true;
+            let then_val = if tf.saw_return {
+                tf.ret_ty
+            } else {
+                self.solver.arena.never()
+            };
+            let else_val = if ef.saw_return {
+                ef.ret_ty
+            } else {
+                self.solver.arena.never()
+            };
+            self.solver.add_deferred_conditional_flow(
+                *scrutinee_ty,
+                guard.clone(),
+                then_val,
+                else_val,
+                parent_ret,
+                span,
+            );
+        }
+
+        self.merge_branches_guarded(
+            &base_symbols,
+            &post_then_narrow,
             then_symbols,
             then_terminated,
+            &post_else_narrow,
             else_symbols,
             else_terminated,
+            branch_guard,
             span,
         );
     }
@@ -525,6 +752,78 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.symbols = final_symbols;
         self.terminated = false;
         self.apply_narrow_facts(exit_facts, span);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn merge_branches_guarded(
+        &mut self,
+        base_symbols: &HashMap<SymbolId, BindingEntry>,
+        post_then_narrow: &HashMap<SymbolId, BindingEntry>,
+        then_symbols: HashMap<SymbolId, BindingEntry>,
+        then_terminated: bool,
+        post_else_narrow: &HashMap<SymbolId, BindingEntry>,
+        else_symbols: HashMap<SymbolId, BindingEntry>,
+        else_terminated: bool,
+        branch_guard: Option<(SymbolId, TypeId, GuardKind)>,
+        span: Span,
+    ) {
+        match (then_terminated, else_terminated) {
+            (true, true) => {
+                self.symbols = then_symbols;
+                self.terminated = true;
+            }
+            (true, false) => {
+                self.symbols = else_symbols;
+                self.terminated = false;
+            }
+            (false, true) => {
+                self.symbols = then_symbols;
+                self.terminated = false;
+            }
+            (false, false) => {
+                if let Some((_, scrutinee_ty, guard)) = branch_guard {
+                    let mut merged = then_symbols;
+                    let mut keys: Vec<SymbolId> = merged.keys().copied().collect();
+                    keys.sort_unstable();
+                    for sym_id in keys {
+                        let Some(&a) = merged.get(&sym_id) else {
+                            continue;
+                        };
+                        let Some(&b) = else_symbols.get(&sym_id) else {
+                            continue;
+                        };
+                        if a == b {
+                            continue;
+                        }
+                        // If a symbol was only narrowed (never reassigned in either branch),
+                        // restore its pre-branch binding instead of wrapping it in a phi!
+                        if post_then_narrow.get(&sym_id) == Some(&a)
+                            && post_else_narrow.get(&sym_id) == Some(&b)
+                            && let Some(&orig) = base_symbols.get(&sym_id)
+                        {
+                            merged.insert(sym_id, orig);
+                            continue;
+                        }
+                        let ty_a = self.resolve_entry(a);
+                        let ty_b = self.resolve_entry(b);
+                        let (_, phi) = self.solver.arena.fresh_var(self.level, span);
+                        self.solver.add_deferred_conditional_flow(
+                            scrutinee_ty,
+                            guard.clone(),
+                            ty_a,
+                            ty_b,
+                            phi,
+                            span,
+                        );
+                        merged.insert(sym_id, BindingEntry::Mono(phi));
+                    }
+                    self.symbols = merged;
+                } else {
+                    self.symbols = self.merge_env_list(vec![then_symbols, else_symbols], span);
+                }
+                self.terminated = false;
+            }
+        }
     }
 
     fn merge_branches(

@@ -87,6 +87,272 @@ impl NarrowFact {
     }
 }
 
+/// Extract an exact, pure single-scrutinee guard predicate from a branch condition `expr`.
+///
+/// Returns `Some((sym, guard))` **only** when the entire condition is captured faithfully by
+/// `guard` on `sym` (no unmodeled side conditions dropped), so 3-valued evaluation
+/// (`AlwaysTrue` / `AlwaysFalse` / `Either`) is sound for pruning dead polymorphic branches.
+pub(crate) fn extract_branch_guard(
+    expr: &Expression<'_>,
+    scoping: &Scoping,
+) -> Option<(SymbolId, GuardKind)> {
+    match expr {
+        Expression::ParenthesizedExpression(paren) => {
+            extract_branch_guard(&paren.expression, scoping)
+        }
+        Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::LogicalNot => {
+            let (sym, inner) = extract_branch_guard(&unary.argument, scoping)?;
+            Some((sym, negate_guard(inner)))
+        }
+        Expression::LogicalExpression(logical) => {
+            let (sym_l, g_l) = extract_branch_guard(&logical.left, scoping)?;
+            let (sym_r, g_r) = extract_branch_guard(&logical.right, scoping)?;
+            if sym_l != sym_r {
+                return None;
+            }
+            match logical.operator {
+                LogicalOperator::And => Some((sym_l, GuardKind::And(Box::new(g_l), Box::new(g_r)))),
+                LogicalOperator::Or => {
+                    // De Morgan: `a || b` <=> `!(!a && !b)`.
+                    let neg_both =
+                        GuardKind::And(Box::new(negate_guard(g_l)), Box::new(negate_guard(g_r)));
+                    Some((sym_l, GuardKind::Not(Box::new(neg_both))))
+                }
+                _ => None,
+            }
+        }
+        Expression::Identifier(ident) => {
+            let sym = scoping.get_reference(ident.reference_id()).symbol_id()?;
+            Some((sym, GuardKind::Truthy))
+        }
+        Expression::StaticMemberExpression(member) => {
+            let sym = ident_symbol(&member.object, scoping)?;
+            Some((
+                sym,
+                GuardKind::HasTruthyProp(member.property.name.as_str().to_string()),
+            ))
+        }
+        Expression::BinaryExpression(bin) => match bin.operator {
+            BinaryOperator::StrictEquality
+            | BinaryOperator::Equality
+            | BinaryOperator::StrictInequality
+            | BinaryOperator::Inequality => {
+                let is_eq = matches!(
+                    bin.operator,
+                    BinaryOperator::StrictEquality | BinaryOperator::Equality
+                );
+                let is_loose = matches!(
+                    bin.operator,
+                    BinaryOperator::Equality | BinaryOperator::Inequality
+                );
+                if let Some((sym, tag)) = extract_typeof_pair(&bin.left, &bin.right, scoping)
+                    .or_else(|| extract_typeof_pair(&bin.right, &bin.left, scoping))
+                {
+                    return Some((
+                        sym,
+                        GuardKind::Typeof {
+                            tag,
+                            positive: is_eq,
+                        },
+                    ));
+                }
+                if let Some(fact) = extract_nullish_pair(
+                    &bin.left, &bin.right, scoping, is_loose, is_eq,
+                )
+                .or_else(|| extract_nullish_pair(&bin.right, &bin.left, scoping, is_loose, is_eq))
+                {
+                    return fact_to_guard(&fact);
+                }
+                if let Some(fact) =
+                    extract_prop_nullish_pair(&bin.left, &bin.right, scoping, is_loose, is_eq)
+                        .or_else(|| {
+                            extract_prop_nullish_pair(
+                                &bin.right, &bin.left, scoping, is_loose, is_eq,
+                            )
+                        })
+                {
+                    return fact_to_guard(&fact);
+                }
+                if let Some(fact) = extract_prop_eq_str(&bin.left, &bin.right, scoping, is_eq)
+                    .or_else(|| extract_prop_eq_str(&bin.right, &bin.left, scoping, is_eq))
+                {
+                    return fact_to_guard(&fact);
+                }
+                None
+            }
+            BinaryOperator::In => {
+                let prop = string_literal_value(&bin.left)?;
+                let sym = ident_symbol(&bin.right, scoping)?;
+                Some((sym, GuardKind::HasProp(prop)))
+            }
+            _ => None,
+        },
+        Expression::CallExpression(call) => {
+            if let Expression::StaticMemberExpression(member) = &call.callee
+                && let Expression::Identifier(obj) = &member.object
+                && obj.name.as_str() == "Array"
+                && member.property.name.as_str() == "isArray"
+                && let Some(arg) = call.arguments.first().and_then(|a| a.as_expression())
+                && let Some(sym) = ident_symbol(arg, scoping)
+            {
+                return Some((sym, GuardKind::IsArray));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn negate_guard(guard: GuardKind) -> GuardKind {
+    match guard {
+        GuardKind::Truthy => GuardKind::Falsy,
+        GuardKind::Falsy => GuardKind::Truthy,
+        GuardKind::Not(inner) => *inner,
+        GuardKind::Typeof { tag, positive } => GuardKind::Typeof {
+            tag,
+            positive: !positive,
+        },
+        GuardKind::PropEqualsStr {
+            prop,
+            value,
+            positive,
+        } => GuardKind::PropEqualsStr {
+            prop,
+            value,
+            positive: !positive,
+        },
+        other => GuardKind::Not(Box::new(other)),
+    }
+}
+
+fn fact_to_guard(fact: &NarrowFact) -> Option<(SymbolId, GuardKind)> {
+    match fact {
+        NarrowFact::Typeof { sym, tag, positive } => Some((
+            *sym,
+            GuardKind::Typeof {
+                tag: tag.clone(),
+                positive: *positive,
+            },
+        )),
+        NarrowFact::NullCheck {
+            sym,
+            include_undefined,
+            positive,
+        } => {
+            let non_null = if *include_undefined {
+                GuardKind::NonNullish
+            } else {
+                GuardKind::NotNull
+            };
+            Some((
+                *sym,
+                if *positive {
+                    GuardKind::Not(Box::new(non_null))
+                } else {
+                    non_null
+                },
+            ))
+        }
+        NarrowFact::UndefinedCheck { sym, positive } => Some((
+            *sym,
+            if *positive {
+                GuardKind::Not(Box::new(GuardKind::NotUndefined))
+            } else {
+                GuardKind::NotUndefined
+            },
+        )),
+        NarrowFact::Truthy { sym, positive } => Some((
+            *sym,
+            if *positive {
+                GuardKind::Truthy
+            } else {
+                GuardKind::Falsy
+            },
+        )),
+        NarrowFact::HasProp {
+            sym,
+            prop,
+            positive,
+        } => Some((
+            *sym,
+            if *positive {
+                GuardKind::HasProp(prop.clone())
+            } else {
+                GuardKind::Not(Box::new(GuardKind::HasProp(prop.clone())))
+            },
+        )),
+        NarrowFact::PropTruthy {
+            sym,
+            prop,
+            positive,
+        } => Some((
+            *sym,
+            if *positive {
+                GuardKind::HasTruthyProp(prop.clone())
+            } else {
+                GuardKind::Not(Box::new(GuardKind::HasTruthyProp(prop.clone())))
+            },
+        )),
+        NarrowFact::PropNullCheck {
+            sym,
+            prop,
+            include_undefined,
+            positive,
+        } => {
+            let non_null = if *include_undefined {
+                GuardKind::PropNonNullish(prop.clone())
+            } else {
+                GuardKind::PropNotNull(prop.clone())
+            };
+            Some((
+                *sym,
+                if *positive {
+                    GuardKind::Not(Box::new(non_null))
+                } else {
+                    non_null
+                },
+            ))
+        }
+        NarrowFact::PropUndefinedCheck {
+            sym,
+            prop,
+            positive,
+        } => {
+            let g = GuardKind::PropNotUndefined(prop.clone());
+            Some((
+                *sym,
+                if *positive {
+                    GuardKind::Not(Box::new(g))
+                } else {
+                    g
+                },
+            ))
+        }
+        NarrowFact::IsArray { sym, positive } => Some((
+            *sym,
+            if *positive {
+                GuardKind::IsArray
+            } else {
+                GuardKind::Not(Box::new(GuardKind::IsArray))
+            },
+        )),
+        NarrowFact::PropEqualsStr {
+            sym,
+            prop,
+            value,
+            positive,
+        } => Some((
+            *sym,
+            GuardKind::PropEqualsStr {
+                prop: prop.clone(),
+                value: value.clone(),
+                positive: *positive,
+            },
+        )),
+        NarrowFact::InstanceOf { .. } => None,
+    }
+}
+
 /// Extract narrowing facts that hold when `expr` evaluates to `truthy` (`true` for then-branch,
 /// `false` for else-branch).
 pub(crate) fn extract_facts(
@@ -675,12 +941,33 @@ fn narrow_unconstrained(
             let u = solver.arena.unknown();
             solver.arena.array(u)
         }
+        NarrowFact::IsArray {
+            positive: false, ..
+        } => {
+            let (_, filtered) = solver.arena.fresh_var(level, span);
+            solver.add_deferred_guard_filter(
+                orig,
+                GuardKind::Not(Box::new(GuardKind::IsArray)),
+                filtered,
+                span,
+            );
+            filtered
+        }
         NarrowFact::HasProp {
             prop,
             positive: true,
             ..
+        } => {
+            let (_, filtered) = solver.arena.fresh_var(level, span);
+            solver.add_deferred_guard_filter(
+                orig,
+                GuardKind::HasProp(prop.clone()),
+                filtered,
+                span,
+            );
+            filtered
         }
-        | NarrowFact::PropTruthy {
+        NarrowFact::PropTruthy {
             prop,
             positive: true,
             ..
@@ -689,6 +976,54 @@ fn narrow_unconstrained(
             solver.add_deferred_guard_filter(
                 orig,
                 GuardKind::HasTruthyProp(prop.clone()),
+                filtered,
+                span,
+            );
+            filtered
+        }
+        NarrowFact::PropNullCheck {
+            prop,
+            include_undefined,
+            positive: false,
+            ..
+        } => {
+            let (_, filtered) = solver.arena.fresh_var(level, span);
+            let guard = if *include_undefined {
+                GuardKind::PropNonNullish(prop.clone())
+            } else {
+                GuardKind::PropNotNull(prop.clone())
+            };
+            solver.add_deferred_guard_filter(orig, guard, filtered, span);
+            filtered
+        }
+        NarrowFact::PropUndefinedCheck {
+            prop,
+            positive: false,
+            ..
+        } => {
+            let (_, filtered) = solver.arena.fresh_var(level, span);
+            solver.add_deferred_guard_filter(
+                orig,
+                GuardKind::PropNotUndefined(prop.clone()),
+                filtered,
+                span,
+            );
+            filtered
+        }
+        NarrowFact::PropEqualsStr {
+            prop,
+            value,
+            positive,
+            ..
+        } => {
+            let (_, filtered) = solver.arena.fresh_var(level, span);
+            solver.add_deferred_guard_filter(
+                orig,
+                GuardKind::PropEqualsStr {
+                    prop: prop.clone(),
+                    value: value.clone(),
+                    positive: *positive,
+                },
                 filtered,
                 span,
             );

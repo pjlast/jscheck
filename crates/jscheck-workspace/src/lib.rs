@@ -3003,4 +3003,30 @@ total = mul(total,
             "import { z } from \"pkg-z\";\nimport { formatUser } from \"./helpers.js\";\nconst r = formatUser({ name: \"Ada\" });\nconst x = z;\n"
         );
     }
+
+    #[test]
+    fn preserves_conditional_branch_pruning_across_esm_modules() {
+        let mut ws = Workspace::new("/cond-proj");
+        ws.set_overlay(
+            "maybe.js",
+            "export function maybeReturn(o) {\n  if (o.doSomething) {\n    return o.doSomething();\n  } else {\n    return null;\n  }\n}\n",
+        );
+        let main_src = "import { maybeReturn } from \"./maybe.js\";\nconst o = { doSomething: () => 10 };\nconst y = maybeReturn(o);\nconst n = maybeReturn({});\n";
+        let main_path = ws.set_overlay("main.js", main_src);
+        let res = ws.analyze_file(&main_path).expect("analyze main.js");
+        assert!(res.diagnostics.is_empty(), "got: {:?}", res.diagnostics);
+
+        let y_ty = res
+            .bindings
+            .iter()
+            .find(|b| b.name == "y")
+            .map(|b| b.inferred_type.as_str());
+        let n_ty = res
+            .bindings
+            .iter()
+            .find(|b| b.name == "n")
+            .map(|b| b.inferred_type.as_str());
+        assert_eq!(y_ty, Some("number"));
+        assert_eq!(n_ty, Some("null"));
+    }
 }
