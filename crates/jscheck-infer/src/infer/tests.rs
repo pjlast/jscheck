@@ -2315,3 +2315,104 @@ const ep2 = earlyPred(42);
 "#,
     );
 }
+
+#[test]
+fn class_and_object_getters_setters_and_dynamic_prototype_extensions() {
+    // 1. Class `set` and `get` accessors (including setter-only, getter-only, and getter+setter)
+    //    must expose property cells rather than callable `Func` values.
+    assert_inline(
+        r#"
+class Texture {
+  constructor() {
+    this._version = 0;
+  }
+  set needsUpdate(value) {
+    if (value === true) this._version += 1;
+  }
+  get version() {
+    return this._version;
+  }
+  set label(v) {
+    this._label = v;
+  }
+  get label() {
+    return "tex";
+  }
+}
+
+const tex = new Texture();
+tex.needsUpdate = true;
+const ver = tex.version;
+//    ^? number
+const lbl = tex.label;
+//    ^? string
+tex.label = "diffuse";
+
+const obj = {
+  set flag(v) {
+    this._f = v;
+  },
+  get tag() {
+    return "ok";
+  },
+};
+obj.flag = true;
+const tag = obj.tag;
+//    ^? string
+
+class Box {
+  constructor(v) {
+    this._v = v;
+  }
+  get value() {
+    return this._v;
+  }
+}
+const bs = new Box("hi").value;
+//    ^? string
+const bn = new Box(42).value;
+//    ^? number
+
+// 2. Dynamic prototype extension opens that class & its subclasses without opening unrelated classes.
+class BaseNode {
+  constructor() {
+    this.isNode = true;
+  }
+}
+class SubNode extends BaseNode {}
+const protoMixin = Object.create(Object.getPrototypeOf(BaseNode.prototype));
+Object.setPrototypeOf(BaseNode.prototype, protoMixin);
+
+const sn = new SubNode();
+const chained = sn.lessThan(1).xyz();
+
+class ClosedWidget {
+  constructor() {
+    this.id = 1;
+  }
+}
+const w = new ClosedWidget();
+w.missing();
+// ^ @error: cannot call value of type `undefined`
+"#,
+    );
+
+    // 3. Computed prototype writes (`Cls.prototype[k] = ...`) and `Object.defineProperty(Cls.prototype, ...)`
+    assert_inline(
+        r#"
+class DynA {}
+function register(k, fn) {
+  DynA.prototype[k] = fn;
+}
+register("foo", () => 1);
+const a = new DynA();
+a.foo();
+
+class DynB {}
+Object.defineProperty(DynB.prototype, "bar", { value: () => 2 });
+const b = new DynB();
+b.bar();
+// @no-error
+"#,
+    );
+}

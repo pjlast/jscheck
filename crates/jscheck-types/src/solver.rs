@@ -10,7 +10,7 @@
 //!
 //! See `docs/REFERENCES.md` for full citations and links.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::{ClassId, Span, TypeArena, TypeData, TypeId, TypeScheme, VarId};
 
@@ -279,6 +279,10 @@ pub struct Solver {
     deferred_fires: usize,
     /// Current recursive call depth inside `constrain` (stack-overflow guard).
     constrain_depth: u32,
+    /// Class names whose `.prototype` was dynamically mutated (e.g. `Object.setPrototypeOf`,
+    /// `Object.defineProperty`, or computed prototype writes). Instances of these classes and
+    /// their subclasses are treated as open objects without weakening unrelated closed classes.
+    open_proto_class_names: BTreeSet<String>,
 }
 
 impl Solver {
@@ -288,6 +292,34 @@ impl Solver {
 
     pub fn conflicts(&self) -> &[TypeConflict] {
         &self.conflicts
+    }
+
+    /// Mark a class (and transitively all its subclasses) as having a dynamically extended
+    /// prototype so unknown property reads treat instances as open objects.
+    pub fn mark_class_proto_open(&mut self, class_name: impl Into<String>) {
+        self.open_proto_class_names.insert(class_name.into());
+    }
+
+    /// Returns `true` if `cid` or any ancestor class in its superclass chain has a dynamically
+    /// extended prototype.
+    pub fn is_class_open_proto(&self, cid: ClassId) -> bool {
+        if self.open_proto_class_names.is_empty() {
+            return false;
+        }
+        let mut cur = Some(cid);
+        let mut steps = 0usize;
+        while let Some(c) = cur {
+            if steps >= 32 {
+                break;
+            }
+            steps += 1;
+            let def = self.arena.class_def(c);
+            if self.open_proto_class_names.contains(&def.name) {
+                return true;
+            }
+            cur = def.parent;
+        }
+        false
     }
 
     /// Returns `true` if `var` currently has at least one non-`Never` lower bound that can
@@ -457,6 +489,9 @@ impl Solver {
     /// Finish grafting by copying and registering all deferred constraints reachable from
     /// grafted type variables (without firing them prematurely on already-solved source bounds).
     pub fn finish_graft(&mut self, src: &Solver, map: &mut GraftMap, clear_origins: bool) {
+        for name in &src.open_proto_class_names {
+            self.open_proto_class_names.insert(name.clone());
+        }
         while let Some(src_idx) = map.pending_deferred.pop() {
             if map.types.len() >= MAX_GRAFT_NODES || self.arena.len() >= MAX_SOLVER_ARENA_NODES {
                 map.pending_deferred.clear();
@@ -1053,8 +1088,15 @@ impl Solver {
                         let dyn_ty = self.arena.dynamic();
                         for b in base_leaves {
                             match self.arena.get(b).clone() {
-                                TypeData::Object { fields, open, .. } => {
-                                    if !open && !fields.is_empty() {
+                                TypeData::Object {
+                                    fields,
+                                    open,
+                                    class_id,
+                                } => {
+                                    let is_open = open
+                                        || class_id
+                                            .is_some_and(|cid| self.is_class_open_proto(cid));
+                                    if !is_open && !fields.is_empty() {
                                         for (_, val_ty) in fields {
                                             self.constrain(val_ty, out, span);
                                         }
@@ -1431,7 +1473,13 @@ impl Solver {
                 }
             }
             GuardKind::HasProp(prop) => match data {
-                TypeData::Object { fields, open, .. } => {
+                TypeData::Object {
+                    fields,
+                    open,
+                    class_id,
+                } => {
+                    let is_open =
+                        *open || class_id.is_some_and(|cid| self.is_class_open_proto(cid));
                     if let Some(&field_ty) = fields.get(prop) {
                         // Conservative if field might be an optional `.d.ts` property (`T | undefined`).
                         if !visited.insert(leaf) {
@@ -1456,7 +1504,7 @@ impl Solver {
                         } else {
                             GuardOutcome::Either
                         }
-                    } else if *open {
+                    } else if is_open {
                         GuardOutcome::Either
                     } else if is_object_proto_method(prop) {
                         GuardOutcome::AlwaysTrue
@@ -1523,55 +1571,62 @@ impl Solver {
         use crate::Prim;
         let data = self.arena.get(leaf);
         match data {
-            TypeData::Object { fields, open, .. } => match fields.get(prop) {
-                Some(&field_ty) => {
-                    if !visited.insert(leaf) {
-                        return GuardOutcome::Either;
-                    }
-                    let mut fl = Vec::new();
-                    let mut has_unk = false;
-                    self.collect_guard_value_leaves(
-                        field_ty,
-                        &mut fl,
-                        &mut has_unk,
-                        &mut HashSet::new(),
-                    );
-                    let outcome = if has_unk || fl.is_empty() {
-                        GuardOutcome::Either
-                    } else {
-                        let mut saw_true = false;
-                        let mut saw_false = false;
-                        for f in fl {
-                            match self.eval_guard_on_leaf(f, value_guard, visited) {
-                                GuardOutcome::AlwaysTrue => saw_true = true,
-                                GuardOutcome::AlwaysFalse => saw_false = true,
-                                GuardOutcome::Either => {
-                                    saw_true = true;
-                                    saw_false = true;
+            TypeData::Object {
+                fields,
+                open,
+                class_id,
+            } => {
+                let is_open = *open || class_id.is_some_and(|cid| self.is_class_open_proto(cid));
+                match fields.get(prop) {
+                    Some(&field_ty) => {
+                        if !visited.insert(leaf) {
+                            return GuardOutcome::Either;
+                        }
+                        let mut fl = Vec::new();
+                        let mut has_unk = false;
+                        self.collect_guard_value_leaves(
+                            field_ty,
+                            &mut fl,
+                            &mut has_unk,
+                            &mut HashSet::new(),
+                        );
+                        let outcome = if has_unk || fl.is_empty() {
+                            GuardOutcome::Either
+                        } else {
+                            let mut saw_true = false;
+                            let mut saw_false = false;
+                            for f in fl {
+                                match self.eval_guard_on_leaf(f, value_guard, visited) {
+                                    GuardOutcome::AlwaysTrue => saw_true = true,
+                                    GuardOutcome::AlwaysFalse => saw_false = true,
+                                    GuardOutcome::Either => {
+                                        saw_true = true;
+                                        saw_false = true;
+                                    }
                                 }
                             }
+                            match (saw_true, saw_false) {
+                                (true, false) => GuardOutcome::AlwaysTrue,
+                                (false, true) => GuardOutcome::AlwaysFalse,
+                                _ => GuardOutcome::Either,
+                            }
+                        };
+                        visited.remove(&leaf);
+                        outcome
+                    }
+                    None => {
+                        if is_open {
+                            GuardOutcome::Either
+                        } else if is_object_proto_method(prop) {
+                            eval_guard_on_proto_func(value_guard)
+                        } else {
+                            // Missing property on a closed object evaluates to `undefined`.
+                            let undef = self.arena.undefined();
+                            self.eval_guard_on_leaf(undef, value_guard, visited)
                         }
-                        match (saw_true, saw_false) {
-                            (true, false) => GuardOutcome::AlwaysTrue,
-                            (false, true) => GuardOutcome::AlwaysFalse,
-                            _ => GuardOutcome::Either,
-                        }
-                    };
-                    visited.remove(&leaf);
-                    outcome
-                }
-                None => {
-                    if *open {
-                        GuardOutcome::Either
-                    } else if is_object_proto_method(prop) {
-                        eval_guard_on_proto_func(value_guard)
-                    } else {
-                        // Missing property on a closed object evaluates to `undefined`.
-                        let undef = self.arena.undefined();
-                        self.eval_guard_on_leaf(undef, value_guard, visited)
                     }
                 }
-            },
+            }
             TypeData::Array(_) => {
                 if prop == "length" {
                     // `arr.length` is `number` (can be `0` -> falsy, always non-nullish).
@@ -1922,17 +1977,19 @@ impl Solver {
                 TypeData::Object {
                     fields: lhs_fields,
                     open: lhs_open,
-                    ..
+                    class_id: lhs_class_id,
                 },
                 TypeData::Object {
                     fields: rhs_fields, ..
                 },
             ) => {
+                let is_open =
+                    lhs_open || lhs_class_id.is_some_and(|cid| self.is_class_open_proto(cid));
                 let undef = self.arena.undefined();
                 for (name, rhs_ty) in rhs_fields {
                     if let Some(&lhs_ty) = lhs_fields.get(&name) {
                         self.constrain(lhs_ty, rhs_ty, span);
-                    } else if !lhs_open {
+                    } else if !is_open {
                         self.constrain(undef, rhs_ty, span);
                     }
                 }

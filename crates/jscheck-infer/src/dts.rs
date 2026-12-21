@@ -526,6 +526,7 @@ impl<'a, 'm, 's> DtsLowerer<'a, 'm, 's> {
             self.default_class,
             &self.class_meta,
             &no_predicates,
+            BTreeSet::new(),
             self.export_spans.clone(),
             self.global_spans.clone(),
         )

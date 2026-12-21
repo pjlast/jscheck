@@ -1214,6 +1214,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.level += 1;
 
         let mut ctor_method = None;
+        let mut getter_this_tys: Vec<(TypeId, Span)> = Vec::new();
         for elem in &class.body.body {
             match elem {
                 ClassElement::PropertyDefinition(prop) if !prop.r#static => {
@@ -1233,9 +1234,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     MethodDefinitionKind::Constructor => {
                         ctor_method = Some(method.as_ref());
                     }
-                    MethodDefinitionKind::Method
-                    | MethodDefinitionKind::Get
-                    | MethodDefinitionKind::Set => {
+                    MethodDefinitionKind::Method => {
                         if let Some(key_name) = static_property_key(&method.key) {
                             let fn_ty = self.infer_function_parts(
                                 &method.value.params,
@@ -1243,6 +1242,60 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                                 method.value.r#async,
                             );
                             proto_fields.insert(key_name, fn_ty);
+                        }
+                    }
+                    MethodDefinitionKind::Get => {
+                        if let Some(key_name) = static_property_key(&method.key) {
+                            let fn_ty = self.infer_function_parts(
+                                &method.value.params,
+                                method.value.body.as_deref(),
+                                method.value.r#async,
+                            );
+                            let method_span = self.shift_raw_span(method.span);
+                            let (getter_this, ret_ty) = match self.solver.arena.get(fn_ty) {
+                                TypeData::Func { this_ty, ret, .. } => (*this_ty, *ret),
+                                _ => (None, self.solver.arena.unknown()),
+                            };
+                            if let Some(gt) = getter_this {
+                                getter_this_tys.push((gt, method_span));
+                            }
+                            let cell_ty = match proto_fields.get(&key_name).copied() {
+                                Some(existing)
+                                    if matches!(
+                                        self.solver.arena.get(existing),
+                                        TypeData::Var(_)
+                                    ) =>
+                                {
+                                    existing
+                                }
+                                _ => {
+                                    let (_, cell) =
+                                        self.solver.arena.fresh_var(self.level, method_span);
+                                    cell
+                                }
+                            };
+                            self.solver.constrain(ret_ty, cell_ty, method_span);
+                            proto_fields.insert(key_name, cell_ty);
+                        }
+                    }
+                    MethodDefinitionKind::Set => {
+                        if let Some(key_name) = static_property_key(&method.key) {
+                            // Infer the setter body to type-check it, while exposing the accessor
+                            // as a writable property cell rather than a callable `Func`.
+                            let _fn_ty = self.infer_function_parts(
+                                &method.value.params,
+                                method.value.body.as_deref(),
+                                method.value.r#async,
+                            );
+                            let method_span = self.shift_raw_span(method.span);
+                            let keep_existing = proto_fields.get(&key_name).is_some_and(|&t| {
+                                matches!(self.solver.arena.get(t), TypeData::Var(_))
+                            });
+                            if !keep_existing {
+                                let (_, cell) =
+                                    self.solver.arena.fresh_var(self.level, method_span);
+                                proto_fields.insert(key_name, cell);
+                            }
                         }
                     }
                 },
@@ -1310,6 +1363,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             self.solver
                 .arena
                 .class_instance_open(instance_fields.clone(), class_id, instance_open);
+        for (getter_this, gspan) in getter_this_tys {
+            self.solver.constrain(instance_ty, getter_this, gspan);
+        }
         let ctor_fn = self
             .solver
             .arena

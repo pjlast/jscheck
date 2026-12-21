@@ -42,6 +42,9 @@ pub struct ModuleSummary {
     pub(crate) class_meta: BTreeMap<ClassId, ClassMeta>,
     /// Auto-inferred exported type-guard predicate functions (`export const isStr = x => typeof x === "string"`).
     pub(crate) exported_predicates: BTreeMap<String, (usize, GuardKind)>,
+    /// Class names whose `.prototype` was dynamically mutated in this module or a dependency
+    /// (e.g. `Object.setPrototypeOf(Node.prototype, ...)` or `Cls.prototype[k] = ...`).
+    pub(crate) open_proto_classes: BTreeSet<String>,
     /// Declaration byte spans of exported names (and `"default"`) in the defining file.
     pub export_spans: BTreeMap<String, Span>,
     /// Declaration byte spans of top-level classic script globals in the defining file.
@@ -70,6 +73,7 @@ impl ModuleSummary {
         default_class: Option<ClassId>,
         src_class_meta: &std::collections::HashMap<ClassId, ClassMeta>,
         src_predicates: &BTreeMap<String, (usize, GuardKind)>,
+        open_proto_classes: BTreeSet<String>,
         export_spans: BTreeMap<String, Span>,
         global_spans: BTreeMap<String, Span>,
     ) -> Self {
@@ -149,6 +153,10 @@ impl ModuleSummary {
             );
         }
 
+        for cls_name in &open_proto_classes {
+            solver.mark_class_proto_open(cls_name.clone());
+        }
+
         let mut fingerprint = compute_fingerprint(
             &solver,
             &out_named,
@@ -159,6 +167,9 @@ impl ModuleSummary {
         );
         for (name, (pidx, g)) in &out_predicates {
             let _ = writeln!(fingerprint, "pred:{name}={pidx}:{g:?}");
+        }
+        for cls_name in &open_proto_classes {
+            let _ = writeln!(fingerprint, "open_proto:{cls_name}");
         }
 
         Self {
@@ -171,6 +182,7 @@ impl ModuleSummary {
             default_class: out_default_class,
             class_meta: out_class_meta,
             exported_predicates: out_predicates,
+            open_proto_classes,
             export_spans,
             global_spans,
             export_docs: BTreeMap::new(),

@@ -137,6 +137,9 @@ impl ScriptEnv {
             }
         }
         self.solver.finish_graft(&summary.solver, &mut map, true);
+        for cls_name in &summary.open_proto_classes {
+            self.solver.mark_class_proto_open(cls_name.clone());
+        }
     }
 }
 
@@ -216,12 +219,21 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
         exported_classes: BTreeMap::new(),
         default_class: None,
         exported_predicates: BTreeMap::new(),
+        open_proto_classes: BTreeSet::new(),
         user_globals: BTreeMap::new(),
         user_classes: BTreeMap::new(),
         export_spans: BTreeMap::new(),
         global_spans: BTreeMap::new(),
         import_links: Vec::new(),
     };
+
+    // Propagate dynamically extended prototype classes from all imported modules (including
+    // side-effect imports like `import './TSLCore.js'` and re-export barrels).
+    for summary in module_imports.values() {
+        for cls_name in &summary.open_proto_classes {
+            ctx.mark_open_proto_class(cls_name.clone());
+        }
+    }
 
     ctx.init_jsdoc_typedefs();
     ctx.infer_statements(&program.body);
@@ -308,6 +320,8 @@ pub(super) struct InferCtx<'a, 'e> {
     pub(super) default_class: Option<ClassId>,
     /// Exported auto-inferred type-guard predicate functions.
     pub(super) exported_predicates: BTreeMap<String, (usize, GuardKind)>,
+    /// Class names whose `.prototype` was dynamically mutated in this module or an imported module.
+    pub(super) open_proto_classes: BTreeSet<String>,
     /// Top-level bindings declared by THIS file (for classic `<script src="...">` summaries).
     pub(super) user_globals: BTreeMap<String, BindingEntry>,
     /// Top-level classes declared by THIS file.
@@ -321,6 +335,11 @@ pub(super) struct InferCtx<'a, 'e> {
 }
 
 impl<'a, 'e> InferCtx<'a, 'e> {
+    pub(super) fn mark_open_proto_class(&mut self, class_name: String) {
+        self.solver.mark_class_proto_open(class_name.clone());
+        self.open_proto_classes.insert(class_name);
+    }
+
     pub(super) fn record_symbol(&mut self, sym_id: SymbolId, entry: BindingEntry) {
         self.symbols.insert(sym_id, entry);
         self.declared_symbols.insert(sym_id, entry);
@@ -923,6 +942,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 self.default_class,
                 self.class_meta,
                 &self.exported_predicates,
+                self.open_proto_classes,
                 self.export_spans,
                 self.global_spans,
             )

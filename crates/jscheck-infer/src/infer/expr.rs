@@ -355,7 +355,24 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             self.ctor_this_open = true;
         }
 
-        // Detect `Object.assign(Fn.prototype, src1, ...)` for ES5 prototype method attachment.
+        // Detect `Object.setPrototypeOf(Cls.prototype, ...)`, `Object.defineProperty(Cls.prototype, ...)`,
+        // and `Object.defineProperties(Cls.prototype, ...)` -> mark `Cls` (and its subclasses) open.
+        if let Expression::StaticMemberExpression(member) = &call.callee
+            && matches!(
+                member.property.name.as_str(),
+                "setPrototypeOf" | "defineProperty" | "defineProperties"
+            )
+            && matches!(&member.object, Expression::Identifier(id) if id.name.as_str() == "Object")
+            && let Some(first_expr) = call.arguments.first().and_then(|a| a.as_expression())
+            && let Expression::StaticMemberExpression(proto_mem) = first_expr
+            && proto_mem.property.name.as_str() == "prototype"
+            && let Some(cls_name) = self.resolve_proto_class_name(&proto_mem.object)
+        {
+            self.mark_open_proto_class(cls_name);
+        }
+
+        // Detect `Object.assign(Fn.prototype, src1, ...)` for ES5 prototype method attachment
+        // (and mark `Cls` open when a non-literal dynamic mixin is assigned to `Cls.prototype`).
         if let Expression::StaticMemberExpression(member) = &call.callee
             && member.property.name.as_str() == "assign"
             && matches!(&member.object, Expression::Identifier(id) if id.name.as_str() == "Object")
@@ -365,11 +382,20 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             && let Some(proto_key) = self.resolve_proto_key(&proto_mem.object)
         {
             let target_ty = self.infer_expression(first_expr);
+            let mut has_dynamic_mixin = false;
             for arg in call.arguments.iter().skip(1) {
                 if let Some(src_expr) = arg.as_expression() {
+                    if !matches!(src_expr, Expression::ObjectExpression(_)) {
+                        has_dynamic_mixin = true;
+                    }
                     let src_ty = self.infer_expression(src_expr);
                     self.record_es5_prototype_object(proto_key.clone(), src_ty);
                 }
+            }
+            if has_dynamic_mixin
+                && let Some(cls_name) = self.resolve_proto_class_name(&proto_mem.object)
+            {
+                self.mark_open_proto_class(cls_name);
             }
             return target_ty;
         }
@@ -852,6 +878,21 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
 
         result_ty
+    }
+
+    fn resolve_proto_class_name(&self, expr: &Expression<'_>) -> Option<String> {
+        match expr {
+            Expression::Identifier(id) => {
+                if let Some(sym_id) = self.scoping.get_reference(id.reference_id()).symbol_id()
+                    && let Some(&cid) = self.class_ids.get(&sym_id)
+                {
+                    return Some(self.solver.arena.class_def(cid).name.clone());
+                }
+                Some(id.name.as_str().to_string())
+            }
+            Expression::StaticMemberExpression(mem) => Some(mem.property.name.as_str().to_string()),
+            _ => None,
+        }
     }
 
     fn resolve_proto_key(&self, expr: &Expression<'_>) -> Option<ProtoKey> {
@@ -1608,6 +1649,14 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 self.mark_expr_escaped(&assign.right);
                 let _key_ty = self.infer_expression(&member.expression);
                 let static_key = static_string_key(&member.expression);
+                // Dynamic prototype extension: `Cls.prototype[dynamicKey] = ...`
+                if static_key.is_none()
+                    && let Expression::StaticMemberExpression(proto_mem) = &member.object
+                    && proto_mem.property.name.as_str() == "prototype"
+                    && let Some(cls_name) = self.resolve_proto_class_name(&proto_mem.object)
+                {
+                    self.mark_open_proto_class(cls_name);
+                }
                 // Local strong update on unescaped object literal paths:
                 // - static string key (`obj["foo"] = v`) adds `"foo"` strongly
                 // - dynamic key (`data.data.attributes[k] = v`) marks the target object `open: true`
@@ -1870,6 +1919,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
     fn infer_object_expression(&mut self, obj: &'a ObjectExpression<'a>) -> TypeId {
         let mut fields = BTreeMap::new();
         let mut open = false;
+        let mut getter_this_tys: Vec<(TypeId, Span)> = Vec::new();
 
         for prop in &obj.properties {
             match prop {
@@ -1901,8 +1951,49 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                         method.value.r#async,
                     );
                     self.level = outer_level;
+                    let method_span = self.shift_raw_span(method.span);
                     if let Some(key_name) = static_property_key(&method.key) {
-                        fields.insert(key_name, fn_ty);
+                        match method.kind {
+                            oxc_ast::ast::ObjectMethodKind::Method => {
+                                fields.insert(key_name, fn_ty);
+                            }
+                            oxc_ast::ast::ObjectMethodKind::Get => {
+                                let (getter_this, ret_ty) = match self.solver.arena.get(fn_ty) {
+                                    TypeData::Func { this_ty, ret, .. } => (*this_ty, *ret),
+                                    _ => (None, self.solver.arena.unknown()),
+                                };
+                                if let Some(gt) = getter_this {
+                                    getter_this_tys.push((gt, method_span));
+                                }
+                                let cell_ty = match fields.get(&key_name).copied() {
+                                    Some(existing)
+                                        if matches!(
+                                            self.solver.arena.get(existing),
+                                            TypeData::Var(_)
+                                        ) =>
+                                    {
+                                        existing
+                                    }
+                                    _ => {
+                                        let (_, cell) =
+                                            self.solver.arena.fresh_var(self.level, method_span);
+                                        cell
+                                    }
+                                };
+                                self.solver.constrain(ret_ty, cell_ty, method_span);
+                                fields.insert(key_name, cell_ty);
+                            }
+                            oxc_ast::ast::ObjectMethodKind::Set => {
+                                let keep_existing = fields.get(&key_name).is_some_and(|&t| {
+                                    matches!(self.solver.arena.get(t), TypeData::Var(_))
+                                });
+                                if !keep_existing {
+                                    let (_, cell) =
+                                        self.solver.arena.fresh_var(self.level, method_span);
+                                    fields.insert(key_name, cell);
+                                }
+                            }
+                        }
                     } else {
                         open = true;
                     }
@@ -1926,7 +2017,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             }
         }
 
-        self.solver.arena.object(fields, open)
+        let obj_ty = self.solver.arena.object(fields, open);
+        for (getter_this, gspan) in getter_this_tys {
+            self.solver.constrain(obj_ty, getter_this, gspan);
+        }
+        obj_ty
     }
 
     pub(super) fn constrain_property_read(

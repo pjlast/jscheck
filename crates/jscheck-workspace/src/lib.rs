@@ -3053,4 +3053,45 @@ total = mul(total,
         assert_eq!(ty_of("c"), Some("number"));
         assert_eq!(ty_of("d"), Some("null"));
     }
+
+    #[test]
+    fn propagates_dynamic_prototype_extension_across_esm_modules() {
+        let mut ws = Workspace::new("/tsl-proj");
+        ws.set_overlay(
+            "Node.js",
+            "export default class Node {\n  constructor() {\n    this.isNode = true;\n  }\n}\n",
+        );
+        ws.set_overlay(
+            "AttributeNode.js",
+            "import Node from \"./Node.js\";\nexport class AttributeNode extends Node {}\nexport const attribute = () => new AttributeNode();\n",
+        );
+        ws.set_overlay(
+            "TSLCore.js",
+            "import BaseNode from \"./Node.js\";\nconst Chaining = {};\nObject.setPrototypeOf(BaseNode.prototype, Chaining);\nexport const tslReady = true;\n",
+        );
+        ws.set_overlay("TSLBase.js", "export * from \"./TSLCore.js\";\n");
+        ws.set_overlay(
+            "Closed.js",
+            "export class Closed {\n  constructor() { this.x = 1; }\n}\n",
+        );
+        let mat_path = ws.set_overlay(
+            "Material.js",
+            "import { attribute } from \"./AttributeNode.js\";\nimport \"./TSLBase.js\";\nimport { Closed } from \"./Closed.js\";\nconst pos = attribute();\nconst v = pos.lessThan(1).xyz();\nconst c = new Closed();\nc.nonexistent();\n",
+        );
+
+        let res = ws.analyze_file(&mat_path).expect("analyze Material.js");
+        assert_eq!(
+            res.diagnostics.len(),
+            1,
+            "expected only the Closed.nonexistent() error, got: {:?}",
+            res.diagnostics
+        );
+        assert!(
+            res.diagnostics[0]
+                .message
+                .contains("cannot call value of type `undefined`"),
+            "unexpected diagnostic: {:?}",
+            res.diagnostics[0]
+        );
+    }
 }
