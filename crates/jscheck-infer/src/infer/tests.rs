@@ -2064,3 +2064,96 @@ const oc3 = optCoalesce(null);
 "#,
     );
 }
+
+#[test]
+fn infers_instanceof_and_switch_conditional_pruning() {
+    assert_inline(
+        r#"
+// 1. Polymorphic `instanceof` guard (including subclassing & property paths `o.pet instanceof Dog`)
+class Animal {
+  move() { return "step"; }
+}
+class Dog extends Animal {
+  bark() { return "woof"; }
+}
+class Cat extends Animal {
+  meow() { return 42; }
+}
+
+function speak(pet) {
+  if (pet instanceof Dog) {
+    return pet.bark();
+  }
+  if (pet instanceof Cat) {
+    return pet.meow();
+  }
+  return null;
+}
+
+const sDog = speak(new Dog());
+//    ^? string
+const sCat = speak(new Cat());
+//    ^? number
+const sPlain = speak({});
+//    ^? null
+const sUnion = speak(true ? new Dog() : new Cat());
+//    ^? number | string
+
+function ownerBark(o) {
+  if (o.pet instanceof Dog) {
+    return o.pet.bark();
+  }
+  return null;
+}
+const ob1 = ownerBark({ pet: new Dog() });
+//    ^? string
+const ob2 = ownerBark({ pet: new Cat() });
+//    ^? null
+
+// 2. Discriminated `switch (msg.kind)` with per-case pruning and exhaustive union elimination!
+function handleMsg(msg) {
+  switch (msg.kind) {
+    case "num":
+      return msg.val + 1;
+    case "str":
+      return msg.val.toUpperCase();
+    case "a":
+    case "b":
+      return true;
+    default:
+      return null;
+  }
+}
+
+const h1 = handleMsg({ kind: "num", val: 10 });
+//    ^? number
+const h2 = handleMsg({ kind: "str", val: "hi" });
+//    ^? string
+const h3 = handleMsg({ kind: "a" });
+//    ^? boolean
+const h4 = handleMsg({ kind: "other" });
+//    ^? null
+const h5 = handleMsg(true ? { kind: "num", val: 10 } : { kind: "str", val: "hi" });
+//    ^? number | string
+
+// 3. `switch (typeof v)` conditional pruning!
+function describeType(v) {
+  switch (typeof v) {
+    case "string":
+      return v.length;
+    case "boolean":
+      return "bool";
+    default:
+      return null;
+  }
+}
+const d1 = describeType("abc");
+//    ^? number
+const d2 = describeType(true);
+//    ^? string
+const d3 = describeType(99);
+//    ^? null
+// @no-error
+"#,
+    );
+}

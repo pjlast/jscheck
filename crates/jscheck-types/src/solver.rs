@@ -125,6 +125,8 @@ pub enum GuardKind {
         value: String,
         positive: bool,
     },
+    /// Nominal class instance check (`x instanceof Foo`, including subclasses).
+    InstanceOf(ClassId),
     /// Property presence check (`"prop" in x`).
     HasProp(String),
     /// Composable property path combinator: applies `inner` to property `prop` of the scrutinee
@@ -561,10 +563,11 @@ impl Solver {
                 } => {
                     let ns = self.graft_type(src, *gsrc, map, clear_origins);
                     let no = self.graft_type(src, *out, map, clear_origins);
+                    let ng = self.graft_guard(src, guard, map);
                     (
                         DeferredConstraint::GuardFilter {
                             src: ns,
-                            guard: guard.clone(),
+                            guard: ng,
                             out: no,
                             span: map_span(*span),
                         },
@@ -583,10 +586,11 @@ impl Solver {
                     let nth = self.graft_type(src, *then_ty, map, clear_origins);
                     let nel = self.graft_type(src, *else_ty, map, clear_origins);
                     let no = self.graft_type(src, *out, map, clear_origins);
+                    let ng = self.graft_guard(src, guard, map);
                     (
                         DeferredConstraint::ConditionalFlow {
                             scrutinee: nsc,
-                            guard: guard.clone(),
+                            guard: ng,
                             then_ty: nth,
                             else_ty: nel,
                             out: no,
@@ -611,6 +615,22 @@ impl Solver {
             if let Some((sc, g)) = guard_watch {
                 self.watch_vars_for_guard(sc, &g, new_idx);
             }
+        }
+    }
+
+    fn graft_guard(&mut self, src: &Solver, guard: &GuardKind, map: &mut GraftMap) -> GuardKind {
+        match guard {
+            GuardKind::InstanceOf(cid) => GuardKind::InstanceOf(self.graft_class(src, *cid, map)),
+            GuardKind::Prop { prop, inner } => GuardKind::Prop {
+                prop: prop.clone(),
+                inner: Box::new(self.graft_guard(src, inner, map)),
+            },
+            GuardKind::And(a, b) => GuardKind::And(
+                Box::new(self.graft_guard(src, a, map)),
+                Box::new(self.graft_guard(src, b, map)),
+            ),
+            GuardKind::Not(inner) => GuardKind::Not(Box::new(self.graft_guard(src, inner, map))),
+            other => other.clone(),
         }
     }
 
@@ -1337,6 +1357,23 @@ impl Solver {
             GuardKind::IsArray => match data {
                 TypeData::Array(_) => GuardOutcome::AlwaysTrue,
                 TypeData::Dynamic | TypeData::Unknown | TypeData::Error => GuardOutcome::Either,
+                _ => GuardOutcome::AlwaysFalse,
+            },
+            GuardKind::InstanceOf(target_cid) => match data {
+                TypeData::Object {
+                    class_id: Some(cid),
+                    ..
+                } => {
+                    if self.arena.is_subclass(*cid, *target_cid) {
+                        GuardOutcome::AlwaysTrue
+                    } else {
+                        GuardOutcome::AlwaysFalse
+                    }
+                }
+                TypeData::Object { open: true, .. }
+                | TypeData::Dynamic
+                | TypeData::Unknown
+                | TypeData::Error => GuardOutcome::Either,
                 _ => GuardOutcome::AlwaysFalse,
             },
             GuardKind::Typeof { tag, positive } => {
@@ -2908,7 +2945,9 @@ fn eval_guard_on_proto_func(guard: &GuardKind) -> GuardOutcome {
         }
         GuardKind::Not(inner) => eval_guard_on_proto_func(inner).negate(),
         GuardKind::And(a, b) => eval_guard_on_proto_func(a).and(eval_guard_on_proto_func(b)),
-        GuardKind::HasProp(_) | GuardKind::Prop { .. } => GuardOutcome::Either,
+        GuardKind::HasProp(_) | GuardKind::Prop { .. } | GuardKind::InstanceOf(_) => {
+            GuardOutcome::Either
+        }
     }
 }
 

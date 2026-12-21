@@ -118,18 +118,19 @@ pub(crate) fn extract_expr_path(
 pub(crate) fn extract_branch_guard(
     expr: &Expression<'_>,
     scoping: &Scoping,
+    class_ids: &HashMap<SymbolId, ClassId>,
 ) -> Option<(SymbolId, GuardKind)> {
     match expr {
         Expression::ParenthesizedExpression(paren) => {
-            extract_branch_guard(&paren.expression, scoping)
+            extract_branch_guard(&paren.expression, scoping, class_ids)
         }
         Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::LogicalNot => {
-            let (sym, inner) = extract_branch_guard(&unary.argument, scoping)?;
+            let (sym, inner) = extract_branch_guard(&unary.argument, scoping, class_ids)?;
             Some((sym, negate_guard(inner)))
         }
         Expression::LogicalExpression(logical) => {
-            let (sym_l, g_l) = extract_branch_guard(&logical.left, scoping)?;
-            let (sym_r, g_r) = extract_branch_guard(&logical.right, scoping)?;
+            let (sym_l, g_l) = extract_branch_guard(&logical.left, scoping, class_ids)?;
+            let (sym_r, g_r) = extract_branch_guard(&logical.right, scoping, class_ids)?;
             if sym_l != sym_r {
                 return None;
             }
@@ -208,6 +209,12 @@ pub(crate) fn extract_branch_guard(
                 let (sym, path) = extract_expr_path(&bin.right, scoping)?;
                 Some((sym, GuardKind::prop_path(&path, GuardKind::HasProp(prop))))
             }
+            BinaryOperator::Instanceof => {
+                let (sym, path) = extract_expr_path(&bin.left, scoping)?;
+                let class_sym = ident_symbol(unwrap_parens(&bin.right), scoping)?;
+                let &cid = class_ids.get(&class_sym)?;
+                Some((sym, GuardKind::prop_path(&path, GuardKind::InstanceOf(cid))))
+            }
             _ => None,
         },
         Expression::CallExpression(call) => {
@@ -224,6 +231,36 @@ pub(crate) fn extract_branch_guard(
         }
         _ => None,
     }
+}
+
+/// Extract a string literal value (unwrapping outer parentheses), if `expr` is a string literal.
+pub(crate) fn extract_string_literal(expr: &Expression<'_>) -> Option<String> {
+    string_literal_value(unwrap_parens(expr))
+}
+
+/// Combine multiple guards with logical OR (`g1 || g2 || ...`) via De Morgan's law.
+pub(crate) fn or_guards(guards: Vec<GuardKind>) -> Option<GuardKind> {
+    let mut iter = guards.into_iter();
+    let first = iter.next()?;
+    let mut acc = first;
+    for g in iter {
+        acc = GuardKind::Not(Box::new(GuardKind::And(
+            Box::new(negate_guard(acc)),
+            Box::new(negate_guard(g)),
+        )));
+    }
+    Some(acc)
+}
+
+/// Combine multiple guards with logical AND (`g1 && g2 && ...`).
+pub(crate) fn and_guards(guards: Vec<GuardKind>) -> Option<GuardKind> {
+    let mut iter = guards.into_iter();
+    let first = iter.next()?;
+    let mut acc = first;
+    for g in iter {
+        acc = GuardKind::And(Box::new(acc), Box::new(g));
+    }
+    Some(acc)
 }
 
 fn extract_typeof_path_pair(
@@ -625,7 +662,7 @@ pub(crate) fn narrow_type(
     // narrow positive primitive guards directly OR attach a lazy `GuardFilter` so call-site
     // arguments that fail the runtime guard never reach branch-internal constraints.
     if leaves.is_empty() && has_unconstrained {
-        return narrow_unconstrained(solver, ty, fact, level, span);
+        return narrow_unconstrained(solver, ty, fact, class_ids, level, span);
     }
 
     if leaves.is_empty() {
@@ -650,7 +687,7 @@ pub(crate) fn narrow_type(
             }
         }
         if refined_leaves.is_empty() && has_unconstrained {
-            return narrow_unconstrained(solver, ty, fact, level, span);
+            return narrow_unconstrained(solver, ty, fact, class_ids, level, span);
         }
         return solver.arena.union(refined_leaves);
     }
@@ -662,11 +699,11 @@ pub(crate) fn narrow_type(
 
     if has_unconstrained {
         if kept.is_empty() {
-            return narrow_unconstrained(solver, ty, fact, level, span);
+            return narrow_unconstrained(solver, ty, fact, class_ids, level, span);
         }
         // Preserve both already-known matching leaves and future call-site values flowing
         // through unconstrained `Var`s via a lazy `GuardFilter`.
-        let guarded = narrow_unconstrained(solver, ty, fact, level, span);
+        let guarded = narrow_unconstrained(solver, ty, fact, class_ids, level, span);
         if guarded != ty {
             return guarded;
         }
@@ -810,6 +847,7 @@ fn narrow_unconstrained(
     solver: &mut Solver,
     orig: TypeId,
     fact: &NarrowFact,
+    class_ids: &HashMap<SymbolId, ClassId>,
     level: u32,
     span: Span,
 ) -> TypeId {
@@ -999,6 +1037,24 @@ fn narrow_unconstrained(
                 span,
             );
             filtered
+        }
+        NarrowFact::InstanceOf {
+            class_sym,
+            positive,
+            ..
+        } => {
+            if let Some(&cid) = class_ids.get(class_sym) {
+                let guard = if *positive {
+                    GuardKind::InstanceOf(cid)
+                } else {
+                    GuardKind::Not(Box::new(GuardKind::InstanceOf(cid)))
+                };
+                let (_, filtered) = solver.arena.fresh_var(level, span);
+                solver.add_deferred_guard_filter(orig, guard, filtered, span);
+                filtered
+            } else {
+                orig
+            }
         }
         _ => orig,
     }

@@ -14,7 +14,10 @@ use oxc_ast::ast::{
 use oxc_semantic::SymbolId;
 
 use crate::ImportLink;
-use crate::narrow::{NarrowFact, extract_branch_guard, extract_facts, narrow_type, negate_guard};
+use crate::narrow::{
+    NarrowFact, and_guards, extract_branch_guard, extract_expr_path, extract_facts,
+    extract_string_literal, narrow_type, negate_guard, or_guards, unwrap_parens,
+};
 
 use super::{
     BindingEntry, ClassMeta, InferCtx, ReturnFrame, graft_binding_entry, module_export_name_str,
@@ -222,7 +225,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         &mut self,
         test: &'a Expression<'a>,
     ) -> Option<(SymbolId, TypeId, GuardKind)> {
-        let (sym, guard) = extract_branch_guard(test, self.scoping)?;
+        let (sym, guard) = extract_branch_guard(test, self.scoping, &self.class_ids)?;
         let entry = *self.symbols.get(&sym)?;
         let scrutinee_ty = self.resolve_entry(entry);
         Some((sym, scrutinee_ty, guard))
@@ -533,6 +536,10 @@ impl<'a, 'e> InferCtx<'a, 'e> {
     }
 
     fn infer_switch_statement(&mut self, switch_stmt: &'a SwitchStatement<'a>) {
+        if self.try_infer_guarded_switch_statement(switch_stmt) {
+            return;
+        }
+
         self.infer_expression(&switch_stmt.discriminant);
         let span = self.shift_raw_span(switch_stmt.span);
         let entry_symbols = self.symbols.clone();
@@ -579,6 +586,183 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             self.terminated = false;
             self.symbols = self.merge_env_list(surviving_envs, span);
         }
+    }
+
+    /// Lower `switch (msg.kind)` / `switch (mode)` / `switch (typeof x)` statements whose cases
+    /// match string literals using per-case `GuardFilter` + `ConditionalFlow`, pruning dead
+    /// case returns polymorphically and eliminating `default` when a union exhaustively matches
+    /// the explicit `case`s.
+    fn try_infer_guarded_switch_statement(&mut self, switch_stmt: &'a SwitchStatement<'a>) -> bool {
+        if self.return_stack.is_empty() || switch_stmt.cases.is_empty() {
+            return false;
+        }
+        // Extract discriminant as either `typeof <path>` or `<path>`.
+        enum SwitchDisc {
+            Path(Vec<String>),
+            Typeof(Vec<String>),
+        }
+        let disc_expr = unwrap_parens(&switch_stmt.discriminant);
+        let (disc_sym, disc_kind) = match disc_expr {
+            Expression::UnaryExpression(u) if u.operator == oxc_ast::ast::UnaryOperator::Typeof => {
+                let Some((sym, path)) = extract_expr_path(&u.argument, self.scoping) else {
+                    return false;
+                };
+                (sym, SwitchDisc::Typeof(path))
+            }
+            _ => {
+                let Some((sym, path)) = extract_expr_path(disc_expr, self.scoping) else {
+                    return false;
+                };
+                (sym, SwitchDisc::Path(path))
+            }
+        };
+        let Some(&disc_entry) = self.symbols.get(&disc_sym) else {
+            return false;
+        };
+
+        // Pre-validate that every non-default case test is a string literal so all guards
+        // (including `default`'s negated conjunction) are 100% exact.
+        let mut parsed_case_guards: Vec<Option<GuardKind>> =
+            Vec::with_capacity(switch_stmt.cases.len());
+        let mut all_explicit_guards: Vec<GuardKind> = Vec::new();
+        for case in &switch_stmt.cases {
+            if let Some(test) = &case.test {
+                let Some(lit) = extract_string_literal(test) else {
+                    return false;
+                };
+                let g = match &disc_kind {
+                    SwitchDisc::Path(path) => GuardKind::prop_path(
+                        path,
+                        GuardKind::EqualsStr {
+                            value: lit,
+                            positive: true,
+                        },
+                    ),
+                    SwitchDisc::Typeof(path) => GuardKind::prop_path(
+                        path,
+                        GuardKind::Typeof {
+                            tag: lit,
+                            positive: true,
+                        },
+                    ),
+                };
+                all_explicit_guards.push(g.clone());
+                parsed_case_guards.push(Some(g));
+            } else {
+                parsed_case_guards.push(None);
+            }
+        }
+        if all_explicit_guards.is_empty() {
+            return false;
+        }
+
+        let disc_ty = self.resolve_entry(disc_entry);
+        self.infer_expression(&switch_stmt.discriminant);
+        let span = self.shift_raw_span(switch_stmt.span);
+        let entry_symbols = self.symbols.clone();
+
+        let default_guard = and_guards(
+            all_explicit_guards
+                .iter()
+                .cloned()
+                .map(negate_guard)
+                .collect(),
+        );
+
+        let mut has_default = false;
+        let mut surviving_envs: Vec<HashMap<SymbolId, BindingEntry>> = Vec::new();
+        let mut all_cases_terminated = true;
+        let mut pending_fallthrough_guards: Vec<GuardKind> = Vec::new();
+        let mut pending_has_default = false;
+        let mut case_return_flows: Vec<(GuardKind, TypeId)> = Vec::new();
+
+        for (idx, case) in switch_stmt.cases.iter().enumerate() {
+            if let Some(test) = &case.test {
+                self.infer_expression(test);
+            } else {
+                has_default = true;
+            }
+            match &parsed_case_guards[idx] {
+                Some(g) => pending_fallthrough_guards.push(g.clone()),
+                None => pending_has_default = true,
+            }
+            if case.consequent.is_empty() && idx + 1 < switch_stmt.cases.len() {
+                // Empty fallthrough label (`case "a": case "b": ...`) — group guards together!
+                continue;
+            }
+
+            let mut group_guards = std::mem::take(&mut pending_fallthrough_guards);
+            if pending_has_default {
+                pending_has_default = false;
+                if let Some(dg) = &default_guard {
+                    group_guards.push(dg.clone());
+                }
+            }
+            let combined_guard = or_guards(group_guards);
+
+            self.symbols = entry_symbols.clone();
+            self.terminated = false;
+            if let Some(ref g) = combined_guard {
+                let (_, filtered) = self.solver.arena.fresh_var(self.level, span);
+                self.solver
+                    .add_deferred_guard_filter(disc_ty, g.clone(), filtered, span);
+                self.symbols.insert(disc_sym, BindingEntry::Mono(filtered));
+            }
+
+            let (_, case_ret) = self.solver.arena.fresh_var(self.level, span);
+            self.return_stack.push(ReturnFrame {
+                ret_ty: case_ret,
+                saw_return: false,
+            });
+            let mut broke = false;
+            for stmt in &case.consequent {
+                if self.terminated {
+                    break;
+                }
+                if matches!(stmt, Statement::BreakStatement(_)) {
+                    broke = true;
+                    break;
+                }
+                self.infer_statement(stmt);
+            }
+            let case_frame = self.return_stack.pop().expect("return frame balanced");
+
+            if case_frame.saw_return
+                && let Some(g) = combined_guard
+            {
+                case_return_flows.push((g, case_frame.ret_ty));
+            }
+
+            if !self.terminated || broke {
+                all_cases_terminated = false;
+                surviving_envs.push(self.symbols.clone());
+            }
+        }
+
+        if !case_return_flows.is_empty()
+            && let Some(parent) = self.return_stack.last_mut()
+        {
+            let parent_ret = parent.ret_ty;
+            parent.saw_return = true;
+            let never = self.solver.arena.never();
+            for (g, ret_ty) in case_return_flows {
+                self.solver
+                    .add_deferred_conditional_flow(disc_ty, g, ret_ty, never, parent_ret, span);
+            }
+        }
+
+        if !has_default {
+            all_cases_terminated = false;
+            surviving_envs.push(entry_symbols);
+        }
+
+        if all_cases_terminated && has_default {
+            self.terminated = true;
+        } else {
+            self.terminated = false;
+            self.symbols = self.merge_env_list(surviving_envs, span);
+        }
+        true
     }
 
     fn infer_try_statement(&mut self, try_stmt: &'a TryStatement<'a>) {
