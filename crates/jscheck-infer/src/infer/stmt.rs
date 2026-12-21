@@ -139,6 +139,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
         let saved_level = self.level;
         self.level = inner_level;
+        let prev_method_writes = self.class_method_this_writes.take();
         let export_doc_start = self.pending_fn_jsdoc_starts.remove(&sym_id);
         let jsdoc_block = self
             .jsdoc
@@ -150,6 +151,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             func.r#async,
             jsdoc_block,
         );
+        self.class_method_this_writes = prev_method_writes;
         self.level = saved_level;
 
         self.in_progress_functions.remove(&sym_id);
@@ -1215,6 +1217,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 
         let mut ctor_method = None;
         let mut getter_this_tys: Vec<(TypeId, Span)> = Vec::new();
+        let prev_method_this_writes = self.class_method_this_writes.replace(BTreeMap::new());
         for elem in &class.body.body {
             match elem {
                 ClassElement::PropertyDefinition(prop) if !prop.r#static => {
@@ -1302,6 +1305,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 _ => {}
             }
         }
+        let method_this_writes =
+            std::mem::replace(&mut self.class_method_this_writes, prev_method_this_writes)
+                .unwrap_or_default();
 
         // Infer constructor body (if present) collecting `this.prop = ...` and `super(...)`.
         let prev_ctor_fields = self.ctor_this_fields.replace(proto_fields.clone());
@@ -1346,10 +1352,31 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             (Vec::new(), None)
         };
 
-        let instance_fields = self.ctor_this_fields.take().unwrap_or_default();
+        let mut instance_fields = self.ctor_this_fields.take().unwrap_or_default();
         let ctor_opened = std::mem::replace(&mut self.ctor_this_open, prev_ctor_open);
         self.ctor_this_fields = prev_ctor_fields;
         self.super_ctor_scheme = prev_super_ctor;
+
+        // Propagate `this.prop = val` writes from non-static class methods back into the
+        // class's instance field cells so post-init callbacks initialized to `null` in
+        // `constructor` observe values written by lifecycle methods (e.g. `updateBefore`).
+        for (prop_name, writes) in method_this_writes {
+            let cell_ty = match instance_fields.get(&prop_name).copied() {
+                Some(existing) if matches!(self.solver.arena.get(existing), TypeData::Var(_)) => {
+                    existing
+                }
+                Some(_) => continue,
+                None => {
+                    let first_span = writes.first().map(|&(_, s)| s).unwrap_or_default();
+                    let (_, cell) = self.solver.arena.fresh_var(self.level, first_span);
+                    instance_fields.insert(prop_name, cell);
+                    cell
+                }
+            };
+            for (val_ty, wspan) in writes {
+                self.solver.constrain(val_ty, cell_ty, wspan);
+            }
+        }
 
         // If this class extends an unresolved/external superclass, inherits from an open
         // superclass, or dynamically attaches properties to `this` (`Object.defineProperty`,

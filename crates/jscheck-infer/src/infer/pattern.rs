@@ -58,7 +58,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                         self.symbols.insert(sym_id, BindingEntry::Mono(val_ty));
                         self.param_symbols.insert(sym_id, true);
                     } else {
-                        let entry = if self.solver.arena.type_level(val_ty) > generalize_level {
+                        let entry = if self.solver.arena.type_level(val_ty) > generalize_level
+                            && is_generalizable_value(&self.solver.arena, val_ty, &mut Vec::new())
+                        {
                             BindingEntry::Poly(TypeScheme {
                                 level: generalize_level,
                                 body: val_ty,
@@ -243,5 +245,38 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             }
             _ => ty,
         }
+    }
+}
+
+/// Value Restriction (Wright, 1995): only generalize function values (or variables whose lower
+/// bounds are functions) into polymorphic `TypeScheme`s. Mutable objects and arrays returned from
+/// factory calls (e.g. `const p = createNode(...)`) must stay monomorphic so subsequent field
+/// mutations (`p.prev = p; p.next = p;`) update the actual allocation cell rather than throwaway
+/// instantiated copies.
+fn is_generalizable_value(
+    arena: &jscheck_types::TypeArena,
+    ty: TypeId,
+    visited: &mut Vec<TypeId>,
+) -> bool {
+    if visited.contains(&ty) {
+        return false;
+    }
+    visited.push(ty);
+    match arena.get(ty) {
+        TypeData::Func { .. } => true,
+        TypeData::Var(v) => {
+            let lowers = &arena.var(*v).lower_bounds;
+            !lowers.is_empty()
+                && lowers
+                    .iter()
+                    .all(|&lb| is_generalizable_value(arena, lb, visited))
+        }
+        TypeData::Union(ms) | TypeData::Inter(ms) => {
+            !ms.is_empty()
+                && ms
+                    .iter()
+                    .all(|&m| is_generalizable_value(arena, m, visited))
+        }
+        _ => false,
     }
 }

@@ -2486,3 +2486,85 @@ const rc = new RecClone().boom();
 "#,
     );
 }
+
+#[test]
+fn tracks_cross_method_post_init_fields_guarded_reset_and_circular_linked_lists() {
+    // 1. Positive: post-init class field callback, guarded null/undefined reset, closure-assigned
+    //    parameter, and circular doubly-linked list (earcut pattern) -> zero false positives.
+    assert_inline(
+        r#"
+class BlurNode {
+  constructor() {
+    this._texture = null;
+    this._renderTarget = null;
+    this._onTextureDispose = () => {
+      this._texture.removeEventListener("dispose", this._onTextureDispose);
+      this._renderTarget.dispose();
+    };
+  }
+  updateBefore(tex) {
+    this._texture = tex;
+    this._renderTarget = { dispose() {} };
+  }
+}
+
+function makeManager() {
+  let session = null;
+  let boxMesh;
+  function onSessionEnd() {
+    session.removeEventListener("end", onSessionEnd);
+    session = null;
+  }
+  function setSession(value) {
+    session = value;
+  }
+  function initMesh() {
+    boxMesh = { geometry: { dispose() {} }, material: { dispose() {} } };
+  }
+  function dispose() {
+    if (boxMesh !== undefined) {
+      boxMesh.geometry.dispose();
+      boxMesh.material.dispose();
+      boxMesh = undefined;
+    }
+  }
+  return { onSessionEnd, setSession, initMesh, dispose };
+}
+
+function createNode(x, y) {
+  return { x, y, prev: null, next: null };
+}
+function linkSelf(x, y) {
+  const p = createNode(x, y);
+  p.prev = p;
+  p.next = p;
+  return p;
+}
+const head = linkSelf(1, 2);
+const nx = head.next.x;
+//    ^? number
+// @no-error
+"#,
+    );
+
+    // 2. Negative: fields/vars that are NEVER assigned a compatible non-null value MUST still error!
+    assert_inline(
+        r#"
+class BrokenNode {
+  constructor() {
+    this._neverSet = null;
+    this._bad = () => {
+      this._neverSet.dispose();
+      // ^ @error: cannot read property `dispose` of `null`
+    };
+  }
+}
+
+function alwaysNullObj() {
+  const o = { a: null };
+  return o.a.foo;
+  //     ^ @error: cannot read property `foo` of `null`
+}
+"#,
+    );
+}

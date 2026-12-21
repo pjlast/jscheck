@@ -208,6 +208,7 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
         ctor_this_fields: None,
         ctor_this_open: false,
         super_ctor_scheme: None,
+        class_method_this_writes: None,
         active_fn_this_props: None,
         es5_ctor_this_props: HashMap::new(),
         es5_prototypes: HashMap::new(),
@@ -297,6 +298,9 @@ pub(super) struct InferCtx<'a, 'e> {
     pub(super) ctor_this_open: bool,
     /// Superclass constructor scheme when currently inferring a subclass constructor.
     pub(super) super_ctor_scheme: Option<TypeScheme>,
+    /// `this.prop = val` writes recorded inside non-static class methods so they flow back into
+    /// the class's instance field cells (handling post-init callbacks initialized to `null` in `constructor`).
+    pub(super) class_method_this_writes: Option<BTreeMap<String, Vec<(TypeId, Span)>>>,
     /// Property names written via `this.prop = ...` inside the currently inferred regular function
     /// (used for ES5 constructor instantiation via `new Fn(...)`).
     pub(super) active_fn_this_props: Option<BTreeSet<String>>,
@@ -917,11 +921,8 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         let global_completions: Vec<(String, String)> = global_comp_map.into_iter().collect();
 
         let (diagnostics, type_conflicts) = if options.collect_summary || options.collect_hovers {
-            let mutable_cell_vars: HashSet<VarId> =
-                self.mutable_cells.values().map(|&(v, _)| v).collect();
             let type_conflicts = self.solver.conflicts()[self.conflict_start..].to_vec();
-            let diagnostics =
-                conflicts_to_diagnostics(self.solver, &type_conflicts, &mutable_cell_vars);
+            let diagnostics = conflicts_to_diagnostics(self.solver, &type_conflicts);
             (diagnostics, type_conflicts)
         } else {
             (Vec::new(), Vec::new())
@@ -967,11 +968,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
 ///
 /// Only guaranteed runtime failures (`NotCallable`, `InvalidPropertyAccess`) produce hard errors
 /// (Lindahl & Sagonas, PPDP 2006).
-fn conflicts_to_diagnostics(
-    solver: &Solver,
-    conflicts: &[TypeConflict],
-    mutable_cell_vars: &HashSet<VarId>,
-) -> Vec<Diagnostic> {
+fn conflicts_to_diagnostics(solver: &Solver, conflicts: &[TypeConflict]) -> Vec<Diagnostic> {
     let arena = &solver.arena;
     let mut seen = HashSet::new();
     let mut diagnostics = Vec::new();
@@ -982,11 +979,11 @@ fn conflicts_to_diagnostics(
         if conflict.span == Span::default() {
             continue;
         }
-        // Success Typing for closure-captured mutable cells (e.g. `let mesh = null;` later
-        // assigned in `init()`): if a compatible value flowed into the cell anywhere in its
+        // Success Typing finish-time re-check for mutable cells (closure-captured `let`/`var`,
+        // class `this._field` cells, and mutated object properties like circular linked lists):
+        // if a compatible value (or unconstrained parameter) flowed into the cell anywhere in its
         // lifetime, this access is NOT a guaranteed runtime crash.
         if let Some(src_var) = conflict.source_var
-            && mutable_cell_vars.contains(&src_var)
             && solver.var_has_compatible_lower_bound(src_var, conflict.rhs)
         {
             continue;

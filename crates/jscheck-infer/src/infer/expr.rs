@@ -154,6 +154,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
     ) -> TypeId {
         let outer_level = self.level;
         self.level += 1;
+        let prev_method_writes = self.class_method_this_writes.take();
         let self_pre = func.id.as_ref().and_then(|id| {
             let sym_id = id.symbol_id.get()?;
             let (_, placeholder) = self
@@ -169,6 +170,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             func.r#async,
             jsdoc_block,
         );
+        self.class_method_this_writes = prev_method_writes;
         if let Some((sym_id, placeholder, id_span)) = self_pre {
             self.solver.constrain(fn_ty, placeholder, id_span);
             self.symbols.insert(sym_id, BindingEntry::Mono(fn_ty));
@@ -1562,15 +1564,14 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     // Flow into the shared lifetime cell if this binding is a mutable `let`/`var`.
                     if let Some(&(_, cell_ty)) = self.mutable_cells.get(&sym_id) {
                         self.solver.constrain(new_ty, cell_ty, span);
-                    }
-                    // If mutating an outer-level cell variable (e.g. `let camera; function init() { camera = ... }`),
-                    // also flow into any existing var binding while updating local SSA flow inside this closure.
-                    if let Some(&decl_level) = self.symbol_levels.get(&sym_id)
+                    } else if let Some(&decl_level) = self.symbol_levels.get(&sym_id)
                         && self.level > decl_level
                         && let Some(BindingEntry::Mono(prev_ty)) =
                             self.symbols.get(&sym_id).copied()
                         && matches!(self.solver.arena.get(prev_ty), TypeData::Var(_))
                     {
+                        // Mutating an outer binding without a dedicated mutable cell (e.g. a
+                        // parameter reassigned inside a nested closure).
                         self.solver.constrain(new_ty, prev_ty, span);
                     }
                     self.record_symbol(sym_id, BindingEntry::Mono(new_ty));
@@ -1588,16 +1589,38 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 self.hover_types
                     .push((prop_span, new_ty, Polarity::Positive));
 
-                // Inside a class constructor, `this.prop = val` defines an instance field directly.
+                // Inside a class constructor, `this.prop = val` defines (or flows into) the
+                // shared instance field cell so earlier callbacks in `constructor` observe writes.
                 if matches!(member.object, Expression::ThisExpression(_))
                     && self.ctor_this_fields.is_some()
                 {
-                    let (_, cell_ty) = self.solver.arena.fresh_var(self.level, prop_span);
+                    let existing_cell = self
+                        .ctor_this_fields
+                        .as_ref()
+                        .and_then(|f| f.get(&prop_name).copied())
+                        .filter(|&t| matches!(self.solver.arena.get(t), TypeData::Var(_)));
+                    let cell_ty = if let Some(existing) = existing_cell {
+                        existing
+                    } else {
+                        let (_, cell) = self.solver.arena.fresh_var(self.level, prop_span);
+                        if let Some(ctor_fields) = self.ctor_this_fields.as_mut() {
+                            ctor_fields.insert(prop_name, cell);
+                        }
+                        cell
+                    };
                     self.solver.constrain(new_ty, cell_ty, prop_span);
-                    if let Some(ctor_fields) = self.ctor_this_fields.as_mut() {
-                        ctor_fields.insert(prop_name, cell_ty);
-                    }
                     return new_ty;
+                }
+
+                // Inside a non-static class method, record `this.prop = val` writes so they flow
+                // back into the class's instance field cells after the constructor runs.
+                if matches!(member.object, Expression::ThisExpression(_))
+                    && let Some(writes) = self.class_method_this_writes.as_mut()
+                {
+                    writes
+                        .entry(prop_name.clone())
+                        .or_default()
+                        .push((new_ty, prop_span));
                 }
 
                 // Inside a regular function, record `this.prop = val` property names so

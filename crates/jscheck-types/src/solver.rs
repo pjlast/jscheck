@@ -272,6 +272,10 @@ pub struct Solver {
     deferred: Vec<DeferredConstraint>,
     /// Index from `VarId` to indices in `self.deferred` watching that variable.
     var_watchers: HashMap<VarId, Vec<usize>>,
+    /// Reverse edges `rhs_var -> [lhs_var]` recorded when `Var(lhs_var) <: Var(rhs_var)` so
+    /// finish-time Success-Typing re-checks observe late-arriving writes and unconstrained
+    /// incoming parameters (e.g. `session = value;` in a sibling method).
+    var_incoming: HashMap<VarId, Vec<VarId>>,
     /// Deferred constraint indices currently being fired (re-entrancy cycle guard).
     firing_deferred: HashSet<usize>,
     /// Total `constrain` invocations performed in this solver.
@@ -335,13 +339,63 @@ impl Solver {
         false
     }
 
-    /// Returns `true` if `var` currently has at least one non-`Never` lower bound that can
-    /// satisfy `rhs` under Success Typing (used at finish time for closure-captured mutable cells).
+    /// Returns `true` if `var` (or any upstream variable flowing into `var`) currently has at
+    /// least one non-`Never` compatible lower bound — or an unconstrained upstream input variable
+    /// — that can satisfy `rhs` under Success Typing.
     pub fn var_has_compatible_lower_bound(&self, var: VarId, rhs: TypeId) -> bool {
-        self.arena.var(var).lower_bounds.iter().any(|&lb| {
-            !matches!(self.arena.get(lb), TypeData::Never)
-                && self.is_member_compatible_with_consumer(lb, rhs)
-        })
+        let mut visited = HashSet::new();
+        self.var_has_compatible_lower_bound_rec(var, rhs, &mut visited, false)
+    }
+
+    fn var_has_compatible_lower_bound_rec(
+        &self,
+        var: VarId,
+        rhs: TypeId,
+        visited: &mut HashSet<VarId>,
+        allow_unconstrained: bool,
+    ) -> bool {
+        if !visited.insert(var) {
+            return false;
+        }
+        let lowers = &self.arena.var(var).lower_bounds;
+        let incoming = self.var_incoming.get(&var);
+        let has_incoming = incoming.is_some_and(|v| !v.is_empty());
+        if allow_unconstrained && lowers.is_empty() && !has_incoming {
+            return true;
+        }
+        for &lb in lowers {
+            match self.arena.get(lb) {
+                TypeData::Never => {}
+                TypeData::Var(lb_v) => {
+                    if self.var_has_compatible_lower_bound_rec(*lb_v, rhs, visited, true) {
+                        return true;
+                    }
+                }
+                _ => {
+                    if self.is_member_compatible_with_consumer(lb, rhs) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(inc) = incoming {
+            for &in_v in inc {
+                if self.var_has_compatible_lower_bound_rec(in_v, rhs, visited, true) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn record_var_incoming(&mut self, from: VarId, to: VarId) {
+        if from == to {
+            return;
+        }
+        let entry = self.var_incoming.entry(to).or_default();
+        if !entry.contains(&from) {
+            entry.push(from);
+        }
     }
 
     /// Graft a nominal [`ClassId`] (and its superclass chain) from `src` into `self`.
@@ -430,6 +484,12 @@ impl Solver {
                     .into_iter()
                     .map(|ub| self.graft_type(src, ub, map, clear_origins))
                     .collect();
+
+                for &ub in &mapped_uppers {
+                    if let TypeData::Var(ub_v) = *self.arena.get(ub) {
+                        self.record_var_incoming(new_var, ub_v);
+                    }
+                }
 
                 let dst_var = self.arena.var_mut(new_var);
                 dst_var.lower_bounds = mapped_lowers;
@@ -1885,6 +1945,9 @@ impl Solver {
 
                 if !self.arena.var(v).upper_bounds.contains(&rhs) {
                     self.arena.var_mut(v).upper_bounds.push(rhs);
+                    if let TypeData::Var(rhs_v) = *rhs_d {
+                        self.record_var_incoming(v, rhs_v);
+                    }
                     let lowers = self.arena.var(v).lower_bounds.clone();
                     let origins = self.arena.var(v).lower_origins.clone();
                     let v_origin = self.arena.var(v).origin;
@@ -2480,6 +2543,12 @@ impl Solver {
                             self.instantiate_rec(ub, scheme_level, at_level, copies, ty_cache)
                         })
                         .collect();
+
+                    for &ub in &new_uppers {
+                        if let TypeData::Var(ub_v) = *self.arena.get(ub) {
+                            self.record_var_incoming(new_var, ub_v);
+                        }
+                    }
 
                     let state = self.arena.var_mut(new_var);
                     state.lower_bounds = new_lowers;
