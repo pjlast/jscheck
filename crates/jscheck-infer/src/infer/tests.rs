@@ -1932,6 +1932,65 @@ function hasSelf(x) {
 }
 const cycRes = hasSelf(cyc);
 //    ^? number | null
+
+// 9. Composable `GuardKind::Prop` combinator: `typeof(o.property) === "string"`,
+//    `Array.isArray(o.items)`, nested paths `o.meta.kind === "num"`, bare `mode === "fast"`.
+function otherThing(o) {
+  if (typeof (o.property) === "string") {
+    return "hello";
+  }
+  return null;
+}
+const ot1 = otherThing({ doSomething: () => 10, property: "yay" });
+//    ^? string
+const ot2 = otherThing({ doSomething: () => 10, property: 42 });
+//    ^? null
+const ot3 = otherThing({});
+//    ^? null
+
+function callIfFn(o) {
+  if (typeof o.doSomething === "function") {
+    return o.doSomething();
+  }
+  return null;
+}
+const cf1 = callIfFn({ doSomething: () => 10 });
+//    ^? number
+const cf2 = callIfFn({ doSomething: "nope" });
+//    ^? null
+
+function firstOrEmpty(o) {
+  if (Array.isArray(o.items)) {
+    return o.items[0];
+  }
+  return null;
+}
+const fa1 = firstOrEmpty({ items: ["a", "b"] });
+//    ^? string
+const fa2 = firstOrEmpty({ items: 123 });
+//    ^? null
+
+function checkNested(o) {
+  if (o.meta.kind === "num") {
+    return 1;
+  }
+  return "other";
+}
+const cn1 = checkNested({ meta: { kind: "num" } });
+//    ^? number
+const cn2 = checkNested({ meta: { kind: "str" } });
+//    ^? string
+
+function pickMode(mode) {
+  if (mode === "fast") {
+    return 1;
+  }
+  return "slow";
+}
+const pm1 = pickMode("fast");
+//    ^? number
+const pm2 = pickMode("normal");
+//    ^? string
 // @no-error
 "#,
     );

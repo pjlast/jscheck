@@ -12,7 +12,7 @@ use oxc_ast::ast::{
 };
 
 use crate::jsdoc::JsdocBlock;
-use crate::narrow::extract_facts;
+use crate::narrow::{extract_facts, negate_guard};
 
 use super::{
     BindingEntry, InferCtx, ProtoKey, ReturnFrame, Undefinedness, static_property_key,
@@ -1160,10 +1160,28 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         let else_facts = extract_facts(&cond.test, self.scoping, false);
 
         self.apply_narrow_facts(&then_facts, span);
+        if let Some((guard_sym, scrutinee_ty, ref guard)) = branch_guard {
+            self.apply_fallback_guard_filter(
+                &base_symbols,
+                guard_sym,
+                scrutinee_ty,
+                guard.clone(),
+                span,
+            );
+        }
         let cons_ty = self.infer_expression(&cond.consequent);
-        let cons_symbols = std::mem::replace(&mut self.symbols, base_symbols);
+        let cons_symbols = std::mem::replace(&mut self.symbols, base_symbols.clone());
 
         self.apply_narrow_facts(&else_facts, span);
+        if let Some((guard_sym, scrutinee_ty, ref guard)) = branch_guard {
+            self.apply_fallback_guard_filter(
+                &base_symbols,
+                guard_sym,
+                scrutinee_ty,
+                negate_guard(guard.clone()),
+                span,
+            );
+        }
         let alt_ty = self.infer_expression(&cond.alternate);
         let alt_symbols = std::mem::take(&mut self.symbols);
 

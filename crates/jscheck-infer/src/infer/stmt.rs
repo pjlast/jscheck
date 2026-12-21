@@ -14,7 +14,7 @@ use oxc_ast::ast::{
 use oxc_semantic::SymbolId;
 
 use crate::ImportLink;
-use crate::narrow::{NarrowFact, extract_branch_guard, extract_facts, narrow_type};
+use crate::narrow::{NarrowFact, extract_branch_guard, extract_facts, narrow_type, negate_guard};
 
 use super::{
     BindingEntry, ClassMeta, InferCtx, ReturnFrame, graft_binding_entry, module_export_name_str,
@@ -228,6 +228,22 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         Some((sym, scrutinee_ty, guard))
     }
 
+    pub(super) fn apply_fallback_guard_filter(
+        &mut self,
+        base_symbols: &HashMap<SymbolId, BindingEntry>,
+        guard_sym: SymbolId,
+        scrutinee_ty: TypeId,
+        guard: GuardKind,
+        span: Span,
+    ) {
+        if self.symbols.get(&guard_sym) == base_symbols.get(&guard_sym) {
+            let (_, filtered) = self.solver.arena.fresh_var(self.level, span);
+            self.solver
+                .add_deferred_guard_filter(scrutinee_ty, guard, filtered, span);
+            self.symbols.insert(guard_sym, BindingEntry::Mono(filtered));
+        }
+    }
+
     /// Handle early-return guard clauses (`if (guard) { return a; } <rest>`) by evaluating
     /// `<rest>` as the guarded `else` continuation and connecting both return paths via
     /// [`DeferredConstraint::ConditionalFlow`]. Returns `true` if `<rest>` was consumed.
@@ -257,6 +273,13 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         });
         self.terminated = false;
         self.apply_narrow_facts(&then_facts, span);
+        self.apply_fallback_guard_filter(
+            &base_symbols,
+            guard_sym,
+            scrutinee_ty,
+            guard.clone(),
+            span,
+        );
         let post_then_narrow = self.symbols.clone();
         self.infer_statement(&if_stmt.consequent);
         let then_frame = self.return_stack.pop().expect("return frame balanced");
@@ -272,6 +295,13 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             });
             self.terminated = false;
             self.apply_narrow_facts(&else_facts, span);
+            self.apply_fallback_guard_filter(
+                &base_symbols,
+                guard_sym,
+                scrutinee_ty,
+                negate_guard(guard.clone()),
+                span,
+            );
             self.infer_statements_body(rest, is_fn_body_tail);
             let else_frame = self.return_stack.pop().expect("return frame balanced");
             let else_terminated = self.terminated;
@@ -317,6 +347,13 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         // letting the loop continue with `rest`!
         self.terminated = false;
         self.apply_narrow_facts(&else_facts, span);
+        self.apply_fallback_guard_filter(
+            &base_symbols,
+            guard_sym,
+            scrutinee_ty,
+            negate_guard(guard.clone()),
+            span,
+        );
         let post_else_narrow = self.symbols.clone();
         let else_symbols = std::mem::take(&mut self.symbols);
         let else_terminated = self.terminated;
@@ -375,6 +412,15 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         };
         self.terminated = false;
         self.apply_narrow_facts(&then_facts, span);
+        if let Some((guard_sym, scrutinee_ty, ref guard)) = branch_guard {
+            self.apply_fallback_guard_filter(
+                &base_symbols,
+                guard_sym,
+                scrutinee_ty,
+                guard.clone(),
+                span,
+            );
+        }
         let post_then_narrow = self.symbols.clone();
         self.infer_statement(&if_stmt.consequent);
         let then_frame = if then_sub_frame {
@@ -398,6 +444,15 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         };
         self.terminated = false;
         self.apply_narrow_facts(&else_facts, span);
+        if let Some((guard_sym, scrutinee_ty, ref guard)) = branch_guard {
+            self.apply_fallback_guard_filter(
+                &base_symbols,
+                guard_sym,
+                scrutinee_ty,
+                negate_guard(guard.clone()),
+                span,
+            );
+        }
         let post_else_narrow = self.symbols.clone();
         if let Some(alt) = &if_stmt.alternate {
             self.infer_statement(alt);
