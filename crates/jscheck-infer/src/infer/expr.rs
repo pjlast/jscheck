@@ -1,8 +1,10 @@
 //! Expression inference: literals, functions, calls, operators, arrays, objects, and assignments.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use jscheck_types::{GraftMap, GuardKind, Polarity, Span, TypeData, TypeId, TypeScheme};
+use jscheck_types::{
+    GraftMap, GuardKind, GuardOutcome, Polarity, Span, TypeData, TypeId, TypeScheme,
+};
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression,
     AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator,
@@ -558,16 +560,43 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         let undef = self.solver.arena.undefined();
         let mut result = val_ty;
         for g in guards.into_iter().rev() {
-            let (_, out) = self.solver.arena.fresh_var(self.level, span);
-            self.solver.add_deferred_conditional_flow(
-                g,
-                GuardKind::NonNullish,
-                result,
-                undef,
-                out,
-                span,
-            );
-            result = out;
+            if self.is_concrete_non_var(g) {
+                let mut leaves = Vec::new();
+                self.collect_concrete_non_var_leaves(g, &mut leaves);
+                let mut can_true = false;
+                let mut can_false = false;
+                let mut visited = HashSet::new();
+                for leaf in leaves {
+                    match self
+                        .solver
+                        .eval_guard_on_leaf(leaf, &GuardKind::NonNullish, &mut visited)
+                    {
+                        GuardOutcome::AlwaysTrue => can_true = true,
+                        GuardOutcome::AlwaysFalse => can_false = true,
+                        GuardOutcome::Either => {
+                            can_true = true;
+                            can_false = true;
+                        }
+                    }
+                }
+                result = match (can_true, can_false) {
+                    (true, false) => result,
+                    (false, true) => undef,
+                    (true, true) => self.solver.arena.union(vec![result, undef]),
+                    (false, false) => self.solver.arena.never(),
+                };
+            } else {
+                let (_, out) = self.solver.arena.fresh_var(self.level, span);
+                self.solver.add_deferred_conditional_flow(
+                    g,
+                    GuardKind::NonNullish,
+                    result,
+                    undef,
+                    out,
+                    span,
+                );
+                result = out;
+            }
         }
         result
     }
@@ -1364,6 +1393,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         };
         match logical.operator {
             LogicalOperator::Coalesce => {
+                if self.is_concrete_non_var(lhs) {
+                    return self.eval_concrete_logical(lhs, rhs, GuardKind::NonNullish, true);
+                }
                 let mut visited = Vec::new();
                 match self.classify_nullishness(lhs, &mut visited) {
                     Undefinedness::Always => rhs,
@@ -1390,6 +1422,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 }
             }
             LogicalOperator::Or => {
+                if self.is_concrete_non_var(lhs) {
+                    return self.eval_concrete_logical(lhs, rhs, GuardKind::Truthy, true);
+                }
                 let mut visited = Vec::new();
                 match self.classify_nullishness(lhs, &mut visited) {
                     Undefinedness::Always => rhs,
@@ -1415,6 +1450,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 }
             }
             LogicalOperator::And => {
+                if self.is_concrete_non_var(lhs) {
+                    return self.eval_concrete_logical(lhs, rhs, GuardKind::Truthy, false);
+                }
                 let mut visited = Vec::new();
                 match self.classify_nullishness(lhs, &mut visited) {
                     Undefinedness::Always => lhs,
@@ -1438,6 +1476,90 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                         out
                     }
                 }
+            }
+        }
+    }
+
+    /// Returns `true` if `ty` contains no `TypeData::Var` (directly or inside a `Union`),
+    /// meaning its concrete leaves are fixed and cannot receive future lower bounds.
+    fn is_concrete_non_var(&self, ty: TypeId) -> bool {
+        match self.solver.arena.get(ty) {
+            TypeData::Var(_) => false,
+            TypeData::Union(ms) => ms.iter().all(|&m| self.is_concrete_non_var(m)),
+            _ => true,
+        }
+    }
+
+    fn collect_concrete_non_var_leaves(&self, ty: TypeId, out: &mut Vec<TypeId>) {
+        match self.solver.arena.get(ty) {
+            TypeData::Union(ms) => {
+                for &m in ms {
+                    self.collect_concrete_non_var_leaves(m, out);
+                }
+            }
+            TypeData::Never => {}
+            _ => {
+                if !out.contains(&ty) {
+                    out.push(ty);
+                }
+            }
+        }
+    }
+
+    /// Fast-path logical `??`, `||` (`short_circuit_on_true = true`) and `&&` (`false`) when
+    /// `lhs` is already a concrete non-variable type — avoiding deferred `GuardFilter` and
+    /// `ConditionalFlow` allocations on hot boolean chains like `a > 0 && b > 0 && c > 0`.
+    fn eval_concrete_logical(
+        &mut self,
+        lhs: TypeId,
+        rhs: TypeId,
+        guard: GuardKind,
+        short_circuit_on_true: bool,
+    ) -> TypeId {
+        let mut leaves = Vec::new();
+        self.collect_concrete_non_var_leaves(lhs, &mut leaves);
+        let mut can_true = false;
+        let mut can_false = false;
+        let mut passing = Vec::new();
+        let mut failing = Vec::new();
+        let mut visited = HashSet::new();
+        for leaf in leaves {
+            match self.solver.eval_guard_on_leaf(leaf, &guard, &mut visited) {
+                GuardOutcome::AlwaysTrue => {
+                    can_true = true;
+                    passing.push(leaf);
+                }
+                GuardOutcome::AlwaysFalse => {
+                    can_false = true;
+                    failing.push(leaf);
+                }
+                GuardOutcome::Either => {
+                    can_true = true;
+                    can_false = true;
+                    passing.push(leaf);
+                    failing.push(leaf);
+                }
+            }
+        }
+        if short_circuit_on_true {
+            match (can_true, can_false) {
+                (true, false) => lhs,
+                (false, true) => rhs,
+                (true, true) => {
+                    passing.push(rhs);
+                    self.solver.arena.union(passing)
+                }
+                (false, false) => self.solver.arena.never(),
+            }
+        } else {
+            match (can_true, can_false) {
+                (true, false) => rhs,
+                (false, true) => lhs,
+                (true, true) => {
+                    failing.push(rhs);
+                    self.solver.arena.union(failing)
+                }
+                (false, false) => self.solver.arena.never(),
             }
         }
     }

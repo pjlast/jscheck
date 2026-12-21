@@ -2057,6 +2057,24 @@ const do4 = deepOpt(null);
 const do5 = deepOpt(true ? { inner: { doSomething: () => 99 } } : null);
 //    ^? number | undefined
 
+// 4. Concrete-lhs fast path for `??`, `||`, `&&`, and `?.`
+const bChain = 1 < 2 && 3 < 4 && 5 < 6;
+//    ^? boolean
+const cOrObj = { a: 1 } || "fallback";
+//    ^? { a: number }
+const cOrNull = null || "fallback";
+//    ^? string
+const cAndObj = { a: 1 } && 42;
+//    ^? number
+const cAndNull = null && 42;
+//    ^? null
+const cCoalesce = 0 ?? "fallback";
+//    ^? number
+const cOptObj = ({ v: "ok" })?.v;
+//    ^? string
+const cOptNull = null?.v;
+//    ^? undefined
+
 // 4. Short-circuiting across non-optional tail link (`o?.a.b` does NOT crash when `o` is null!)
 const chainTail = (o) => o?.a.b;
 const ct1 = chainTail({ a: { b: 42 } });
