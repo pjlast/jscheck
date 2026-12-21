@@ -251,6 +251,17 @@ function make(value) {
 // @no-error (the argument may be undefined at runtime, but `unknown` is not a provable `null`)
 ```
 
+```js
+// MUST NOT ERROR: exhausting the deferred queue must not drop an escaped weak property write
+const entry = { renderTarget: null };
+function setTarget(o, value) {
+  o.renderTarget = value; // escaped alias: weak update
+}
+setTarget(entry, producer()); // `producer()` may return any runtime value
+return entry.renderTarget.texture;
+// @no-error (the field was widened by the weak write; it is not provably `null`)
+```
+
 ---
 
 ## 9. Multi-File & Standard Library (Phase 5)

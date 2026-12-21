@@ -7,6 +7,8 @@
 //! - Coinductive cycle caching for recursive/self-referential types follows Amadio & Cardelli
 //!   (*Subtyping Recursive Types*, TOPLAS 1993).
 //! - Conflict recording follows the **Success Typing** philosophy (Lindahl & Sagonas, PPDP 2006).
+//! - The deferred-budget fallback for weak property writes is a project-specific extension
+//!   documented in `docs/REFERENCES.md` under "Deferred-Budget Fallback for Weak Property Writes".
 //!
 //! See `docs/REFERENCES.md` for full citations and links.
 
@@ -870,6 +872,20 @@ impl Solver {
         self.fire_deferred_indexed(idx, &constraint);
     }
 
+    /// Apply a weak-update property write to every concrete object currently reachable from `base`.
+    fn apply_write_prop_now(&mut self, base: TypeId, prop: &str, value: TypeId, span: Span) {
+        let mut targets = Vec::new();
+        let mut visited = HashSet::new();
+        self.collect_concrete_leaves(base, &mut targets, &mut visited);
+        for target in targets {
+            if let TypeData::Object { fields, .. } = self.arena.get(target).clone()
+                && let Some(&field_cell) = fields.get(prop)
+            {
+                self.constrain(value, field_cell, span);
+            }
+        }
+    }
+
     /// Register a weak-update property write `base.prop = value`.
     pub fn add_deferred_write_prop(
         &mut self,
@@ -879,6 +895,10 @@ impl Solver {
         span: Span,
     ) {
         if self.deferred.len() >= MAX_DEFERRED_CONSTRAINTS {
+            // Budget exhausted: apply what is known now instead of silently dropping the write.
+            // Leaving a concrete old field value in place could turn a widened runtime boundary
+            // into a provable null/primitive and emit a false hard error (Success Typing).
+            self.apply_write_prop_now(base, &prop, value, span);
             return;
         }
         let constraint = DeferredConstraint::WriteProp {
@@ -1319,16 +1339,7 @@ impl Solver {
                 value,
                 span,
             } => {
-                let mut targets = Vec::new();
-                let mut visited = HashSet::new();
-                self.collect_concrete_leaves(base, &mut targets, &mut visited);
-                for target in targets {
-                    if let TypeData::Object { fields, .. } = self.arena.get(target).clone()
-                        && let Some(&field_cell) = fields.get(prop)
-                    {
-                        self.constrain(value, field_cell, span);
-                    }
-                }
+                self.apply_write_prop_now(base, prop, value, span);
             }
             DeferredConstraint::ArrayPush { array, elem, span } => {
                 let mut targets = Vec::new();
@@ -3654,6 +3665,35 @@ mod tests {
         // Cyclic type renders cleanly without hanging.
         let rendered_cyc = crate::format_type(&dst.arena, dst_cyc);
         assert!(!rendered_cyc.is_empty());
+    }
+
+    #[test]
+    fn deferred_budget_exhaustion_still_applies_weak_property_writes() {
+        let mut solver = Solver::new();
+        let span = Span::new(0, 12);
+
+        // Object field cell initially narrowed to `null`.
+        let (_, field) = solver.arena.fresh_var(0, span);
+        solver.constrain(solver.arena.null(), field, span);
+        let mut props = BTreeMap::new();
+        props.insert("value".to_string(), field);
+        let obj = solver.arena.object(props, false);
+
+        // Exhaust the deferred-registration budget with inert constraints.
+        let lhs = solver.arena.number();
+        let rhs = solver.arena.number();
+        for _ in 0..MAX_DEFERRED_CONSTRAINTS {
+            let (_, out) = solver.arena.fresh_var(0, span);
+            solver.add_deferred_add(lhs, rhs, out, span);
+        }
+
+        solver.add_deferred_write_prop(obj, "value".to_string(), solver.arena.string(), span);
+
+        let rendered = crate::format_type(&solver.arena, field);
+        assert!(
+            rendered.contains("null") && rendered.contains("string"),
+            "expected widened field, got `{rendered}`"
+        );
     }
 
     #[test]
