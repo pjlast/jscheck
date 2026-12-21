@@ -1376,6 +1376,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             level: outer_level,
             body: ctor_fn,
         };
+        self.solver.set_class_ctor(class_id, ctor_scheme);
         self.class_meta.insert(
             class_id,
             ClassMeta {

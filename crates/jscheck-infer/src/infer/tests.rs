@@ -2416,3 +2416,73 @@ b.bar();
 "#,
     );
 }
+
+#[test]
+fn resolves_this_constructor_cloning_and_object_prototype_methods() {
+    assert_inline(
+        r#"
+class Vec3 {
+  constructor(x, y, z) {
+    this.x = x;
+    this.y = y;
+    this.z = z;
+  }
+  clone() {
+    return new this.constructor(this.x, this.y, this.z);
+  }
+  lerp(other, t) {
+    this.x += (other.x - this.x) * t;
+    return this;
+  }
+}
+
+class NamedVec3 extends Vec3 {
+  constructor(x, y, z) {
+    super(x, y, z);
+    this.tag = "named";
+  }
+}
+
+const v1 = new Vec3(1, 2, 3);
+const v2 = v1.clone();
+//    ^? Vec3
+const v3 = v1.clone().lerp(v2, 0.5).clone();
+//    ^? Vec3
+const nv1 = new NamedVec3(1, 2, 3);
+const nv2 = nv1.clone();
+//    ^? NamedVec3
+const s = v1.toString();
+//    ^? string
+const hasX = ({ x: 1 }).hasOwnProperty("x");
+//    ^? boolean
+
+// Nested sibling hoisted functions inside a constructor calling `.clone().lerp(...)`
+class Poly {
+  constructor(indices) {
+    subdivide(1);
+    function subdivide(detail) {
+      const a = new Vec3(0, 0, 0);
+      const b = new Vec3(1, 1, 1);
+      for (let i = 0; i < indices.length; i += 1) {
+        subdivideFace(a, b, detail);
+      }
+    }
+    function subdivideFace(a, b, detail) {
+      const mid = a.clone().lerp(b, 0.5);
+      return mid.clone().lerp(b, detail);
+    }
+  }
+}
+const p = new Poly([0, 1]);
+
+// Cycle safety: recursive `new this.constructor().boom()` must terminate cleanly.
+class RecClone {
+  boom() {
+    return new this.constructor().boom();
+  }
+}
+const rc = new RecClone().boom();
+// @no-error
+"#,
+    );
+}

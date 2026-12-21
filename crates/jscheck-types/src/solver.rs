@@ -22,6 +22,7 @@ pub struct GraftMap {
     vars: HashMap<VarId, VarId>,
     var_tys: HashMap<VarId, TypeId>,
     classes: HashMap<ClassId, ClassId>,
+    pending_class_ctors: Vec<(ClassId, ClassId)>,
     pending_deferred: Vec<usize>,
     deferred_copied: HashSet<usize>,
 }
@@ -279,10 +280,16 @@ pub struct Solver {
     deferred_fires: usize,
     /// Current recursive call depth inside `constrain` (stack-overflow guard).
     constrain_depth: u32,
+    /// Current recursive depth of `instance.constructor` scheme instantiations (cycle guard).
+    class_ctor_depth: u32,
     /// Class names whose `.prototype` was dynamically mutated (e.g. `Object.setPrototypeOf`,
     /// `Object.defineProperty`, or computed prototype writes). Instances of these classes and
     /// their subclasses are treated as open objects without weakening unrelated closed classes.
     open_proto_class_names: BTreeSet<String>,
+    /// Constructor `TypeScheme` per nominal `ClassId` so `this.constructor` / `obj.constructor`
+    /// resolves to the class constructor (e.g. `clone() { return new this.constructor(...); }`)
+    /// without embedding a cyclic `constructor` field in every class instance object.
+    class_ctors: BTreeMap<ClassId, TypeScheme>,
 }
 
 impl Solver {
@@ -292,6 +299,12 @@ impl Solver {
 
     pub fn conflicts(&self) -> &[TypeConflict] {
         &self.conflicts
+    }
+
+    /// Record the polymorphic constructor scheme for nominal class `cid` so property reads of
+    /// `.constructor` on instances instantiate the class constructor cleanly.
+    pub fn set_class_ctor(&mut self, cid: ClassId, ctor_scheme: TypeScheme) {
+        self.class_ctors.insert(cid, ctor_scheme);
     }
 
     /// Mark a class (and transitively all its subclasses) as having a dynamically extended
@@ -340,6 +353,9 @@ impl Solver {
         let mapped_parent = def.parent.map(|p| self.graft_class(src, p, map));
         let new_id = self.arena.alloc_class(def.name, mapped_parent);
         map.classes.insert(class_id, new_id);
+        if src.class_ctors.contains_key(&class_id) {
+            map.pending_class_ctors.push((class_id, new_id));
+        }
         new_id
     }
 
@@ -491,6 +507,25 @@ impl Solver {
     pub fn finish_graft(&mut self, src: &Solver, map: &mut GraftMap, clear_origins: bool) {
         for name in &src.open_proto_class_names {
             self.open_proto_class_names.insert(name.clone());
+        }
+        while let Some((src_cid, dst_cid)) = map.pending_class_ctors.pop() {
+            if map.types.len() >= MAX_GRAFT_NODES || self.arena.len() >= MAX_SOLVER_ARENA_NODES {
+                map.pending_class_ctors.clear();
+                break;
+            }
+            if self.class_ctors.contains_key(&dst_cid) {
+                continue;
+            }
+            if let Some(&scheme) = src.class_ctors.get(&src_cid) {
+                let body = self.graft_type(src, scheme.body, map, clear_origins);
+                self.class_ctors.insert(
+                    dst_cid,
+                    TypeScheme {
+                        level: scheme.level,
+                        body,
+                    },
+                );
+            }
         }
         while let Some(src_idx) = map.pending_deferred.pop() {
             if map.types.len() >= MAX_GRAFT_NODES || self.arena.len() >= MAX_SOLVER_ARENA_NODES {
@@ -1989,6 +2024,22 @@ impl Solver {
                 for (name, rhs_ty) in rhs_fields {
                     if let Some(&lhs_ty) = lhs_fields.get(&name) {
                         self.constrain(lhs_ty, rhs_ty, span);
+                    } else if name == "constructor"
+                        && let Some(cid) = lhs_class_id
+                        && let Some(&ctor_scheme) = self.class_ctors.get(&cid)
+                    {
+                        if self.class_ctor_depth < 4 {
+                            let inst_level = match self.arena.get(rhs_ty) {
+                                TypeData::Var(v) => self.arena.var(*v).level,
+                                _ => 0,
+                            };
+                            let inst_ctor = self.instantiate(ctor_scheme, inst_level);
+                            self.class_ctor_depth += 1;
+                            self.constrain(inst_ctor, rhs_ty, span);
+                            self.class_ctor_depth -= 1;
+                        }
+                    } else if let Some(proto_ty) = self.object_proto_method_type(&name) {
+                        self.constrain(proto_ty, rhs_ty, span);
                     } else if !is_open {
                         self.constrain(undef, rhs_ty, span);
                     }
@@ -2967,6 +3018,23 @@ impl Solver {
                 .keys()
                 .all(|k| self.has_builtin_prim_member(crate::Prim::Boolean, k)),
             _ => self.is_structurally_compatible(lhs, rhs),
+        }
+    }
+
+    fn object_proto_method_type(&mut self, prop: &str) -> Option<TypeId> {
+        let unk = self.arena.unknown();
+        match prop {
+            "toString" | "toLocaleString" => {
+                let str_ty = self.arena.string();
+                Some(self.arena.func(vec![], str_ty))
+            }
+            "hasOwnProperty" | "isPrototypeOf" | "propertyIsEnumerable" => {
+                let bool_ty = self.arena.boolean();
+                Some(self.arena.func(vec![unk], bool_ty))
+            }
+            "valueOf" => Some(self.arena.func(vec![], unk)),
+            "constructor" => Some(self.arena.func_with_rest(vec![], Some(unk), unk)),
+            _ => None,
         }
     }
 
