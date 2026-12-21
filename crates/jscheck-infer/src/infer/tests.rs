@@ -2586,3 +2586,48 @@ function alwaysNullObj() {
 "#,
     );
 }
+
+#[test]
+fn narrows_unresolved_instanceof_guards_as_non_nullish() {
+    assert_inline(
+        r#"
+class Source {
+  constructor(data = null) {
+    this.data = data;
+  }
+  getWidth() {
+    const data = this.data;
+    if (typeof HTMLVideoElement !== "undefined" && data instanceof HTMLVideoElement) {
+      return data.videoWidth;
+    } else if (typeof VideoFrame !== "undefined" && data instanceof VideoFrame) {
+      return data.displayWidth;
+    } else if (data !== null) {
+      return data.width || 0;
+    } else {
+      return 0;
+    }
+  }
+}
+
+const empty = new Source();
+const w0 = empty.getWidth();
+const img = new Source({ width: 256 });
+const w1 = img.getWidth();
+
+// Concrete union: unresolved `instanceof` removes `null`/`undefined` on the `then` branch
+// without falsely collapsing the `else` branch to `null`.
+function checkUnresolved(v) {
+  if (v instanceof CustomGlobal) {
+    return v.tag;
+  } else if (v !== null && v !== undefined) {
+    return v.fallback;
+  }
+  return "none";
+}
+const r1 = checkUnresolved(null);
+const r2 = checkUnresolved(undefined);
+const r3 = checkUnresolved({ tag: "a", fallback: "b" });
+// @no-error
+"#,
+    );
+}

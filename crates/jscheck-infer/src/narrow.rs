@@ -76,7 +76,7 @@ pub(crate) enum NarrowFact {
     },
     InstanceOf {
         sym: SymbolId,
-        class_sym: SymbolId,
+        class_sym: Option<SymbolId>,
         positive: bool,
     },
 }
@@ -601,13 +601,10 @@ fn extract_facts_into(
                     }
                 }
                 BinaryOperator::Instanceof => {
-                    if let (Some(sym), Some(class_sym)) = (
-                        ident_symbol(&bin.left, scoping),
-                        ident_symbol(&bin.right, scoping),
-                    ) {
+                    if let Some(sym) = ident_symbol(&bin.left, scoping) {
                         out.push(NarrowFact::InstanceOf {
                             sym,
-                            class_sym,
+                            class_sym: ident_symbol(&bin.right, scoping),
                             positive: truthy,
                         });
                     }
@@ -1163,7 +1160,7 @@ fn narrow_unconstrained(
             positive,
             ..
         } => {
-            if let Some(&cid) = class_ids.get(class_sym) {
+            if let Some(&cid) = class_sym.and_then(|s| class_ids.get(&s)) {
                 let guard = if *positive {
                     GuardKind::InstanceOf(cid)
                 } else {
@@ -1171,6 +1168,12 @@ fn narrow_unconstrained(
                 };
                 let (_, filtered) = solver.arena.fresh_var(level, span);
                 solver.add_deferred_guard_filter(orig, guard, filtered, span);
+                filtered
+            } else if *positive {
+                // Even when the RHS constructor is an unresolved global (e.g. `HTMLVideoElement`
+                // or `VideoFrame`), `x instanceof C` is always false for `null` and `undefined`.
+                let (_, filtered) = solver.arena.fresh_var(level, span);
+                solver.add_deferred_guard_filter(orig, GuardKind::NonNullish, filtered, span);
                 filtered
             } else {
                 orig
@@ -1308,8 +1311,12 @@ fn leaf_matches_fact(
             positive,
             ..
         } => {
-            let Some(&target_cid) = class_ids.get(class_sym) else {
-                return true;
+            let Some(&target_cid) = class_sym.and_then(|s| class_ids.get(&s)) else {
+                return if *positive {
+                    !matches!(data, TypeData::Prim(Prim::Null | Prim::Undefined))
+                } else {
+                    true
+                };
             };
             let is_inst = match data {
                 TypeData::Object {

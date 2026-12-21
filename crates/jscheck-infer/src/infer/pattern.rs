@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use jscheck_types::{Polarity, Span, TypeData, TypeId, TypeScheme};
+use jscheck_types::{GuardKind, Polarity, Span, TypeData, TypeId, TypeScheme};
 use oxc_ast::ast::{BindingPattern, FormalParameters};
 
 use super::{BindingEntry, InferCtx, Undefinedness, static_property_key};
@@ -130,8 +130,15 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             Undefinedness::Always => default_ty,
             Undefinedness::Never => val_ty,
             Undefinedness::Maybe => {
+                // In JS, default initializers (`x = defaultVal`) trigger whenever `x === undefined`,
+                // so `undefined` from the incoming argument never reaches the bound parameter.
                 let (_, combined) = self.solver.arena.fresh_var(self.level, span);
-                self.solver.constrain(val_ty, combined, span);
+                self.solver.add_deferred_guard_filter(
+                    val_ty,
+                    GuardKind::NotUndefined,
+                    combined,
+                    span,
+                );
                 self.solver.constrain(default_ty, combined, span);
                 combined
             }
