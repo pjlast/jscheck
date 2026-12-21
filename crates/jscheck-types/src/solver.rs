@@ -219,6 +219,17 @@ pub enum DeferredConstraint {
         out: TypeId,
         span: Span,
     },
+    /// JavaScript default-parameter lowering: contribute `default` to `out` only once `src`
+    /// receives a concrete argument or an explicit `undefined`. Opaque `Unknown`/`Dynamic`
+    /// arguments and still-unconstrained inference variables must keep the parameter open.
+    ///
+    /// See `docs/REFERENCES.md` §5 (Opaque-Boundary Default Initializers).
+    DefaultParam {
+        src: TypeId,
+        default: TypeId,
+        out: TypeId,
+        span: Span,
+    },
     /// Deferred conditional branch constraint: evaluates `guard` on concrete lower bounds of
     /// `scrutinee` and flows `then_ty <: out` only when the guard can hold, and `else_ty <: out`
     /// only when the guard can fail. Enables automatic, annotation-free conditional return types
@@ -691,6 +702,25 @@ impl Solver {
                         vec![na],
                     )
                 }
+                DeferredConstraint::DefaultParam {
+                    src: dsrc,
+                    default,
+                    out,
+                    span,
+                } => {
+                    let ns = self.graft_type(src, *dsrc, map, clear_origins);
+                    let nd = self.graft_type(src, *default, map, clear_origins);
+                    let no = self.graft_type(src, *out, map, clear_origins);
+                    (
+                        DeferredConstraint::DefaultParam {
+                            src: ns,
+                            default: nd,
+                            out: no,
+                            span: map_span(*span),
+                        },
+                        vec![ns],
+                    )
+                }
                 DeferredConstraint::GuardFilter {
                     src: gsrc,
                     guard,
@@ -872,6 +902,42 @@ impl Solver {
         let idx = self.deferred.len();
         self.deferred.push(constraint.clone());
         self.watch_vars_in(array, idx);
+        self.fire_deferred_indexed(idx, &constraint);
+    }
+
+    /// True when `ty` has at least one concrete lower bound after ignoring opaque boundaries.
+    ///
+    /// Used by [`DeferredConstraint::DefaultParam`]: an argument that is still `Unknown`,
+    /// `Dynamic`, or an unconstrained inference variable must not acquire the default's concrete
+    /// lower bound. See `docs/REFERENCES.md` §5 (Opaque-Boundary Default Initializers).
+    pub fn has_concrete_lower_bound(&self, ty: TypeId) -> bool {
+        let mut leaves = Vec::new();
+        let mut has_unknown = false;
+        let mut visited = HashSet::new();
+        self.collect_guard_value_leaves(ty, &mut leaves, &mut has_unknown, &mut visited);
+        !leaves.is_empty()
+    }
+
+    /// Register a default-parameter lower bound that fires only when `src` has a concrete argument.
+    pub fn add_deferred_default_param(
+        &mut self,
+        src: TypeId,
+        default: TypeId,
+        out: TypeId,
+        span: Span,
+    ) {
+        if self.deferred.len() >= MAX_DEFERRED_CONSTRAINTS {
+            return;
+        }
+        let constraint = DeferredConstraint::DefaultParam {
+            src,
+            default,
+            out,
+            span,
+        };
+        let idx = self.deferred.len();
+        self.deferred.push(constraint.clone());
+        self.watch_vars_in(src, idx);
         self.fire_deferred_indexed(idx, &constraint);
     }
 
@@ -1059,6 +1125,9 @@ impl Solver {
                     }
                     DeferredConstraint::ArrayPush { array, .. } => {
                         self.watch_vars_in(*array, idx);
+                    }
+                    DeferredConstraint::DefaultParam { src, .. } => {
+                        self.watch_vars_in(*src, idx);
                     }
                     DeferredConstraint::GuardFilter { src, guard, .. } => {
                         self.watch_vars_for_guard(*src, guard, idx);
@@ -1269,6 +1338,16 @@ impl Solver {
                     if let TypeData::Array(elem_cell) = *self.arena.get(target) {
                         self.constrain(elem, elem_cell, span);
                     }
+                }
+            }
+            DeferredConstraint::DefaultParam {
+                src,
+                default,
+                out,
+                span,
+            } => {
+                if self.has_concrete_lower_bound(src) {
+                    self.constrain(default, out, span);
                 }
             }
             DeferredConstraint::GuardFilter {
@@ -2425,6 +2504,35 @@ impl Solver {
                             );
                             self.add_deferred_array_push(new_arr, new_elem, span);
                         }
+                        DeferredConstraint::DefaultParam {
+                            src,
+                            default,
+                            out,
+                            span,
+                        } => {
+                            let new_src = self.instantiate_rec(
+                                src,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            let new_default = self.instantiate_rec(
+                                default,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            let new_out = self.instantiate_rec(
+                                out,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            self.add_deferred_default_param(new_src, new_default, new_out, span);
+                        }
                         DeferredConstraint::GuardFilter {
                             src,
                             guard,
@@ -3546,6 +3654,41 @@ mod tests {
         // Cyclic type renders cleanly without hanging.
         let rendered_cyc = crate::format_type(&dst.arena, dst_cyc);
         assert!(!rendered_cyc.is_empty());
+    }
+
+    #[test]
+    fn default_param_deferred_constraint_distinguishes_concrete_and_opaque_arguments() {
+        let mut solver = Solver::new();
+        let span = Span::new(0, 12);
+
+        // `function withDefault(x = 0) { return x; }`
+        let (_, x) = solver.arena.fresh_var(1, span);
+        let (_, ret) = solver.arena.fresh_var(1, span);
+        solver.add_deferred_guard_filter(x, GuardKind::NotUndefined, ret, span);
+        solver.add_deferred_default_param(x, solver.arena.number(), ret, span);
+        let scheme = TypeScheme {
+            level: 0,
+            body: solver.arena.func(vec![x], ret),
+        };
+
+        // A concrete argument keeps the default as a lower bound, polymorphically per call site.
+        let inst_string = solver.instantiate(scheme, 0);
+        let (_, out_string) = solver.arena.fresh_var(0, span);
+        let arg_string = solver.arena.string();
+        let call_string = solver.arena.func(vec![arg_string], out_string);
+        solver.constrain(inst_string, call_string, span);
+        assert_eq!(
+            crate::format_type(&solver.arena, out_string),
+            "number | string"
+        );
+
+        // An opaque `unknown` argument stays open: no invented nullish/numeric default flow.
+        let inst_unknown = solver.instantiate(scheme, 0);
+        let (_, out_unknown) = solver.arena.fresh_var(0, span);
+        let arg_unknown = solver.arena.unknown();
+        let call_unknown = solver.arena.func(vec![arg_unknown], out_unknown);
+        solver.constrain(inst_unknown, call_unknown, span);
+        assert_eq!(crate::format_type(&solver.arena, out_unknown), "unknown");
     }
 
     #[test]

@@ -1,4 +1,9 @@
 //! Parameter binding, destructuring patterns, default values, and nullishness helpers.
+//!
+//! Default initializers defer their default lower bound until a concrete argument (or explicit
+//! `undefined`) arrives. Opaque `Unknown`/`Dynamic` boundaries already cover the omitted-argument
+//! case, so they must not invent a concrete nullish flow that was never observed. This is a
+//! project-specific Success-Typing extension; see `docs/REFERENCES.md` §5.
 
 use std::collections::BTreeMap;
 
@@ -139,7 +144,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     combined,
                     span,
                 );
-                self.solver.constrain(default_ty, combined, span);
+                // The default is only a lower bound once inference sees a concrete argument (or an
+                // explicit `undefined`). An unconstrained `unknown` argument from an unresolved
+                // call/member must stay open instead of acquiring a provable nullish flow.
+                self.solver
+                    .add_deferred_default_param(val_ty, default_ty, combined, span);
                 combined
             }
         }

@@ -2633,6 +2633,28 @@ const r3 = checkUnresolved({ tag: "a", fallback: "b" });
 }
 
 #[test]
+fn default_initializer_does_not_inject_default_for_unknown_argument() {
+    assert_inline(
+        r#"
+class DataTexture {
+  constructor(data = null) {
+    this.image = { data: data };
+  }
+}
+
+function make(value) {
+  const texture = new DataTexture(value.slice());
+//        ^? DataTexture
+  texture.image.data.set(1);
+//              ^? unknown
+  return texture;
+}
+// @no-error
+"#,
+    );
+}
+
+#[test]
 fn models_promise_optional_then_handlers_map_set_iterators_and_array_string_methods() {
     assert_inline(
         r#"

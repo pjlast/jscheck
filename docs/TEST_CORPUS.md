@@ -238,11 +238,17 @@ maybeRun(null);
 ```
 
 ```js
-// MUST NOT ERROR: explicit Dynamic boundary (Proxy / JSON.parse)
-const raw = JSON.parse('{"a": 1}');
-//    ^? Dynamic
-const v = raw.anything.deeply.nested;
-// @no-error
+// MUST NOT ERROR: a default initializer must not invent a null flow for an opaque argument
+class DataTexture {
+  constructor(data = null) {
+    this.image = { data: data };
+  }
+}
+function make(value) {
+  const texture = new DataTexture(value.slice());
+  texture.image.data.set(1);
+}
+// @no-error (the argument may be undefined at runtime, but `unknown` is not a provable `null`)
 ```
 
 ---
