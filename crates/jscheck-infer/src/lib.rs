@@ -30,7 +30,9 @@ pub use ide::{
     find_enclosing_call, plan_generate_jsdoc_edit, plan_import_edit, plan_organize_imports_edit,
     semantic_modifiers, split_function_signature,
 };
-pub use module::{ModuleSummary, extract_js_specifiers};
+pub use module::{
+    ChangedExports, ImportedNames, ModuleSummary, extract_js_import_names, extract_js_specifiers,
+};
 
 /// Severity of a diagnostic emitted by the analyzer.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]

@@ -11,13 +11,13 @@ use std::path::{Component, Path, PathBuf};
 
 use jscheck_infer::html::{ScriptEntry, ScriptKind, extract_html_scripts, is_html_filename};
 use jscheck_infer::{
-    AnalysisResult, AnalyzeOptions, DocumentSymbolInfo, ExportedSymbolInfo, FoldingRangeInfo,
-    InlayHintInfo, ModuleSummary, OutlineKind, SemanticTokenInfo, analyze_dts_with_imports,
-    analyze_html_with_ambient, analyze_module_with_ambient, extract_document_symbols,
-    extract_folding_ranges, extract_inlay_hints, extract_js_specifiers, extract_module_exports,
-    extract_param_names_at_decl, extract_semantic_tokens, find_enclosing_call, is_dts_filename,
-    plan_generate_jsdoc_edit, plan_import_edit, plan_organize_imports_edit,
-    split_function_signature,
+    AnalysisResult, AnalyzeOptions, ChangedExports, DocumentSymbolInfo, ExportedSymbolInfo,
+    FoldingRangeInfo, ImportedNames, InlayHintInfo, ModuleSummary, OutlineKind, SemanticTokenInfo,
+    analyze_dts_with_imports, analyze_html_with_ambient, analyze_module_with_ambient,
+    extract_document_symbols, extract_folding_ranges, extract_inlay_hints, extract_js_import_names,
+    extract_js_specifiers, extract_module_exports, extract_param_names_at_decl,
+    extract_semantic_tokens, find_enclosing_call, is_dts_filename, plan_generate_jsdoc_edit,
+    plan_import_edit, plan_organize_imports_edit, split_function_signature,
 };
 use jscheck_types::{MemberKind, Span, TypeMember};
 use oxc_resolver::{ResolveOptions, Resolver};
@@ -129,6 +129,8 @@ pub struct Workspace {
     summaries: HashMap<PathBuf, ModuleSummary>,
     /// Forward dependency edges: `deps[file]` = files imported/loaded by `file`.
     deps: HashMap<PathBuf, BTreeSet<PathBuf>>,
+    /// Fine-grained imported names per dependency edge: `dep_imports[importer][dep]`.
+    dep_imports: HashMap<PathBuf, HashMap<PathBuf, ImportedNames>>,
     /// Reverse dependency edges: `rev_deps[dep]` = files that depend on `dep`.
     rev_deps: HashMap<PathBuf, BTreeSet<PathBuf>>,
     /// Total count of file inference executions performed (useful for telemetry & cache tests).
@@ -176,6 +178,7 @@ impl Workspace {
             results: HashMap::new(),
             summaries: HashMap::new(),
             deps: HashMap::new(),
+            dep_imports: HashMap::new(),
             rev_deps: HashMap::new(),
             analysis_runs: 0,
         }
@@ -220,7 +223,7 @@ impl Workspace {
         content: impl Into<String>,
     ) -> Vec<PathBuf> {
         let norm = normalize_path(path.as_ref(), Some(&self.root));
-        let old_fingerprint = self.summaries.get(&norm).map(|s| s.fingerprint.clone());
+        let old_summary = self.summaries.get(&norm).cloned();
 
         self.overlays.insert(norm.clone(), content.into());
         self.results.remove(&norm);
@@ -233,12 +236,22 @@ impl Workspace {
             AnalyzeOptions::diagnostics_only(false),
         );
 
-        let new_fingerprint = self.summaries.get(&norm).map(|s| s.fingerprint.as_str());
-        if old_fingerprint.is_some() && old_fingerprint.as_deref() == new_fingerprint {
-            return vec![norm];
-        }
+        let new_summary = self.summaries.get(&norm);
+        let changed = match (old_summary.as_ref(), new_summary) {
+            (Some(old), Some(new)) => {
+                if old.fingerprint == new.fingerprint {
+                    return vec![norm];
+                }
+                Some(old.changed_exports(new))
+            }
+            _ => None,
+        };
 
-        let mut invalidated = self.invalidate_dependents_only(&norm);
+        let mut invalidated = match changed {
+            Some(c) if c.is_empty() => Vec::new(),
+            Some(c) => self.invalidate_affected_dependents(&norm, &c),
+            None => self.invalidate_dependents_only(&norm),
+        };
         invalidated.insert(0, norm);
         invalidated
     }
@@ -1567,7 +1580,11 @@ impl Workspace {
             }
         }
 
-        self.set_file_deps(path, resolved_deps);
+        let mut dep_import_names: HashMap<PathBuf, ImportedNames> = HashMap::new();
+        for dep in &resolved_deps {
+            dep_import_names.insert(dep.clone(), ImportedNames::wildcard());
+        }
+        self.set_file_deps(path, resolved_deps, dep_import_names);
 
         let import_refs: HashMap<String, &ModuleSummary> =
             dep_summaries.iter().map(|(k, v)| (k.clone(), v)).collect();
@@ -1625,13 +1642,18 @@ impl Workspace {
         visiting: &mut HashSet<PathBuf>,
         options: AnalyzeOptions,
     ) -> AnalysisResult {
-        let specifiers = extract_js_specifiers(source, filename);
+        let import_map = extract_js_import_names(source, filename);
         let mut resolved_deps = BTreeSet::new();
+        let mut dep_import_names: HashMap<PathBuf, ImportedNames> = HashMap::new();
         let mut dep_summaries: HashMap<String, ModuleSummary> = HashMap::new();
 
-        for spec in specifiers {
+        for (spec, imported) in import_map {
             if let Some(target_path) = self.resolve_js_specifier(path, &spec, None) {
                 resolved_deps.insert(target_path.clone());
+                dep_import_names
+                    .entry(target_path.clone())
+                    .or_default()
+                    .merge(imported);
                 if let Some(summary) =
                     self.ensure_summary(&target_path, visiting, options.include_dom)
                 {
@@ -1643,9 +1665,13 @@ impl Workspace {
         let ambient = self.collect_ambient_dts_summaries(path, visiting);
         for (dts_path, _) in &ambient {
             resolved_deps.insert(dts_path.clone());
+            dep_import_names
+                .entry(dts_path.clone())
+                .or_default()
+                .merge(ImportedNames::wildcard());
         }
 
-        self.set_file_deps(path, resolved_deps);
+        self.set_file_deps(path, resolved_deps, dep_import_names);
 
         let import_refs: HashMap<String, &ModuleSummary> =
             dep_summaries.iter().map(|(k, v)| (k.clone(), v)).collect();
@@ -1667,6 +1693,7 @@ impl Workspace {
     ) -> AnalysisResult {
         let extracted = extract_html_scripts(source);
         let mut resolved_deps = BTreeSet::new();
+        let mut dep_import_names: HashMap<PathBuf, ImportedNames> = HashMap::new();
         let mut ext_summaries: HashMap<String, ModuleSummary> = HashMap::new();
         let mut mod_summaries: HashMap<String, ModuleSummary> = HashMap::new();
 
@@ -1679,22 +1706,29 @@ impl Workspace {
                 } => {
                     if let Some(target_path) = self.resolve_html_script_src(path, src) {
                         resolved_deps.insert(target_path.clone());
+                        dep_import_names
+                            .entry(target_path.clone())
+                            .or_default()
+                            .merge(ImportedNames::wildcard());
                         if let Some(summary) = self.ensure_summary(&target_path, visiting, true) {
                             ext_summaries.insert(src.clone(), summary);
                         }
                     }
                 }
                 ScriptEntry::Inline(script) if script.kind == ScriptKind::Module => {
-                    let specs = extract_js_specifiers(script.content, "inline.mjs");
-                    for spec in specs {
-                        if mod_summaries.contains_key(&spec) {
-                            continue;
-                        }
+                    let imports = extract_js_import_names(script.content, "inline.mjs");
+                    for (spec, imported) in imports {
                         if let Some(target_path) =
                             self.resolve_js_specifier(path, &spec, Some(&extracted.import_map))
                         {
                             resolved_deps.insert(target_path.clone());
-                            if let Some(summary) = self.ensure_summary(&target_path, visiting, true)
+                            dep_import_names
+                                .entry(target_path.clone())
+                                .or_default()
+                                .merge(imported);
+                            if !mod_summaries.contains_key(&spec)
+                                && let Some(summary) =
+                                    self.ensure_summary(&target_path, visiting, true)
                             {
                                 mod_summaries.insert(spec, summary);
                             }
@@ -1708,9 +1742,13 @@ impl Workspace {
         let ambient = self.collect_ambient_dts_summaries(path, visiting);
         for (dts_path, _) in &ambient {
             resolved_deps.insert(dts_path.clone());
+            dep_import_names
+                .entry(dts_path.clone())
+                .or_default()
+                .merge(ImportedNames::wildcard());
         }
 
-        self.set_file_deps(path, resolved_deps);
+        self.set_file_deps(path, resolved_deps, dep_import_names);
 
         let ext_refs: HashMap<String, &ModuleSummary> =
             ext_summaries.iter().map(|(k, v)| (k.clone(), v)).collect();
@@ -1836,7 +1874,12 @@ impl Workspace {
         None
     }
 
-    fn set_file_deps(&mut self, file: &Path, new_deps: BTreeSet<PathBuf>) {
+    fn set_file_deps(
+        &mut self,
+        file: &Path,
+        new_deps: BTreeSet<PathBuf>,
+        new_imports: HashMap<PathBuf, ImportedNames>,
+    ) {
         if let Some(old_deps) = self.deps.remove(file) {
             for old in old_deps {
                 if let Some(rev) = self.rev_deps.get_mut(&old) {
@@ -1851,6 +1894,47 @@ impl Workspace {
                 .insert(file.to_path_buf());
         }
         self.deps.insert(file.to_path_buf(), new_deps);
+        self.dep_imports.insert(file.to_path_buf(), new_imports);
+    }
+
+    fn invalidate_affected_dependents(
+        &mut self,
+        start: &Path,
+        changed: &ChangedExports,
+    ) -> Vec<PathBuf> {
+        let mut invalidated = Vec::new();
+        let mut queue = VecDeque::new();
+        let mut visited = HashSet::new();
+        visited.insert(start.to_path_buf());
+
+        if let Some(revs) = self.rev_deps.get(start) {
+            for r in revs {
+                let affected = self
+                    .dep_imports
+                    .get(r)
+                    .and_then(|m| m.get(start))
+                    .is_none_or(|imp| imp.is_affected_by(changed));
+                if affected && visited.insert(r.clone()) {
+                    queue.push_back(r.clone());
+                }
+            }
+        }
+
+        while let Some(curr) = queue.pop_front() {
+            self.results.remove(&curr);
+            self.summaries.remove(&curr);
+            invalidated.push(curr.clone());
+
+            if let Some(revs) = self.rev_deps.get(&curr) {
+                for r in revs {
+                    if visited.insert(r.clone()) {
+                        queue.push_back(r.clone());
+                    }
+                }
+            }
+        }
+
+        invalidated
     }
 
     fn invalidate_transitive(&mut self, start: &Path) -> Vec<PathBuf> {
@@ -3093,5 +3177,76 @@ total = mul(total,
             "unexpected diagnostic: {:?}",
             res.diagnostics[0]
         );
+    }
+
+    #[test]
+    fn per_export_fingerprints_only_invalidate_importers_of_changed_exports() {
+        let mut ws = Workspace::new("/fine-grain");
+        let hub = ws.set_overlay(
+            "hub.js",
+            "export function alpha(x) { return x + 1; }\nexport function beta(s) { return s.toUpperCase(); }\n",
+        );
+        let uses_alpha = ws.set_overlay(
+            "uses_alpha.js",
+            "import { alpha } from \"./hub.js\";\nexport const a = alpha(1);\n",
+        );
+        let uses_beta = ws.set_overlay(
+            "uses_beta.js",
+            "import { beta } from \"./hub.js\";\nexport const b = beta(\"hi\");\n",
+        );
+        let barrel = ws.set_overlay("barrel.js", "export * from \"./hub.js\";\n");
+        let downstream_alpha = ws.set_overlay(
+            "downstream_alpha.js",
+            "import { a } from \"./uses_alpha.js\";\nexport const a2 = a + 1;\n",
+        );
+
+        for f in [&uses_alpha, &uses_beta, &barrel, &downstream_alpha] {
+            let res = ws.analyze_file(f).expect("analyze");
+            assert!(res.diagnostics.is_empty(), "{f:?}: {:?}", res.diagnostics);
+        }
+
+        // 1. Adding a brand-new unused export to `hub.js` MUST NOT invalidate `uses_alpha`,
+        //    `uses_beta`, or `downstream_alpha` — only `hub.js` itself and wildcard `barrel.js`!
+        let inv_add = ws.update_file(
+            &hub,
+            "export function alpha(x) { return x + 1; }\nexport function beta(s) { return s.toUpperCase(); }\nexport const extra = 42;\n",
+        );
+        assert!(inv_add.contains(&hub));
+        assert!(inv_add.contains(&barrel));
+        assert!(
+            !inv_add.contains(&uses_alpha),
+            "unused export should not invalidate uses_alpha: {inv_add:?}"
+        );
+        assert!(
+            !inv_add.contains(&uses_beta),
+            "unused export should not invalidate uses_beta: {inv_add:?}"
+        );
+        assert!(!inv_add.contains(&downstream_alpha));
+
+        // Re-warm barrel so it is cached again.
+        let _ = ws.analyze_file(&barrel);
+
+        // 2. Changing `alpha`'s return type invalidates `uses_alpha`, `downstream_alpha`, and
+        //    wildcard `barrel`, while leaving `uses_beta` completely untouched!
+        let inv_alpha = ws.update_file(
+            &hub,
+            "export function alpha(x) { return \"changed\"; }\nexport function beta(s) { return s.toUpperCase(); }\nexport const extra = 42;\n",
+        );
+        assert!(inv_alpha.contains(&hub));
+        assert!(inv_alpha.contains(&uses_alpha));
+        assert!(inv_alpha.contains(&downstream_alpha));
+        assert!(inv_alpha.contains(&barrel));
+        assert!(
+            !inv_alpha.contains(&uses_beta),
+            "changing alpha must not invalidate uses_beta: {inv_alpha:?}"
+        );
+
+        // 3. Internal-only edit (no export signature change) invalidates ONLY `hub.js`.
+        let _ = ws.analyze_file(&uses_alpha);
+        let inv_noop = ws.update_file(
+            &hub,
+            "// comment\nexport function alpha(x) { return \"changed\"; }\nexport function beta(s) { return s.toUpperCase(); }\nexport const extra = 42;\n",
+        );
+        assert_eq!(inv_noop, vec![hub]);
     }
 }
