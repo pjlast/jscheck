@@ -14,7 +14,7 @@ use oxc_ast::ast::{
 };
 
 use crate::jsdoc::JsdocBlock;
-use crate::narrow::{extract_facts, negate_guard};
+use crate::narrow::{extract_facts, extract_this_prop_guards, negate_guard};
 
 use super::{
     BindingEntry, InferCtx, ProtoKey, ReturnFrame, Undefinedness, static_property_key,
@@ -77,8 +77,17 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             Expression::ArrayExpression(arr) => self.infer_array_expression(arr, span),
             Expression::ObjectExpression(obj) => self.infer_object_expression(obj),
             Expression::StaticMemberExpression(member) => {
-                // Inside a class constructor, reading `this.prop` reads directly from `ctor_this_fields`.
+                // Inside a branch narrowed on `this.prop` (e.g. `this.ref ? this.ref.x : ...`),
+                // use the GuardFilter-narrowed property type directly.
                 if matches!(member.object, Expression::ThisExpression(_))
+                    && let Some(&narrowed_ty) =
+                        self.narrowed_this_props.get(member.property.name.as_str())
+                {
+                    let prop_span = self.shift_raw_span(member.property.span);
+                    self.hover_types
+                        .push((prop_span, narrowed_ty, Polarity::Positive));
+                    narrowed_ty
+                } else if matches!(member.object, Expression::ThisExpression(_))
                     && let Some(ctor_fields) = &self.ctor_this_fields
                     && let Some(&field_ty) = ctor_fields.get(member.property.name.as_str())
                 {
@@ -253,6 +262,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             .unwrap_or_else(|| self.shift_raw_span(params.span));
         let (_, this_ty) = self.solver.arena.fresh_var(self.level, body_span);
         self.this_stack.push(this_ty);
+        let prev_narrowed_this_props = std::mem::take(&mut self.narrowed_this_props);
 
         let (param_tys, rest_ty) = self.bind_parameters(params);
         if let Some(block) = jsdoc_block {
@@ -285,6 +295,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             None
         };
         self.terminated = prev_terminated;
+        self.narrowed_this_props = prev_narrowed_this_props;
         self.this_stack.pop();
 
         let final_ret = if let Some(block) = jsdoc_block {
@@ -1349,11 +1360,14 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         let rhs = match logical.operator {
             LogicalOperator::And => {
                 let facts = extract_facts(&logical.left, self.scoping, true);
-                if facts.is_empty() && branch_guard.is_none() {
+                let this_guards = extract_this_prop_guards(&logical.left, self.scoping, true);
+                if facts.is_empty() && this_guards.is_empty() && branch_guard.is_none() {
                     self.infer_expression(&logical.right)
                 } else {
                     let base_symbols = self.symbols.clone();
+                    let base_this_props = self.narrowed_this_props.clone();
                     self.apply_narrow_facts(&facts, span);
+                    self.apply_this_prop_guards(&this_guards, span);
                     if let Some((guard_sym, scrutinee_ty, ref guard)) = branch_guard {
                         self.apply_fallback_guard_filter(
                             &base_symbols,
@@ -1365,16 +1379,20 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     }
                     let r = self.infer_expression(&logical.right);
                     self.symbols = base_symbols;
+                    self.narrowed_this_props = base_this_props;
                     r
                 }
             }
             LogicalOperator::Or => {
                 let facts = extract_facts(&logical.left, self.scoping, false);
-                if facts.is_empty() && branch_guard.is_none() {
+                let this_guards = extract_this_prop_guards(&logical.left, self.scoping, false);
+                if facts.is_empty() && this_guards.is_empty() && branch_guard.is_none() {
                     self.infer_expression(&logical.right)
                 } else {
                     let base_symbols = self.symbols.clone();
+                    let base_this_props = self.narrowed_this_props.clone();
                     self.apply_narrow_facts(&facts, span);
+                    self.apply_this_prop_guards(&this_guards, span);
                     if let Some((guard_sym, scrutinee_ty, ref guard)) = branch_guard {
                         self.apply_fallback_guard_filter(
                             &base_symbols,
@@ -1386,6 +1404,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     }
                     let r = self.infer_expression(&logical.right);
                     self.symbols = base_symbols;
+                    self.narrowed_this_props = base_this_props;
                     r
                 }
             }
@@ -1572,10 +1591,14 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         let branch_guard = self.extract_resolved_branch_guard(&cond.test);
         self.infer_expression(&cond.test);
         let base_symbols = self.symbols.clone();
+        let base_this_props = self.narrowed_this_props.clone();
         let then_facts = extract_facts(&cond.test, self.scoping, true);
         let else_facts = extract_facts(&cond.test, self.scoping, false);
+        let then_this_guards = extract_this_prop_guards(&cond.test, self.scoping, true);
+        let else_this_guards = extract_this_prop_guards(&cond.test, self.scoping, false);
 
         self.apply_narrow_facts(&then_facts, span);
+        self.apply_this_prop_guards(&then_this_guards, span);
         if let Some((guard_sym, scrutinee_ty, ref guard)) = branch_guard {
             self.apply_fallback_guard_filter(
                 &base_symbols,
@@ -1587,8 +1610,10 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
         let cons_ty = self.infer_expression(&cond.consequent);
         let cons_symbols = std::mem::replace(&mut self.symbols, base_symbols.clone());
+        self.narrowed_this_props = base_this_props.clone();
 
         self.apply_narrow_facts(&else_facts, span);
+        self.apply_this_prop_guards(&else_this_guards, span);
         if let Some((guard_sym, scrutinee_ty, ref guard)) = branch_guard {
             self.apply_fallback_guard_filter(
                 &base_symbols,
@@ -1600,6 +1625,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
         let alt_ty = self.infer_expression(&cond.alternate);
         let alt_symbols = std::mem::take(&mut self.symbols);
+        self.narrowed_this_props = base_this_props;
 
         self.symbols = self.merge_env_list(vec![cons_symbols, alt_symbols], span);
 
@@ -1710,6 +1736,10 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 let prop_span = self.shift_raw_span(member.property.span);
                 self.hover_types
                     .push((prop_span, new_ty, Polarity::Positive));
+
+                if matches!(member.object, Expression::ThisExpression(_)) {
+                    self.narrowed_this_props.remove(&prop_name);
+                }
 
                 // Inside a class constructor, `this.prop = val` defines (or flows into) the
                 // shared instance field cell so earlier callbacks in `constructor` observe writes.

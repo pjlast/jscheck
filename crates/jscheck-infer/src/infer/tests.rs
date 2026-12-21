@@ -2745,3 +2745,56 @@ function updateController(grip, frame, space) {
 "#,
     );
 }
+
+#[test]
+fn narrows_this_property_guards_in_ternary_if_and_short_circuit() {
+    assert_inline(
+        r#"
+class TexNode {
+  constructor() {
+    this.referenceNode = null;
+    this._mergeable = true;
+    this._value = 0;
+  }
+  get mergeable() {
+    return this.referenceNode ? this.referenceNode.mergeable : this._mergeable;
+  }
+  get value() {
+    return this.referenceNode ? this.referenceNode.value : this._value;
+  }
+  getBase() {
+    if (!this.referenceNode) return this;
+    return this.referenceNode.getBase();
+  }
+  hasNested() {
+    return this.referenceNode && this.referenceNode.mergeable;
+  }
+}
+
+const t = new TexNode();
+const m = t.mergeable;
+const b = t.getBase();
+// @no-error
+"#,
+    );
+
+    // Assigning `this.referenceNode = null` must invalidate earlier `this.referenceNode` narrowing.
+    assert_inline(
+        r#"
+class InvalidateThis {
+  constructor() {
+    this.ref = null;
+  }
+  bad() {
+    if (this.ref !== null) {
+      this.ref = null;
+      return this.ref.x;
+    }
+    return 0;
+  }
+}
+new InvalidateThis().bad();
+// ^ @error: cannot read property `x` of `null`
+"#,
+    );
+}

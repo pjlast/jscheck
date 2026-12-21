@@ -16,8 +16,8 @@ use oxc_semantic::SymbolId;
 use crate::ImportLink;
 use crate::narrow::{
     GuardContext, NarrowFact, and_guards, extract_branch_guard, extract_expr_path, extract_facts,
-    extract_function_predicate, extract_string_literal, narrow_type, negate_guard, or_guards,
-    unwrap_parens,
+    extract_function_predicate, extract_string_literal, extract_this_prop_guards, narrow_type,
+    negate_guard, or_guards, unwrap_parens,
 };
 
 use super::{
@@ -431,9 +431,12 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.infer_expression(&if_stmt.test);
         let span = self.shift_raw_span(if_stmt.span);
         let base_symbols = self.symbols.clone();
+        let base_this_props = self.narrowed_this_props.clone();
 
         let then_facts = extract_facts(&if_stmt.test, self.scoping, true);
         let else_facts = extract_facts(&if_stmt.test, self.scoping, false);
+        let then_this_guards = extract_this_prop_guards(&if_stmt.test, self.scoping, true);
+        let else_this_guards = extract_this_prop_guards(&if_stmt.test, self.scoping, false);
 
         let track_guarded_returns = branch_guard.is_some() && !self.return_stack.is_empty();
 
@@ -450,6 +453,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         };
         self.terminated = false;
         self.apply_narrow_facts(&then_facts, span);
+        self.apply_this_prop_guards(&then_this_guards, span);
         if let Some((guard_sym, scrutinee_ty, ref guard)) = branch_guard {
             self.apply_fallback_guard_filter(
                 &base_symbols,
@@ -467,6 +471,8 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             None
         };
         let then_symbols = std::mem::replace(&mut self.symbols, base_symbols.clone());
+        let then_this_props =
+            std::mem::replace(&mut self.narrowed_this_props, base_this_props.clone());
         let then_terminated = self.terminated;
 
         // Alternate branch with negative narrowing facts.
@@ -482,6 +488,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         };
         self.terminated = false;
         self.apply_narrow_facts(&else_facts, span);
+        self.apply_this_prop_guards(&else_this_guards, span);
         if let Some((guard_sym, scrutinee_ty, ref guard)) = branch_guard {
             self.apply_fallback_guard_filter(
                 &base_symbols,
@@ -501,7 +508,14 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             None
         };
         let else_symbols = std::mem::take(&mut self.symbols);
+        let else_this_props = std::mem::take(&mut self.narrowed_this_props);
         let else_terminated = self.terminated;
+
+        self.narrowed_this_props = match (then_terminated, else_terminated) {
+            (true, false) => else_this_props,
+            (false, true) => then_this_props,
+            _ => base_this_props,
+        };
 
         if let (Some((_, scrutinee_ty, guard)), Some(tf), Some(ef)) =
             (&branch_guard, then_frame, else_frame)
@@ -1401,12 +1415,14 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             let ctor_span = self.shift_raw_span(ctor.span);
             let (_, this_var) = self.solver.arena.fresh_var(self.level, ctor_span);
             self.this_stack.push(this_var);
+            let prev_narrowed_this = std::mem::take(&mut self.narrowed_this_props);
             let prev_terminated = self.terminated;
             self.terminated = false;
             if let Some(body) = ctor.value.body.as_deref() {
                 self.infer_statements(&body.statements);
             }
             self.terminated = prev_terminated;
+            self.narrowed_this_props = prev_narrowed_this;
             self.this_stack.pop();
             (params, rest)
         } else if let Some(parent) = &parent_meta {

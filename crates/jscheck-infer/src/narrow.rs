@@ -453,6 +453,150 @@ pub(crate) fn unwrap_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<
     expr
 }
 
+/// Extract property guards on `this.<prop>` that hold when `expr` evaluates to `truthy`
+/// (e.g. `this.referenceNode ? this.referenceNode.mergeable : ...`, `if (this.x !== null)`).
+pub(crate) fn extract_this_prop_guards(
+    expr: &Expression<'_>,
+    scoping: &Scoping,
+    truthy: bool,
+) -> Vec<(String, GuardKind)> {
+    let mut out = Vec::new();
+    extract_this_prop_guards_into(expr, scoping, truthy, &mut out);
+    out
+}
+
+fn extract_this_prop_name(expr: &Expression<'_>) -> Option<String> {
+    let Expression::StaticMemberExpression(member) = unwrap_parens(expr) else {
+        return None;
+    };
+    if matches!(unwrap_parens(&member.object), Expression::ThisExpression(_)) {
+        Some(member.property.name.as_str().to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_this_prop_guards_into(
+    expr: &Expression<'_>,
+    scoping: &Scoping,
+    truthy: bool,
+    out: &mut Vec<(String, GuardKind)>,
+) {
+    match unwrap_parens(expr) {
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
+            extract_this_prop_guards_into(&u.argument, scoping, !truthy, out);
+        }
+        Expression::LogicalExpression(logical) => match (logical.operator, truthy) {
+            (LogicalOperator::And, true) => {
+                extract_this_prop_guards_into(&logical.left, scoping, true, out);
+                extract_this_prop_guards_into(&logical.right, scoping, true, out);
+            }
+            (LogicalOperator::Or, false) => {
+                extract_this_prop_guards_into(&logical.left, scoping, false, out);
+                extract_this_prop_guards_into(&logical.right, scoping, false, out);
+            }
+            _ => {}
+        },
+        Expression::StaticMemberExpression(_) => {
+            if let Some(prop) = extract_this_prop_name(expr) {
+                let guard = if truthy {
+                    GuardKind::Truthy
+                } else {
+                    GuardKind::Falsy
+                };
+                out.push((prop, guard));
+            }
+        }
+        Expression::BinaryExpression(bin) => match bin.operator {
+            BinaryOperator::StrictEquality
+            | BinaryOperator::Equality
+            | BinaryOperator::StrictInequality
+            | BinaryOperator::Inequality => {
+                let is_eq = matches!(
+                    bin.operator,
+                    BinaryOperator::StrictEquality | BinaryOperator::Equality
+                );
+                let is_loose = matches!(
+                    bin.operator,
+                    BinaryOperator::Equality | BinaryOperator::Inequality
+                );
+                let effective_eq = if truthy { is_eq } else { !is_eq };
+
+                // `this.prop === null` / `this.prop != null` / `this.prop !== undefined`
+                let null_pair = |side: &Expression<'_>, lit: &Expression<'_>| {
+                    let prop = extract_this_prop_name(side)?;
+                    let non_null = match unwrap_parens(lit) {
+                        Expression::NullLiteral(_) => {
+                            if is_loose {
+                                GuardKind::NonNullish
+                            } else {
+                                GuardKind::NotNull
+                            }
+                        }
+                        Expression::Identifier(id)
+                            if id.name.as_str() == "undefined"
+                                && scoping
+                                    .get_reference(id.reference_id())
+                                    .symbol_id()
+                                    .is_none() =>
+                        {
+                            if is_loose {
+                                GuardKind::NonNullish
+                            } else {
+                                GuardKind::NotUndefined
+                            }
+                        }
+                        _ => return None,
+                    };
+                    let g = if effective_eq {
+                        GuardKind::Not(Box::new(non_null))
+                    } else {
+                        non_null
+                    };
+                    Some((prop, g))
+                };
+                if let Some(pair) =
+                    null_pair(&bin.left, &bin.right).or_else(|| null_pair(&bin.right, &bin.left))
+                {
+                    out.push(pair);
+                    return;
+                }
+
+                // `typeof this.prop === "string"`
+                let typeof_pair = |side: &Expression<'_>, lit: &Expression<'_>| {
+                    let Expression::UnaryExpression(u) = unwrap_parens(side) else {
+                        return None;
+                    };
+                    if u.operator != UnaryOperator::Typeof {
+                        return None;
+                    }
+                    let prop = extract_this_prop_name(&u.argument)?;
+                    let tag = string_literal_value(unwrap_parens(lit))?;
+                    Some((
+                        prop,
+                        GuardKind::Typeof {
+                            tag,
+                            positive: effective_eq,
+                        },
+                    ))
+                };
+                if let Some(pair) = typeof_pair(&bin.left, &bin.right)
+                    .or_else(|| typeof_pair(&bin.right, &bin.left))
+                {
+                    out.push(pair);
+                }
+            }
+            BinaryOperator::Instanceof if truthy => {
+                if let Some(prop) = extract_this_prop_name(&bin.left) {
+                    out.push((prop, GuardKind::NonNullish));
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
 pub(crate) fn negate_guard(guard: GuardKind) -> GuardKind {
     match guard {
         GuardKind::Truthy => GuardKind::Falsy,

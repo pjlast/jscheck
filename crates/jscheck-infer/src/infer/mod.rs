@@ -204,6 +204,7 @@ pub(crate) fn infer_program_with_env<'a, 'm>(
         in_progress_functions: HashMap::new(),
         return_stack: Vec::new(),
         this_stack: Vec::new(),
+        narrowed_this_props: HashMap::new(),
         loop_depth: 0,
         ctor_this_fields: None,
         ctor_this_open: false,
@@ -289,6 +290,9 @@ pub(super) struct InferCtx<'a, 'e> {
     pub(super) return_stack: Vec<ReturnFrame>,
     /// Stack of `this` type variables for enclosing non-arrow functions/methods.
     pub(super) this_stack: Vec<TypeId>,
+    /// Flow-sensitively narrowed `this.<prop>` types active in the current branch
+    /// (e.g. `this.referenceNode ? this.referenceNode.mergeable : ...`).
+    pub(super) narrowed_this_props: HashMap<String, TypeId>,
     /// Current nesting depth of enclosing loops (bounds fixed-point widening to prevent 2^k blowup).
     pub(super) loop_depth: u32,
     /// Instance fields accumulated by `this.prop = val` and `super(...)` inside a class constructor.
@@ -342,6 +346,31 @@ impl<'a, 'e> InferCtx<'a, 'e> {
     pub(super) fn mark_open_proto_class(&mut self, class_name: String) {
         self.solver.mark_class_proto_open(class_name.clone());
         self.open_proto_classes.insert(class_name);
+    }
+
+    pub(super) fn apply_this_prop_guards(&mut self, guards: &[(String, GuardKind)], span: Span) {
+        if guards.is_empty() {
+            return;
+        }
+        let Some(&this_ty) = self.this_stack.last() else {
+            return;
+        };
+        for (prop_name, guard) in guards {
+            let raw_ty = self
+                .narrowed_this_props
+                .get(prop_name)
+                .copied()
+                .or_else(|| {
+                    self.ctor_this_fields
+                        .as_ref()
+                        .and_then(|f| f.get(prop_name).copied())
+                })
+                .unwrap_or_else(|| self.constrain_property_read(this_ty, prop_name.clone(), span));
+            let (_, filtered) = self.solver.arena.fresh_var(self.level, span);
+            self.solver
+                .add_deferred_guard_filter(raw_ty, guard.clone(), filtered, span);
+            self.narrowed_this_props.insert(prop_name.clone(), filtered);
+        }
     }
 
     pub(super) fn record_symbol(&mut self, sym_id: SymbolId, entry: BindingEntry) {
