@@ -1995,3 +1995,72 @@ const pm2 = pickMode("normal");
 "#,
     );
 }
+
+#[test]
+fn infers_conditional_short_circuit_and_optional_chaining() {
+    assert_inline(
+        r#"
+// 1. Polymorphic nullish coalescing (`??`)
+const getCount = (o) => o.count ?? "none";
+const gc1 = getCount({ count: 0 });
+//    ^? number
+const gc2 = getCount({});
+//    ^? string
+const gc3 = getCount({ count: true ? 5 : null });
+//    ^? number | string
+
+// 2. Polymorphic logical `&&` and `||`
+const runAnd = (o) => o.doSomething && o.doSomething();
+const ra1 = runAnd({ doSomething: () => 10 });
+//    ^? number
+const ra2 = runAnd({});
+//    ^? undefined
+const ra3 = runAnd({ doSomething: true ? () => 10 : null });
+//    ^? number | null
+
+const pickOr = (o) => o.fn || (() => "fallback");
+const po1 = pickOr({ fn: () => 10 });
+//    ^? () => number
+const po2 = pickOr({});
+//    ^? () => string
+
+// 3. Optional chaining (`?.`, `?.()`, `?.[k]`, and deep chains `o?.inner?.doSomething?.()`)
+const runOpt = (o) => o.doSomething?.();
+const ro1 = runOpt({ doSomething: () => 10 });
+//    ^? number
+const ro2 = runOpt({});
+//    ^? undefined
+const ro3 = runOpt({ doSomething: true ? () => 10 : null });
+//    ^? number | undefined
+
+const deepOpt = (o) => o?.inner?.doSomething?.();
+const do1 = deepOpt({ inner: { doSomething: () => "ok" } });
+//    ^? string
+const do2 = deepOpt({ inner: {} });
+//    ^? undefined
+const do3 = deepOpt({ inner: null });
+//    ^? undefined
+const do4 = deepOpt(null);
+//    ^? undefined
+const do5 = deepOpt(true ? { inner: { doSomething: () => 99 } } : null);
+//    ^? number | undefined
+
+// 4. Short-circuiting across non-optional tail link (`o?.a.b` does NOT crash when `o` is null!)
+const chainTail = (o) => o?.a.b;
+const ct1 = chainTail({ a: { b: 42 } });
+//    ^? number
+const ct2 = chainTail(null);
+//    ^? undefined
+
+// 5. Combined optional chaining + nullish coalescing
+const optCoalesce = (o) => o?.doSomething?.() ?? "default";
+const oc1 = optCoalesce({ doSomething: () => 7 });
+//    ^? number
+const oc2 = optCoalesce({});
+//    ^? string
+const oc3 = optCoalesce(null);
+//    ^? string
+// @no-error
+"#,
+    );
+}

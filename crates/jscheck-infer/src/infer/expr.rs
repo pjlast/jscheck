@@ -2,13 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use jscheck_types::{GraftMap, Polarity, Span, TypeData, TypeId, TypeScheme};
+use jscheck_types::{GraftMap, GuardKind, Polarity, Span, TypeData, TypeId, TypeScheme};
 use oxc_ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression,
     AssignmentExpression, AssignmentOperator, AssignmentTarget, BinaryExpression, BinaryOperator,
-    CallExpression, ConditionalExpression, Expression, FormalParameters, FunctionBody,
-    LogicalExpression, LogicalOperator, NewExpression, ObjectExpression, ObjectPropertyKind,
-    UnaryExpression, UnaryOperator,
+    CallExpression, ChainElement, ChainExpression, ConditionalExpression, Expression,
+    FormalParameters, FunctionBody, LogicalExpression, LogicalOperator, NewExpression,
+    ObjectExpression, ObjectPropertyKind, UnaryExpression, UnaryOperator,
 };
 
 use crate::jsdoc::JsdocBlock;
@@ -124,6 +124,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             }
             Expression::ClassExpression(class) => self.infer_class(class.as_ref()),
             Expression::CallExpression(call) => self.infer_call_expression(call, span),
+            Expression::ChainExpression(chain) => self.infer_chain_expression(chain, span),
             Expression::NewExpression(new_expr) => self.infer_new_expression(new_expr, span),
             Expression::AwaitExpression(await_expr) => {
                 let inner = self.infer_expression(&await_expr.argument);
@@ -447,9 +448,19 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             ),
         };
 
-        let mut arg_tys = Vec::with_capacity(call.arguments.len());
+        self.constrain_call_with_args(callee_ty, call_this_ty, &call.arguments, span)
+    }
+
+    fn constrain_call_with_args(
+        &mut self,
+        callee_ty: TypeId,
+        call_this_ty: Option<TypeId>,
+        arguments: &'a [Argument<'a>],
+        span: Span,
+    ) -> TypeId {
+        let mut arg_tys = Vec::with_capacity(arguments.len());
         let mut spread_elem: Option<TypeId> = None;
-        for arg in &call.arguments {
+        for arg in arguments {
             match arg {
                 Argument::SpreadElement(spread) => {
                     let spread_span = self.shift_raw_span(spread.span);
@@ -507,6 +518,190 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         }
 
         ret_ty
+    }
+
+    /// Infer optional chaining (`a?.b`, `a?.b.c`, `a?.[k]`, `a.fn?.()`, `a?.b?.()`) with exact
+    /// ECMAScript short-circuiting via `GuardFilter` + `ConditionalFlow`:
+    /// non-nullish receivers preserve exact types (no spurious `| undefined`), while nullish
+    /// receivers short-circuit cleanly to `undefined` with zero false errors.
+    fn infer_chain_expression(&mut self, chain: &'a ChainExpression<'a>, span: Span) -> TypeId {
+        let mut guards: Vec<TypeId> = Vec::new();
+        let val_ty = self.infer_chain_element(&chain.expression, &mut guards);
+        let undef = self.solver.arena.undefined();
+        let mut result = val_ty;
+        for g in guards.into_iter().rev() {
+            let (_, out) = self.solver.arena.fresh_var(self.level, span);
+            self.solver.add_deferred_conditional_flow(
+                g,
+                GuardKind::NonNullish,
+                result,
+                undef,
+                out,
+                span,
+            );
+            result = out;
+        }
+        result
+    }
+
+    fn infer_chain_element(
+        &mut self,
+        elem: &'a ChainElement<'a>,
+        guards: &mut Vec<TypeId>,
+    ) -> TypeId {
+        match elem {
+            ChainElement::StaticMemberExpression(member) => {
+                self.infer_chain_static_member(member, guards)
+            }
+            ChainElement::ComputedMemberExpression(member) => {
+                self.infer_chain_computed_member(member, guards)
+            }
+            ChainElement::CallExpression(call) => self.infer_chain_call(call, guards),
+            ChainElement::TSNonNullExpression(nn) => self.infer_chain_expr(&nn.expression, guards),
+            ChainElement::PrivateFieldExpression(_) => self.solver.arena.unknown(),
+        }
+    }
+
+    fn infer_chain_expr(&mut self, expr: &'a Expression<'a>, guards: &mut Vec<TypeId>) -> TypeId {
+        match expr {
+            Expression::StaticMemberExpression(member) => {
+                self.infer_chain_static_member(member, guards)
+            }
+            Expression::ComputedMemberExpression(member) => {
+                self.infer_chain_computed_member(member, guards)
+            }
+            Expression::CallExpression(call) => self.infer_chain_call(call, guards),
+            Expression::ParenthesizedExpression(p) => self.infer_expression(&p.expression),
+            _ => self.infer_expression(expr),
+        }
+    }
+
+    fn infer_chain_static_member(
+        &mut self,
+        member: &'a oxc_ast::ast::StaticMemberExpression<'a>,
+        guards: &mut Vec<TypeId>,
+    ) -> TypeId {
+        let mspan = self.shift_raw_span(member.span);
+        let mut obj_ty = self.infer_chain_expr(&member.object, guards);
+        if member.optional {
+            guards.push(obj_ty);
+            let (_, non_null) = self.solver.arena.fresh_var(self.level, mspan);
+            self.solver
+                .add_deferred_guard_filter(obj_ty, GuardKind::NonNullish, non_null, mspan);
+            obj_ty = non_null;
+        }
+        let prop_name = member.property.name.as_str().to_string();
+        let prop_span = self.shift_raw_span(member.property.span);
+        let prop_ty = self.constrain_property_read(obj_ty, prop_name, mspan);
+        self.hover_types
+            .push((prop_span, prop_ty, Polarity::Positive));
+        self.hover_types.push((mspan, prop_ty, Polarity::Positive));
+        prop_ty
+    }
+
+    fn infer_chain_computed_member(
+        &mut self,
+        member: &'a oxc_ast::ast::ComputedMemberExpression<'a>,
+        guards: &mut Vec<TypeId>,
+    ) -> TypeId {
+        let mspan = self.shift_raw_span(member.span);
+        let mut obj_ty = self.infer_chain_expr(&member.object, guards);
+        let key_ty = self.infer_expression(&member.expression);
+        if member.optional {
+            guards.push(obj_ty);
+            let (_, non_null) = self.solver.arena.fresh_var(self.level, mspan);
+            self.solver
+                .add_deferred_guard_filter(obj_ty, GuardKind::NonNullish, non_null, mspan);
+            obj_ty = non_null;
+        }
+        let prop_ty = if let Some(prop_name) = static_string_key(&member.expression) {
+            self.constrain_property_read(obj_ty, prop_name, mspan)
+        } else {
+            let (_, out) = self.solver.arena.fresh_var(self.level, mspan);
+            self.solver
+                .add_deferred_get_prop(obj_ty, key_ty, out, mspan);
+            out
+        };
+        self.hover_types.push((mspan, prop_ty, Polarity::Positive));
+        prop_ty
+    }
+
+    fn infer_chain_call(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        guards: &mut Vec<TypeId>,
+    ) -> TypeId {
+        let cspan = self.shift_raw_span(call.span);
+        let (raw_callee_ty, call_this_ty) = match &call.callee {
+            Expression::StaticMemberExpression(member) => {
+                let mspan = self.shift_raw_span(member.span);
+                let mut obj_ty = self.infer_chain_expr(&member.object, guards);
+                if member.optional {
+                    guards.push(obj_ty);
+                    let (_, non_null) = self.solver.arena.fresh_var(self.level, mspan);
+                    self.solver.add_deferred_guard_filter(
+                        obj_ty,
+                        GuardKind::NonNullish,
+                        non_null,
+                        mspan,
+                    );
+                    obj_ty = non_null;
+                }
+                let prop_name = member.property.name.as_str().to_string();
+                let prop_span = self.shift_raw_span(member.property.span);
+                let prop_ty = self.constrain_property_read(obj_ty, prop_name, mspan);
+                self.hover_types
+                    .push((prop_span, prop_ty, Polarity::Positive));
+                self.hover_types.push((mspan, prop_ty, Polarity::Positive));
+                (prop_ty, Some(obj_ty))
+            }
+            Expression::ComputedMemberExpression(member) => {
+                let mspan = self.shift_raw_span(member.span);
+                let mut obj_ty = self.infer_chain_expr(&member.object, guards);
+                let key_ty = self.infer_expression(&member.expression);
+                if member.optional {
+                    guards.push(obj_ty);
+                    let (_, non_null) = self.solver.arena.fresh_var(self.level, mspan);
+                    self.solver.add_deferred_guard_filter(
+                        obj_ty,
+                        GuardKind::NonNullish,
+                        non_null,
+                        mspan,
+                    );
+                    obj_ty = non_null;
+                }
+                let prop_ty = if let Some(prop_name) = static_string_key(&member.expression) {
+                    self.constrain_property_read(obj_ty, prop_name, mspan)
+                } else {
+                    let (_, out) = self.solver.arena.fresh_var(self.level, mspan);
+                    self.solver
+                        .add_deferred_get_prop(obj_ty, key_ty, out, mspan);
+                    out
+                };
+                self.hover_types.push((mspan, prop_ty, Polarity::Positive));
+                (prop_ty, Some(obj_ty))
+            }
+            _ => (
+                self.infer_chain_expr(&call.callee, guards),
+                Some(self.solver.arena.undefined()),
+            ),
+        };
+
+        let callee_ty = if call.optional {
+            guards.push(raw_callee_ty);
+            let (_, non_null) = self.solver.arena.fresh_var(self.level, cspan);
+            self.solver.add_deferred_guard_filter(
+                raw_callee_ty,
+                GuardKind::NonNullish,
+                non_null,
+                cspan,
+            );
+            non_null
+        } else {
+            raw_callee_ty
+        };
+
+        self.constrain_call_with_args(callee_ty, call_this_ty, &call.arguments, cspan)
     }
 
     fn try_infer_explicit_this_call(
@@ -1075,17 +1270,27 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         logical: &'a LogicalExpression<'a>,
         span: Span,
     ) -> TypeId {
+        let branch_guard = self.extract_resolved_branch_guard(&logical.left);
         let lhs = self.infer_expression(&logical.left);
         // Short-circuit narrowing: the RHS of `a && b` only runs when `a` is truthy,
         // and the RHS of `a || b` only runs when `a` is falsy.
         let rhs = match logical.operator {
             LogicalOperator::And => {
                 let facts = extract_facts(&logical.left, self.scoping, true);
-                if facts.is_empty() {
+                if facts.is_empty() && branch_guard.is_none() {
                     self.infer_expression(&logical.right)
                 } else {
                     let base_symbols = self.symbols.clone();
                     self.apply_narrow_facts(&facts, span);
+                    if let Some((guard_sym, scrutinee_ty, ref guard)) = branch_guard {
+                        self.apply_fallback_guard_filter(
+                            &base_symbols,
+                            guard_sym,
+                            scrutinee_ty,
+                            guard.clone(),
+                            span,
+                        );
+                    }
                     let r = self.infer_expression(&logical.right);
                     self.symbols = base_symbols;
                     r
@@ -1093,11 +1298,20 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             }
             LogicalOperator::Or => {
                 let facts = extract_facts(&logical.left, self.scoping, false);
-                if facts.is_empty() {
+                if facts.is_empty() && branch_guard.is_none() {
                     self.infer_expression(&logical.right)
                 } else {
                     let base_symbols = self.symbols.clone();
                     self.apply_narrow_facts(&facts, span);
+                    if let Some((guard_sym, scrutinee_ty, ref guard)) = branch_guard {
+                        self.apply_fallback_guard_filter(
+                            &base_symbols,
+                            guard_sym,
+                            scrutinee_ty,
+                            negate_guard(guard.clone()),
+                            span,
+                        );
+                    }
                     let r = self.infer_expression(&logical.right);
                     self.symbols = base_symbols;
                     r
@@ -1112,10 +1326,22 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     Undefinedness::Always => rhs,
                     Undefinedness::Never => lhs,
                     Undefinedness::Maybe => {
+                        let (_, non_nullish) = self.solver.arena.fresh_var(self.level, span);
+                        self.solver.add_deferred_guard_filter(
+                            lhs,
+                            GuardKind::NonNullish,
+                            non_nullish,
+                            span,
+                        );
                         let (_, out) = self.solver.arena.fresh_var(self.level, span);
-                        let non_nullish = self.strip_nullish(lhs);
-                        self.solver.constrain(non_nullish, out, span);
-                        self.solver.constrain(rhs, out, span);
+                        self.solver.add_deferred_conditional_flow(
+                            lhs,
+                            GuardKind::NonNullish,
+                            non_nullish,
+                            rhs,
+                            out,
+                            span,
+                        );
                         out
                     }
                 }
@@ -1125,10 +1351,22 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 match self.classify_nullishness(lhs, &mut visited) {
                     Undefinedness::Always => rhs,
                     _ => {
+                        let (_, lhs_truthy) = self.solver.arena.fresh_var(self.level, span);
+                        self.solver.add_deferred_guard_filter(
+                            lhs,
+                            GuardKind::Truthy,
+                            lhs_truthy,
+                            span,
+                        );
                         let (_, out) = self.solver.arena.fresh_var(self.level, span);
-                        let non_nullish = self.strip_nullish(lhs);
-                        self.solver.constrain(non_nullish, out, span);
-                        self.solver.constrain(rhs, out, span);
+                        self.solver.add_deferred_conditional_flow(
+                            lhs,
+                            GuardKind::Truthy,
+                            lhs_truthy,
+                            rhs,
+                            out,
+                            span,
+                        );
                         out
                     }
                 }
@@ -1138,9 +1376,22 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 match self.classify_nullishness(lhs, &mut visited) {
                     Undefinedness::Always => lhs,
                     _ => {
+                        let (_, lhs_falsy) = self.solver.arena.fresh_var(self.level, span);
+                        self.solver.add_deferred_guard_filter(
+                            lhs,
+                            GuardKind::Falsy,
+                            lhs_falsy,
+                            span,
+                        );
                         let (_, out) = self.solver.arena.fresh_var(self.level, span);
-                        self.solver.constrain(lhs, out, span);
-                        self.solver.constrain(rhs, out, span);
+                        self.solver.add_deferred_conditional_flow(
+                            lhs,
+                            GuardKind::Truthy,
+                            rhs,
+                            lhs_falsy,
+                            out,
+                            span,
+                        );
                         out
                     }
                 }
