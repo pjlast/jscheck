@@ -1660,7 +1660,7 @@ impl<'a, 'm, 's> DtsLowerer<'a, 'm, 's> {
                 TSLiteral::NumericLiteral(_) | TSLiteral::UnaryExpression(_) => {
                     self.solver.as_ref().arena.number()
                 }
-                TSLiteral::BooleanLiteral(_) => self.solver.as_ref().arena.boolean(),
+                TSLiteral::BooleanLiteral(b) => self.solver.as_mut().arena.literal_bool(b.value),
                 TSLiteral::BigIntLiteral(_) => self.solver.as_ref().arena.bigint(),
             },
 

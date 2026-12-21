@@ -35,7 +35,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 self.solver.arena.string()
             }
             Expression::NumericLiteral(_) => self.solver.arena.number(),
-            Expression::BooleanLiteral(_) => self.solver.arena.boolean(),
+            Expression::BooleanLiteral(b) => self.solver.arena.literal_bool(b.value),
             Expression::NullLiteral(_) => self.solver.arena.null(),
             Expression::BigIntLiteral(_) => self.solver.arena.bigint(),
             Expression::ThisExpression(_) => self

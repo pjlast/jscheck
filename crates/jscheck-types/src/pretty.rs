@@ -250,7 +250,7 @@ fn collect_members_rec(
                 });
             }
         }
-        TypeData::Prim(Prim::Boolean) => {
+        TypeData::Prim(Prim::Boolean) | TypeData::LiteralBool(_) => {
             out.entry("toString".to_string()).or_insert(TypeMember {
                 name: "toString".to_string(),
                 detail: "() => string".to_string(),
@@ -397,6 +397,7 @@ fn collect_polarities(
         }
         TypeData::Prim(_)
         | TypeData::LiteralStr(_)
+        | TypeData::LiteralBool(_)
         | TypeData::Unknown
         | TypeData::Dynamic
         | TypeData::Never
@@ -430,8 +431,9 @@ impl<'a> Coalescer<'a> {
         }
         match self.arena.get(ty) {
             TypeData::Prim(p) => DisplayType::Prim(*p),
-            // Widen string literal refinements to `string` in user-facing hover output.
+            // Widen string and boolean literal refinements in user-facing hover output.
             TypeData::LiteralStr(_) => DisplayType::Prim(Prim::String),
+            TypeData::LiteralBool(_) => DisplayType::Prim(Prim::Boolean),
             TypeData::Unknown => DisplayType::Unknown,
             TypeData::Dynamic => DisplayType::Dynamic,
             TypeData::Never => DisplayType::Never,

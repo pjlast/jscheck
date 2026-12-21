@@ -145,6 +145,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             TypeData::Prim(jscheck_types::Prim::Undefined) => Undefinedness::Always,
             TypeData::Prim(_)
             | TypeData::LiteralStr(_)
+            | TypeData::LiteralBool(_)
             | TypeData::Array(_)
             | TypeData::Object { .. }
             | TypeData::Func { .. } => Undefinedness::Never,
@@ -187,6 +188,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             }
             TypeData::Prim(_)
             | TypeData::LiteralStr(_)
+            | TypeData::LiteralBool(_)
             | TypeData::Array(_)
             | TypeData::Object { .. }
             | TypeData::Func { .. } => Undefinedness::Never,

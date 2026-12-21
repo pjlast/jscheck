@@ -125,6 +125,11 @@ pub enum GuardKind {
         value: String,
         positive: bool,
     },
+    /// Boolean literal equality (`x === true` or composed via `Prop` for `res.ok === true`).
+    EqualsBool {
+        value: bool,
+        positive: bool,
+    },
     /// Nominal class instance check (`x instanceof Foo`, including subclasses).
     InstanceOf(ClassId),
     /// Property presence check (`"prop" in x`).
@@ -334,6 +339,7 @@ impl Solver {
             TypeData::Never => self.arena.never(),
             TypeData::Error => self.arena.error(),
             TypeData::LiteralStr(s) => self.arena.literal_str(s.clone()),
+            TypeData::LiteralBool(b) => self.arena.literal_bool(*b),
             TypeData::Var(v) => {
                 if let Some(&existing_ty) = map.var_tys.get(v) {
                     map.types.insert(ty, existing_ty);
@@ -1334,6 +1340,13 @@ impl Solver {
                         GuardOutcome::AlwaysTrue
                     }
                 }
+                TypeData::LiteralBool(b) => {
+                    if *b {
+                        GuardOutcome::AlwaysTrue
+                    } else {
+                        GuardOutcome::AlwaysFalse
+                    }
+                }
                 _ => GuardOutcome::Either,
             },
             GuardKind::Falsy => self
@@ -1389,7 +1402,10 @@ impl Solver {
                         TypeData::Prim(Prim::String) | TypeData::LiteralStr(_),
                         "string"
                     ) | (TypeData::Prim(Prim::Number), "number")
-                        | (TypeData::Prim(Prim::Boolean), "boolean")
+                        | (
+                            TypeData::Prim(Prim::Boolean) | TypeData::LiteralBool(_),
+                            "boolean"
+                        )
                         | (TypeData::Prim(Prim::Undefined), "undefined")
                         | (TypeData::Prim(Prim::BigInt), "bigint")
                         | (TypeData::Prim(Prim::Symbol), "symbol")
@@ -1462,6 +1478,23 @@ impl Solver {
                         }
                     }
                     TypeData::Prim(Prim::String)
+                    | TypeData::Dynamic
+                    | TypeData::Unknown
+                    | TypeData::Error => GuardOutcome::Either,
+                    _ => GuardOutcome::AlwaysFalse,
+                };
+                if *positive { raw } else { raw.negate() }
+            }
+            GuardKind::EqualsBool { value, positive } => {
+                let raw = match data {
+                    TypeData::LiteralBool(b) => {
+                        if b == value {
+                            GuardOutcome::AlwaysTrue
+                        } else {
+                            GuardOutcome::AlwaysFalse
+                        }
+                    }
+                    TypeData::Prim(Prim::Boolean)
                     | TypeData::Dynamic
                     | TypeData::Unknown
                     | TypeData::Error => GuardOutcome::Either,
@@ -1576,6 +1609,14 @@ impl Solver {
                     self.eval_guard_on_leaf(undef, value_guard, visited)
                 }
             }
+            TypeData::LiteralBool(_) => {
+                if self.has_builtin_prim_member(Prim::Boolean, prop) {
+                    eval_guard_on_proto_func(value_guard)
+                } else {
+                    let undef = self.arena.undefined();
+                    self.eval_guard_on_leaf(undef, value_guard, visited)
+                }
+            }
             TypeData::Dynamic | TypeData::Unknown | TypeData::Error => GuardOutcome::Either,
             _ => {
                 let undef = self.arena.undefined();
@@ -1626,8 +1667,10 @@ impl Solver {
                 Some(self.arena.bigint())
             }
             (
-                TypeData::Prim(Prim::Number | Prim::Boolean | Prim::Null | Prim::Undefined),
-                TypeData::Prim(Prim::Number | Prim::Boolean | Prim::Null | Prim::Undefined),
+                TypeData::Prim(Prim::Number | Prim::Boolean | Prim::Null | Prim::Undefined)
+                | TypeData::LiteralBool(_),
+                TypeData::Prim(Prim::Number | Prim::Boolean | Prim::Null | Prim::Undefined)
+                | TypeData::LiteralBool(_),
             ) => Some(self.arena.number()),
             // Objects/arrays/functions coerce via ToPrimitive (typically string concatenation).
             (TypeData::Array(_) | TypeData::Object { .. } | TypeData::Func { .. }, _)
@@ -1695,10 +1738,12 @@ impl Solver {
             // Unconstrained `Unknown` flowing into a consumer is treated as open (no error).
             (TypeData::Unknown, _) => {}
 
-            // Identical primitives and string literal refinements.
+            // Identical primitives and string/boolean literal refinements.
             (TypeData::Prim(p1), TypeData::Prim(p2)) if p1 == p2 => {}
             (TypeData::LiteralStr(a), TypeData::LiteralStr(b)) if a == b => {}
             (TypeData::LiteralStr(_), TypeData::Prim(crate::Prim::String)) => {}
+            (TypeData::LiteralBool(a), TypeData::LiteralBool(b)) if a == b => {}
+            (TypeData::LiteralBool(_), TypeData::Prim(crate::Prim::Boolean)) => {}
 
             // Unions on the left: under Success Typing, if at least one non-`Never` branch can
             // satisfy a demanding consumer (`Func` / `Object`), propagate only compatible branches
@@ -1998,6 +2043,17 @@ impl Solver {
             (TypeData::LiteralStr(_), TypeData::Object { fields, .. }) => {
                 for (name, rhs_ty) in fields {
                     if let Some(member_ty) = self.builtin_prim_member(crate::Prim::String, &name) {
+                        self.constrain(member_ty, rhs_ty, span);
+                    } else {
+                        let undef = self.arena.undefined();
+                        self.constrain_with_origin(undef, rhs_ty, span, origin_span);
+                    }
+                }
+            }
+
+            (TypeData::LiteralBool(_), TypeData::Object { fields, .. }) => {
+                for (name, rhs_ty) in fields {
+                    if let Some(member_ty) = self.builtin_prim_member(crate::Prim::Boolean, &name) {
                         self.constrain(member_ty, rhs_ty, span);
                     } else {
                         let undef = self.arena.undefined();
@@ -2437,6 +2493,7 @@ impl Solver {
             }
             TypeData::Prim(_)
             | TypeData::LiteralStr(_)
+            | TypeData::LiteralBool(_)
             | TypeData::Unknown
             | TypeData::Dynamic
             | TypeData::Never
@@ -2619,6 +2676,7 @@ impl Solver {
             }
             TypeData::Prim(_)
             | TypeData::LiteralStr(_)
+            | TypeData::LiteralBool(_)
             | TypeData::Unknown
             | TypeData::Dynamic
             | TypeData::Never
@@ -2843,6 +2901,9 @@ impl Solver {
             (TypeData::LiteralStr(_), TypeData::Object { fields, .. }) => fields
                 .keys()
                 .all(|k| self.has_builtin_prim_member(crate::Prim::String, k)),
+            (TypeData::LiteralBool(_), TypeData::Object { fields, .. }) => fields
+                .keys()
+                .all(|k| self.has_builtin_prim_member(crate::Prim::Boolean, k)),
             _ => self.is_structurally_compatible(lhs, rhs),
         }
     }
@@ -2912,6 +2973,8 @@ impl Solver {
             (TypeData::Prim(a), TypeData::Prim(b)) => a == b,
             (TypeData::LiteralStr(a), TypeData::LiteralStr(b)) => a == b,
             (TypeData::LiteralStr(_), TypeData::Prim(crate::Prim::String)) => true,
+            (TypeData::LiteralBool(a), TypeData::LiteralBool(b)) => a == b,
+            (TypeData::LiteralBool(_), TypeData::Prim(crate::Prim::Boolean)) => true,
             (TypeData::Array(_), TypeData::Array(_)) => true,
             (TypeData::Promise(_), TypeData::Promise(_)) => true,
             (TypeData::Object { .. }, TypeData::Object { .. }) => true,
@@ -2936,7 +2999,7 @@ fn eval_guard_on_proto_func(guard: &GuardKind) -> GuardOutcome {
                 GuardOutcome::AlwaysFalse
             }
         }
-        GuardKind::EqualsStr { positive, .. } => {
+        GuardKind::EqualsStr { positive, .. } | GuardKind::EqualsBool { positive, .. } => {
             if *positive {
                 GuardOutcome::AlwaysFalse
             } else {

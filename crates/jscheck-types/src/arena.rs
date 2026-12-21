@@ -53,6 +53,10 @@ pub enum TypeData {
     /// A string literal refinement (`"num"`, `"str"`), subtype of `Prim(Prim::String)`,
     /// used internally for discriminated union narrowing and dynamic property dispatch.
     LiteralStr(String),
+    /// A boolean literal refinement (`true`, `false`), subtype of `Prim(Prim::Boolean)`,
+    /// used internally for discriminated Result-object narrowing (`{ ok: true, value }` vs
+    /// `{ ok: false, error }`) while displaying cleanly as `boolean`.
+    LiteralBool(bool),
     /// A polymorphic / constraint-bearing type variable.
     Var(VarId),
     /// A JavaScript array type (`T[]`).
@@ -257,6 +261,10 @@ impl TypeArena {
         self.alloc(TypeData::LiteralStr(value.into()))
     }
 
+    pub fn literal_bool(&mut self, value: bool) -> TypeId {
+        self.alloc(TypeData::LiteralBool(value))
+    }
+
     pub fn array(&mut self, elem: TypeId) -> TypeId {
         self.alloc(TypeData::Array(elem))
     }
@@ -441,6 +449,7 @@ impl TypeArena {
                 .unwrap_or(0),
             TypeData::Prim(_)
             | TypeData::LiteralStr(_)
+            | TypeData::LiteralBool(_)
             | TypeData::Unknown
             | TypeData::Dynamic
             | TypeData::Never

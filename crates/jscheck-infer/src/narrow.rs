@@ -202,6 +202,21 @@ pub(crate) fn extract_branch_guard(
                         ),
                     ));
                 }
+                if let Some((sym, path, value)) =
+                    extract_path_eq_bool_pair(&bin.left, &bin.right, scoping)
+                        .or_else(|| extract_path_eq_bool_pair(&bin.right, &bin.left, scoping))
+                {
+                    return Some((
+                        sym,
+                        GuardKind::prop_path(
+                            &path,
+                            GuardKind::EqualsBool {
+                                value,
+                                positive: is_eq,
+                            },
+                        ),
+                    ));
+                }
                 None
             }
             BinaryOperator::In => {
@@ -330,6 +345,18 @@ fn extract_path_eq_str_pair(
     Some((sym, path, value))
 }
 
+fn extract_path_eq_bool_pair(
+    path_side: &Expression<'_>,
+    lit_side: &Expression<'_>,
+    scoping: &Scoping,
+) -> Option<(SymbolId, Vec<String>, bool)> {
+    let (sym, path) = extract_expr_path(path_side, scoping)?;
+    let Expression::BooleanLiteral(b) = unwrap_parens(lit_side) else {
+        return None;
+    };
+    Some((sym, path, b.value))
+}
+
 pub(crate) fn unwrap_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
     while let Expression::ParenthesizedExpression(p) = expr {
         expr = &p.expression;
@@ -347,6 +374,10 @@ pub(crate) fn negate_guard(guard: GuardKind) -> GuardKind {
             positive: !positive,
         },
         GuardKind::EqualsStr { value, positive } => GuardKind::EqualsStr {
+            value,
+            positive: !positive,
+        },
+        GuardKind::EqualsBool { value, positive } => GuardKind::EqualsBool {
             value,
             positive: !positive,
         },
@@ -1075,7 +1106,10 @@ fn leaf_matches_fact(
                     TypeData::Prim(Prim::String) | TypeData::LiteralStr(_),
                     "string"
                 ) | (TypeData::Prim(Prim::Number), "number")
-                    | (TypeData::Prim(Prim::Boolean), "boolean")
+                    | (
+                        TypeData::Prim(Prim::Boolean) | TypeData::LiteralBool(_),
+                        "boolean"
+                    )
                     | (TypeData::Prim(Prim::Undefined), "undefined")
                     | (TypeData::Prim(Prim::BigInt), "bigint")
                     | (TypeData::Prim(Prim::Symbol), "symbol")
@@ -1102,15 +1136,20 @@ fn leaf_matches_fact(
         }
         NarrowFact::Truthy { positive, .. } => {
             if *positive {
-                // Truthy branch eliminates guaranteed-falsy null/undefined.
-                !matches!(data, TypeData::Prim(Prim::Null | Prim::Undefined))
-            } else {
-                // Falsy branch keeps null/undefined and primitives that have falsy values (0, "", false, 0n).
-                // Objects, arrays, and functions are always truthy in JS!
+                // Truthy branch eliminates guaranteed-falsy null/undefined/false/"".
                 !matches!(
                     data,
-                    TypeData::Object { .. } | TypeData::Array(_) | TypeData::Func { .. }
-                )
+                    TypeData::Prim(Prim::Null | Prim::Undefined) | TypeData::LiteralBool(false)
+                ) && !matches!(data, TypeData::LiteralStr(s) if s.is_empty())
+            } else {
+                // Falsy branch eliminates guaranteed-truthy objects/arrays/functions/true/non-empty strings.
+                !matches!(
+                    data,
+                    TypeData::Object { .. }
+                        | TypeData::Array(_)
+                        | TypeData::Func { .. }
+                        | TypeData::LiteralBool(true)
+                ) && !matches!(data, TypeData::LiteralStr(s) if !s.is_empty())
             }
         }
         NarrowFact::HasProp { prop, positive, .. }

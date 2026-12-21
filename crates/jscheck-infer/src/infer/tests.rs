@@ -310,6 +310,8 @@ const orVal = undefined || true;
 fn infers_branches_ternary_switch_ssa_phi_and_never_propagation() {
     assert_inline(
         r#"
+const runtimeFlag = 1 < 2;
+
 function pick(flag) {
   if (flag) {
     return 1;
@@ -317,16 +319,24 @@ function pick(flag) {
     return "one";
   }
 }
-const p = pick(true);
+// With `LiteralBool` + `ConditionalFlow`, literal `true`/`false` prove the active branch,
+// while an unknown runtime `boolean` (`1 < 2`) keeps both branches.
+const p = pick(runtimeFlag);
 //    ^? number | string
+const pTrue = pick(true);
+//    ^? number
+const pFalse = pick(false);
+//    ^? string
 
 function maybe(flag) {
   if (flag) {
     return 1;
   }
 }
-const m = maybe(true);
+const m = maybe(runtimeFlag);
 //    ^? number | undefined
+const mTrue = maybe(true);
+//    ^? number
 
 function fail() {
   throw "boom";
@@ -356,8 +366,10 @@ function phiMerge(flag) {
   }
   return out;
 }
-const merged = phiMerge(true);
+const merged = phiMerge(runtimeFlag);
 //    ^? number | string
+const mergedTrue = phiMerge(true);
+//    ^? number
 
 // Exhaustive switch with default produces no spurious `undefined`
 function switchTest(k) {
@@ -2153,6 +2165,59 @@ const d2 = describeType(true);
 //    ^? string
 const d3 = describeType(99);
 //    ^? null
+// @no-error
+"#,
+    );
+}
+
+#[test]
+fn infers_boolean_literal_discriminants_and_result_narrowing() {
+    assert_inline(
+        r#"
+// 1. User-facing display still renders boolean literals cleanly as `boolean`
+const flagTrue = true;
+//    ^? boolean
+
+// 2. Discriminated Result objects: `{ ok: true, value }` vs `{ ok: false, error }`
+function unwrap(res) {
+  if (res.ok) {
+    return res.value;
+  }
+  return res.error;
+}
+const okVal = unwrap({ ok: true, value: 42 });
+//    ^? number
+const errVal = unwrap({ ok: false, error: "boom" });
+//    ^? string
+
+// 3. Explicit `=== true` / `=== false` equality guards on boolean discriminants
+function unwrapExplicit(res) {
+  if (res.ok === true) {
+    return res.value;
+  }
+  return res.error;
+}
+const ue1 = unwrapExplicit({ ok: true, value: "yay" });
+//    ^? string
+const ue2 = unwrapExplicit({ ok: false, error: 500 });
+//    ^? number
+
+// 4. Concrete union narrowing on `{ ok: true, value } | { ok: false, error }`
+const result = true ? { ok: true, value: 100 } : { ok: false, error: "fail" };
+if (result.ok) {
+  const v = result.value;
+  //    ^? number
+} else {
+  const e = result.error;
+  //    ^? string
+}
+const both = unwrap(result);
+//    ^? number | string
+
+// 5. Runtime non-literal `boolean` keeps both branches soundly
+const dynOk = 1 < 2;
+const dynRes = unwrap({ ok: dynOk, value: 10, error: "bad" });
+//    ^? number | string
 // @no-error
 "#,
     );
