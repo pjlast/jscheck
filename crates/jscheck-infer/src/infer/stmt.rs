@@ -1520,6 +1520,24 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         class_val
     }
 
+    fn is_scope_inside_nested_function(
+        &self,
+        mut cur: oxc_semantic::ScopeId,
+        decl_scope: oxc_semantic::ScopeId,
+    ) -> bool {
+        while cur != decl_scope {
+            let flags = self.scoping.scope_flags(cur);
+            if flags.is_function() || flags.is_class_static_block() {
+                return true;
+            }
+            let Some(parent) = self.scoping.scope_parent_id(cur) else {
+                break;
+            };
+            cur = parent;
+        }
+        false
+    }
+
     fn resolve_super_class_id(&self, super_class: Option<&Expression<'_>>) -> Option<ClassId> {
         let Expression::Identifier(ident) = super_class? else {
             return None;
@@ -1591,7 +1609,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 for r in self.scoping.get_resolved_references(sym_id) {
                     if r.is_write() {
                         has_write = true;
-                        if r.scope_id() != decl_scope {
+                        if self.is_scope_inside_nested_function(r.scope_id(), decl_scope) {
                             has_nested_write = true;
                         }
                     }

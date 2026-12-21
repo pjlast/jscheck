@@ -2719,3 +2719,29 @@ const fmt = navigator.gpu.getPreferredCanvasFormat();
 </script>"#,
     );
 }
+
+#[test]
+fn preserves_non_null_narrowing_across_calls_when_only_block_assigned() {
+    assert_inline(
+        r#"
+function updateController(grip, frame, space) {
+  let gripPose = null;
+  if (grip !== null && space) {
+    gripPose = frame.getPose(space);
+    if (gripPose !== null) {
+      grip.applyMatrix(gripPose.transform);
+      if (gripPose.linearVelocity) {
+        grip.copyVel(gripPose.linearVelocity);
+      } else {
+        grip.hasLinear = false;
+      }
+      if (gripPose.angularVelocity) {
+        grip.copyAng(gripPose.angularVelocity);
+      }
+    }
+  }
+}
+// @no-error
+"#,
+    );
+}
