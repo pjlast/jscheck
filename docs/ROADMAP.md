@@ -136,3 +136,152 @@ Items discovered during full-repo benchmarking against Three.js (`src/` + `examp
 - [x] **Concrete-`lhs` fast path in `??`, `||`, `&&`:** Skip deferred `GuardFilter`/`ConditionalFlow` allocation when `lhs` is already a concrete non-variable type to keep full-repo cold checks fast.
 - [x] **Per-export fingerprints & lazy early-cutoff invalidation:** Reduce transitive re-checks on hub-module signature edits (e.g. adding an unused export to `Vector3.js`) without eagerly evicting unchanged intermediate summaries (or adopt `salsa` if monorepo scale warrants it).
 - [x] **Automated performance regression gates:** Encode deterministic work-count assertions (`analysis_runs`, `invalidated == 1`) into `cargo test` and add a `--check` latency-budget mode to `bench_workspace` for CI.
+
+---
+
+## Three.js Remaining False-Positive Diagnostics (verified 2026-12-22)
+
+Baseline: `cargo build --release` + `./target/release/jscheck check --format json /tmp/three.js`
+(this checkout ships only `src/`, 766 `.js` files) reports **exactly 8 errors, in 6 files**.
+All 8 were audited against the Three.js source on 2026-12-22 and are **false positives** —
+none is a guaranteed runtime crash, and all 8 were present identically before the
+default-parameter fix (`5fd8b8e`) and the array-push budget fix (`e58c15d`). Every one
+violates Success Typing (§1.4) as currently implemented: the analyzer proves a value is
+`undefined` where a guard, flag, or modeling gap makes that unprovable. Fixes must not use
+`Any` (§1.3) or weaken diagnostics; each fix needs an inline regression test proving the
+crisp type is kept (e.g. a provably-`undefined` read *does* still error) plus a re-run of
+the release three.js check expecting the count to drop by the targeted amount. Note the
+reported spans usually point at the **call/construction site** (e.g. a `super(...)` or
+`new ...()`), not the failing read — the read is inside the callee, and most diagnostics
+carry no blame labels yet.
+
+- [ ] **`hasTangents` predicate guard not applied to `this.settings` reads**
+  - Diagnostics: `src/animation/AnimationClip.js:193` ×2 — `cannot read property
+    `inTangents` / `outTangents` of `undefined``.
+  - Three.js evidence: `AnimationClip.CreateFromMorphTargetSequence` calls
+    `new NumberKeyframeTrack(…).scale(1.0 / fps)`. `KeyframeTrack.scale()` (`src/animation/
+    KeyframeTrack.js:341-342`) reads `this.settings.inTangents` / `.outTangents` only inside
+    `if (AnimationUtils.hasTangents(this.settings))`, and `hasTangents` (`src/animation/
+    AnimationUtils.js:34`) requires `settings !== undefined && settings.inTangents !==
+    undefined && settings.outTangents !== undefined`. `NumberKeyframeTrack`'s constructor
+    never sets `this.settings`, so the guard is false and the reads never execute. The same
+    guarded pattern recurs in `shift()` (lines 310-311), `toJSON()` (lines 98-105), and
+    `clone()` (lines 621-625) — fixing the mechanism should clear all of them.
+  - Likely root cause: auto-inferred predicate functions exist
+    (`crates/jscheck-infer/src/narrow.rs:324` `extract_function_predicate`,
+    `fn_predicates` in `infer/mod.rs:283`), and call-site mapping is at `narrow.rs:293-302`.
+    First verify whether `hasTangents` is recorded at all (its body is an `&&` of three
+    `!== undefined` prop-path checks on one param — `extract_branch_guard`'s `And` combining
+    at `narrow.rs:160-161` should handle that), then whether the call-site mapping drops
+    `this.`-rooted arguments: `extract_expr_path` at `narrow.rs:300` is keyed on a
+    `SymbolId`, and `this.settings` has no binding symbol. If so, extend the mapping to
+    `this`-rooted paths (cf. `extract_this_prop_guards`, `narrow.rs:458`) and/or prune via
+    `this` field state at `infer/mod.rs:351` (`apply_this_prop_guards`).
+  - Acceptance: `CreateFromMorphTargetSequence` reports zero diagnostics; a synthetic
+    `if (hasTangents(t)) { t.inTangents }` on an opaque `t` infers cleanly, while
+    `undeclared.settings.inTangents` on a provably-`undefined` base still errors.
+
+- [ ] **`"prop" in obj` guard not pruned for concrete closed objects**
+  - Diagnostic: `src/textures/VideoFrameTexture.js:32` — `cannot call value of type
+    `undefined`` at `super( {}, … )`.
+  - Three.js evidence: `VideoFrameTexture` passes a literal `{}` as the video; the parent
+    `VideoTexture` constructor (`src/textures/VideoTexture.js:77-79`) calls
+    `video.requestVideoFrameCallback(…)` only inside
+    `if ( 'requestVideoFrameCallback' in video )`. The `in` guard is precisely what makes
+    the call safe for a plain object.
+  - Likely root cause: `GuardKind::HasProp` exists and is extracted at `narrow.rs:261-264`
+    and evaluated at `crates/jscheck-types/src/solver.rs:1677`. The failure is in the
+    `super(...)` instantiation path (`infer/expr.rs:1149` `infer_super_call`): the parent
+    constructor is instantiated with a concrete closed `{}` and the `in`-guard branch is
+    not pruned before the call-site diagnostic check runs. Verify whether `ConditionalFlow` /
+    `GuardFilter` filtering is skipped for constructor bodies or for `super` calls, and
+    whether `HasProp` on a closed object evaluates to `AlwaysFalse` (it should — see the
+    `open` / field-lookup branch at `solver.rs:1677-1694`).
+  - Acceptance: `VideoFrameTexture.js` reports zero diagnostics; a synthetic
+    `if ('cb' in {}) { {}.cb() }` is still an error (guard is `AlwaysFalse` — dead code,
+    provable), while `if ('cb' in opaque) { opaque.cb() }` stays clean.
+
+- [ ] **Derived-variable guard pruning: `nPlanes` from `planes !== null`**
+  - Diagnostic: `src/renderers/webgl/WebGLClipping.js:43` — `cannot read property
+    `matrixWorldInverse` of `undefined`` at `projectPlanes( null )` in `beginShadows`.
+  - Three.js evidence: `projectPlanes` (`src/renderers/webgl/WebGLClipping.js:126-145`)
+    computes `nPlanes = planes !== null ? planes.length : 0` and reads
+    `camera.matrixWorldInverse` only inside `if ( nPlanes !== 0 )`. With `planes === null`,
+    `nPlanes` is provably `0` and the read is unreachable. The call passes `camera ===
+    undefined` explicitly, so this is a dataflow-through-a-local problem, not a
+    `camera` type problem.
+  - Likely root cause: branch pruning handles direct guards on scrutinees but not guards on
+    a *derived* local (`const nPlanes = planes !== null ? …`) whose value is fully determined
+    by a preceding guard. Investigate `ConditionalFlow` / `GuardKind` evaluation for
+    ternary-derived locals and whether `nPlanes` gets a concrete lower bound (`0`) that
+    `eval_guard_on_leaf` (`solver.rs:1544`) could use. A narrower alternative: teach the
+    diagnostic check to re-evaluate the enclosing `if` when the scrutinee is a local with a
+    single concrete lower bound.
+  - Acceptance: `WebGLClipping.js` reports zero diagnostics; `const n = x !== null ?
+    x.length : 0; if (n !== 0) { x.foo }` on opaque `x` stays clean, while
+    `if (n !== 0) { undefined.foo }` still errors.
+
+- [ ] **Boolean-flag narrowing: `isMatrix2/3/4` implies `elements`**
+  - Diagnostic: `src/nodes/core/NodeBuilder.js:1702` — `cannot read property `map` of
+    `undefined`` at `value.elements.map(…)` (blame label: "value of type `undefined`
+    originated here" on `value.elements`).
+  - Three.js evidence: `generateConstant` reaches the read only when
+    `typeLength >= 4 && value && ( value.isMatrix2 || value.isMatrix3 || value.isMatrix4 )`.
+    In Three.js, `isMatrix2/3/4` are brand flags set only on `Matrix2/3/4` instances, which
+    all have an `elements` array. The analyzer does not narrow an opaque parameter from
+    truthy boolean-flag property checks.
+  - Likely root cause: `GuardKind::Prop` with a `Truthy`/`Falsy` inner guard exists
+    (`solver.rs:140-146`, `narrow.rs:171-174`), but truthiness of `value.isMatrix2` does
+    not refine `value` to a shape carrying `elements`. This is a *brand/flag* heuristic, not
+    general narrowing: only adopt it if the flag name is a known instance brand in the
+    analyzed code (e.g. `isX` properties observed on concrete class instances) — do not
+    invent `elements` for arbitrary truthy flags. Safer alternative: when the scrutinee is
+    an unconstrained parameter variable and the read is guarded by *any* truthy check on
+    one of its properties, widen the base to `Dynamic`/`Unknown` rather than proving it
+    `undefined` (Success Typing: unprovable ≠ guaranteed crash).
+  - Acceptance: `NodeBuilder.js` reports zero diagnostics; `if (v.isMatrix4) { v.elements }`
+    on an opaque `v` is clean, while `v.elements` on a provably-plain `{}` still errors.
+
+- [ ] **`addMethodChaining` prototype extensions not modeled**
+  - Diagnostic: `src/nodes/utils/EventNode.js:137` — `cannot call value of type `undefined``
+    at `new EventNode( type, callback ).toStack()`.
+  - Three.js evidence: `toStack` is not a `Node` class method; it is registered in
+    `src/nodes/tsl/TSLCore.js:1403-1427` via `addMethodChaining( 'toStack', Stack )`, which
+    installs it on the `Node` prototype (used by `EventNode`, `DebugNode`, `Discard`,
+    `LoopNode`, `BarrierNode`, …). ES5 `Fn.prototype.method = …` attachments *are* modeled
+    (`infer/mod.rs:313`, `infer/expr.rs:1786`), but `addMethodChaining` calls are not.
+  - Likely root cause: no AST-level detection of `addMethodChaining( 'name', fn )` calls
+    analogous to the `Fn.prototype.method = …` / `Object.assign(Fn.prototype, …)` detection
+    in `infer/expr.rs:389` and `infer/expr.rs:1786`. The helper itself is defined in
+    `TSLCore.js` — check whether it writes `Node.prototype[name] = fn` (then the existing
+    computed-prototype-write handling at `ROADMAP` "Class `set prop(val)` accessors …
+    dynamic prototype extensions" may already cover the *write* but not the call form).
+  - Acceptance: `EventNode.js` reports zero diagnostics; `new EventNode(…).toStack()`
+    infers the `Stack` return type; a call to a genuinely absent method on a closed
+    instance still errors.
+
+- [ ] **Nested-function `this` is not the enclosing instance**
+  - Diagnostics: `src/renderers/WebGLRenderer.js:483` ×2 — `cannot read property `type` /
+    `enabled` of `undefined`` at `new WebGLShadowMap( _this, objects, capabilities )`.
+  - Three.js evidence: inside `WebGLShadowMap` (`src/renderers/webgl/WebGLShadowMap.js`),
+    `this.render = function ( … ) { if ( scope.enabled === false ) return; … if ( this.type
+    === … ) … }` reads `this.type` / `scope.enabled` where `scope = this` is the
+    constructor instance and `this.type` / `this.enabled` are set in the constructor
+    (lines 84-90). At runtime `render` is invoked as a method, so `this` *is* the instance.
+    The analyzer instead models a nested non-arrow function's hidden `this` parameter as
+    `undefined` (the detached-call model), so both reads prove `undefined`.
+  - Likely root cause: `this_stack` handling in `infer/expr.rs:264,299` pushes a fresh
+    `this` type for each function body; nested function expressions do not inherit the
+    enclosing constructor's `this`. The fix is subtle: a nested function *may* be detached
+    and called unbound (where `undefined` is correct — see the `models_this_binding_for_
+    methods_arrows_call_and_detached_functions` test), so blanket inheritance would reintroduce
+    false negatives. Options to evaluate: (a) only treat the nested function as bound when
+    it is assigned directly to a property of the enclosing `this` (`this.render = function …`)
+    and keep the detached model otherwise; (b) track `scope = this` aliases and propagate
+    `scope.enabled` reads through the alias instead of `this`. Note the `Cross-method &
+    post-init class/closure field tracking` entry above already re-checks `this._field`
+    reads across callbacks — check whether that machinery can be reused here before adding
+    a parallel path.
+  - Acceptance: `WebGLRenderer.js` reports zero diagnostics; a genuinely detached nested
+    function (`const f = obj.method; f()` where `method` reads `this.x`) still errors, and
+    the existing `this`-binding tests keep passing.
