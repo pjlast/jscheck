@@ -2382,7 +2382,7 @@ const nums = wrap(42);
         );
         assert_eq!(binding_type(&res, "lengths"), "number[]");
         assert_eq!(binding_type(&res, "strs"), "string[]");
-        assert_eq!(binding_type(&res, "nums"), "number[]");
+        assert_eq!(binding_type(&res, "nums"), "42[]");
         let runs_after_initial = ws.analysis_runs();
         assert_eq!(runs_after_initial, 2);
 
@@ -2481,7 +2481,7 @@ export function add(a, b) {
         let res = ws.analyze_file(&html_path).expect("analyze index.html");
         assert_eq!(binding_type(&res, "list"), "string[]");
         assert_eq!(binding_type(&res, "name"), "string");
-        assert_eq!(binding_type(&res, "n"), "number");
+        assert_eq!(binding_type(&res, "n"), "3");
         assert_eq!(binding_type(&res, "s"), "string");
 
         // Exactly one error (`bad()`), zero errors from remote CDN or valid scripts.
@@ -2489,7 +2489,7 @@ export function add(a, b) {
         assert!(
             res.diagnostics[0]
                 .message
-                .contains("cannot call value of type `number`")
+                .contains("cannot call value of type `123`")
         );
     }
 
@@ -2515,7 +2515,7 @@ const seenA = aVal;
 
         let res = ws.analyze_file(&a_path).expect("circular analyze");
         assert!(res.diagnostics.is_empty());
-        assert_eq!(binding_type(&res, "aVal"), "number");
+        assert_eq!(binding_type(&res, "aVal"), "1");
         assert_eq!(binding_type(&res, "seenB"), "string");
     }
 
@@ -2560,8 +2560,8 @@ const p = makePair(1, "x");
             res.diagnostics
         );
         assert_eq!(binding_type(&res, "a"), "string");
-        assert_eq!(binding_type(&res, "b"), "number");
-        assert_eq!(binding_type(&res, "p"), "(number | string)[]");
+        assert_eq!(binding_type(&res, "b"), "99");
+        assert_eq!(binding_type(&res, "p"), "(string | 1)[]");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2759,7 +2759,7 @@ if (el) {
             app_res.diagnostics
         );
         assert_eq!(binding_type(&app_res, "msg"), "string");
-        assert_eq!(binding_type(&app_res, "nums"), "number[]");
+        assert_eq!(binding_type(&app_res, "nums"), "42[]");
         assert_eq!(binding_type(&app_res, "strs"), "string[]");
         assert_eq!(binding_type(&app_res, "doubled"), "number");
 
@@ -3110,7 +3110,7 @@ total = mul(total,
             .iter()
             .find(|b| b.name == "n")
             .map(|b| b.inferred_type.as_str());
-        assert_eq!(y_ty, Some("number"));
+        assert_eq!(y_ty, Some("10"));
         assert_eq!(n_ty, Some("null"));
     }
 
@@ -3134,7 +3134,7 @@ total = mul(total,
         };
         assert_eq!(ty_of("a"), Some("string"));
         assert_eq!(ty_of("b"), Some("null"));
-        assert_eq!(ty_of("c"), Some("number"));
+        assert_eq!(ty_of("c"), Some("7"));
         assert_eq!(ty_of("d"), Some("null"));
     }
 

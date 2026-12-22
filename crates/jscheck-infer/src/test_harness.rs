@@ -403,7 +403,7 @@ const x = 42;
         .expect_err("expected hover mismatch");
         assert_eq!(err.len(), 1);
         assert!(err[0].contains("expected type: `string`"));
-        assert!(err[0].contains("actual type:   `number`"));
+        assert!(err[0].contains("actual type:   `42`"));
     }
 
     #[test]
@@ -449,7 +449,7 @@ const ok = 1;
     </script>
     <script>
       const count = 1;
-      //    ^? number
+      //    ^? 1
       // @no-error
     </script>
     <script type="module">

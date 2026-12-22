@@ -437,11 +437,11 @@ mod tests {
         assert_eq!(code, 1);
 
         let stderr = String::from_utf8(err).unwrap();
-        assert!(stderr.contains("error: cannot call value of type `number`"));
+        assert!(stderr.contains("error: cannot call value of type `8080`"));
         assert!(stderr.contains("--> port.js:5:1"));
         assert!(stderr.contains("port();"));
         assert!(stderr.contains("= note: port.js:2:"));
-        assert!(stderr.contains("value of type `number` originated here"));
+        assert!(stderr.contains("value of type `8080` originated here"));
     }
 
     #[test]
@@ -474,7 +474,7 @@ mod tests {
         assert!(json.contains("\"file\":\"page.html\""));
         assert!(json.contains("\"severity\":\"error\""));
         assert!(json.contains("\"line\":4"));
-        assert!(json.contains("cannot call value of type `number`"));
+        assert!(json.contains("cannot call value of type `1`"));
     }
 
     #[test]
@@ -520,7 +520,7 @@ mod tests {
         assert_eq!(run_cli(&check_args, &mut check_out, &mut check_err), 1);
         let err_text = String::from_utf8(check_err).unwrap();
         assert!(
-            err_text.contains("cannot call value of type `number`"),
+            err_text.contains("cannot call value of type `8080`"),
             "{err_text}"
         );
         assert!(

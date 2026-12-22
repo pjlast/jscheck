@@ -1341,12 +1341,13 @@ fn leaf_matches_fact(
                 (
                     TypeData::Prim(Prim::String) | TypeData::LiteralStr(_),
                     "string"
-                ) | (TypeData::Prim(Prim::Number), "number")
-                    | (
-                        TypeData::Prim(Prim::Boolean) | TypeData::LiteralBool(_),
-                        "boolean"
-                    )
-                    | (TypeData::Prim(Prim::Undefined), "undefined")
+                ) | (
+                    TypeData::Prim(Prim::Number) | TypeData::LiteralNum(_),
+                    "number"
+                ) | (
+                    TypeData::Prim(Prim::Boolean) | TypeData::LiteralBool(_),
+                    "boolean"
+                ) | (TypeData::Prim(Prim::Undefined), "undefined")
                     | (TypeData::Prim(Prim::BigInt), "bigint")
                     | (TypeData::Prim(Prim::Symbol), "symbol")
                     | (TypeData::Func { .. }, "function")
@@ -1372,13 +1373,14 @@ fn leaf_matches_fact(
         }
         NarrowFact::Truthy { positive, .. } => {
             if *positive {
-                // Truthy branch eliminates guaranteed-falsy null/undefined/false/"".
+                // Truthy branch eliminates guaranteed-falsy null/undefined/false/""/0.
                 !matches!(
                     data,
                     TypeData::Prim(Prim::Null | Prim::Undefined) | TypeData::LiteralBool(false)
                 ) && !matches!(data, TypeData::LiteralStr(s) if s.is_empty())
+                    && !matches!(data, TypeData::LiteralNum(bits) if f64::from_bits(*bits) == 0.0)
             } else {
-                // Falsy branch eliminates guaranteed-truthy objects/arrays/functions/true/non-empty strings.
+                // Falsy branch eliminates guaranteed-truthy objects/arrays/functions/true/non-empty strings/non-zero numbers.
                 !matches!(
                     data,
                     TypeData::Object { .. }
@@ -1386,6 +1388,7 @@ fn leaf_matches_fact(
                         | TypeData::Func { .. }
                         | TypeData::LiteralBool(true)
                 ) && !matches!(data, TypeData::LiteralStr(s) if !s.is_empty())
+                    && !matches!(data, TypeData::LiteralNum(bits) if f64::from_bits(*bits) != 0.0)
             }
         }
         NarrowFact::HasProp { prop, positive, .. }

@@ -57,6 +57,11 @@ pub enum TypeData {
     /// used internally for discriminated Result-object narrowing (`{ ok: true, value }` vs
     /// `{ ok: false, error }`) while displaying cleanly as `boolean`.
     LiteralBool(bool),
+    /// A numeric literal refinement (`4`, `2.5`), subtype of `Prim(Prim::Number)`,
+    /// storing the value as `f64::to_bits()` so the enum keeps `Eq`/`Hash`.
+    /// Non-finite values are never stored here (see [`TypeArena::literal_num`]).
+    /// Literal/refinement types: see `docs/REFERENCES.md` and `docs/LITERAL_TYPES.md`.
+    LiteralNum(u64),
     /// A polymorphic / constraint-bearing type variable.
     Var(VarId),
     /// A JavaScript array type (`T[]`).
@@ -93,6 +98,16 @@ pub enum TypeData {
     Never,
     /// Recovered syntax/parser error (suppresses cascading diagnostics).
     Error,
+}
+
+impl TypeData {
+    /// Decode a [`TypeData::LiteralNum`] payload back to its `f64` value.
+    pub fn literal_num_value(&self) -> Option<f64> {
+        match self {
+            TypeData::LiteralNum(bits) => Some(f64::from_bits(*bits)),
+            _ => None,
+        }
+    }
 }
 
 /// Mutable constraint state for a single type variable in the arena.
@@ -263,6 +278,17 @@ impl TypeArena {
 
     pub fn literal_bool(&mut self, value: bool) -> TypeId {
         self.alloc(TypeData::LiteralBool(value))
+    }
+
+    /// Create a numeric literal refinement for a finite `f64`. Callers must
+    /// filter non-finite values (`NaN`, `±Infinity`) to [`TypeArena::number`]
+    /// first: `NaN !== NaN` breaks value equality, and infinities are
+    /// better modeled as plain `number`. `-0.0` normalizes to `0.0` since
+    /// JS `-0 === 0`.
+    pub fn literal_num(&mut self, value: f64) -> TypeId {
+        debug_assert!(value.is_finite());
+        let normalized = if value == 0.0 { 0.0 } else { value };
+        self.alloc(TypeData::LiteralNum(normalized.to_bits()))
     }
 
     pub fn array(&mut self, elem: TypeId) -> TypeId {
@@ -450,6 +476,7 @@ impl TypeArena {
             TypeData::Prim(_)
             | TypeData::LiteralStr(_)
             | TypeData::LiteralBool(_)
+            | TypeData::LiteralNum(_)
             | TypeData::Unknown
             | TypeData::Dynamic
             | TypeData::Never

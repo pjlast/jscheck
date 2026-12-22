@@ -2883,12 +2883,12 @@ const tau = MathExt.TAU;
             res.diagnostics
         );
         assert_eq!(binding_type(&res, "a"), "string[]");
-        assert_eq!(binding_type(&res, "b"), "number[]");
+        assert_eq!(binding_type(&res, "b"), "42[]");
         assert_eq!(binding_type(&res, "userId"), "number");
         assert_eq!(binding_type(&res, "userName"), "string");
         assert_eq!(binding_type(&res, "p"), "number | string");
         assert_eq!(binding_type(&res, "v1"), "string");
-        assert_eq!(binding_type(&res, "v2"), "number");
+        assert_eq!(binding_type(&res, "v2"), "99");
         assert_eq!(binding_type(&res, "ver"), "string");
         assert_eq!(binding_type(&res, "c"), "number");
         assert_eq!(binding_type(&res, "tau"), "number");

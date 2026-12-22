@@ -168,6 +168,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             TypeData::Prim(_)
             | TypeData::LiteralStr(_)
             | TypeData::LiteralBool(_)
+            | TypeData::LiteralNum(_)
             | TypeData::Array(_)
             | TypeData::Object { .. }
             | TypeData::Func { .. } => Undefinedness::Never,
@@ -211,6 +212,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             TypeData::Prim(_)
             | TypeData::LiteralStr(_)
             | TypeData::LiteralBool(_)
+            | TypeData::LiteralNum(_)
             | TypeData::Array(_)
             | TypeData::Object { .. }
             | TypeData::Func { .. } => Undefinedness::Never,

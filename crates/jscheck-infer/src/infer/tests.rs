@@ -8,7 +8,7 @@ const s = "hello";
 //    ^? string
 
 const n = 42;
-//    ^? number
+//    ^? 42
 
 const b = true;
 //    ^? boolean
@@ -42,8 +42,8 @@ const copy = x;
 {
   const x = 123;
   const inner = x;
-  //    ^? number
-  //            ^? number
+  //    ^? 123
+  //            ^? 123
 }
 const after = x;
 //    ^? string
@@ -56,19 +56,19 @@ fn infers_array_literals_unions_spreads_and_indexing() {
     assert_inline(
         r#"
 const nums = [1, 2, 3];
-//    ^? number[]
+//    ^? (1 | 2 | 3)[]
 
 const mixed = [1, "a", true];
-//    ^? (number | string | boolean)[]
+//    ^? (string | boolean | 1)[]
 
 const empty = [];
 //    ^? unknown[]
 
 const extended = [...nums, "end"];
-//    ^? (number | string)[]
+//    ^? (string | 1 | 2 | 3)[]
 
 const first = nums[0];
-//    ^? number
+//    ^? 1 | 2 | 3
 "#,
     );
 }
@@ -78,14 +78,14 @@ fn infers_object_literals_spreads_and_property_reads() {
     assert_inline(
         r#"
 const user = { name: "Ada", age: 36 };
-//    ^? { age: number, name: string }
+//    ^? { age: 36, name: string }
 
 const name = user.name;
 //    ^? string
 //                ^? string
 
 const viaKey = user["age"];
-//    ^? number
+//    ^? 36
 
 const missing = user.nonexistent;
 //    ^? undefined
@@ -113,7 +113,7 @@ const a = wrap("hello");
 //    ^? string[]
 
 const b = wrap(42);
-//    ^? number[]
+//    ^? 42[]
 
 const c = wrap({ ok: true });
 //    ^? { ok: boolean }[]
@@ -138,7 +138,7 @@ const wrapped = apply(wrap, "hi");
 const compose = (f, g) => (x) => f(g(x));
 const doubleWrap = compose(wrap, wrap);
 const nested = doubleWrap(7);
-//    ^? number[][]
+//    ^? 7[][]
 
 const nestedStr = doubleWrap("ok");
 //    ^? string[][]
@@ -148,7 +148,7 @@ function makeGetter(val) {
 }
 const getNum = makeGetter(99);
 const num = getNum();
-//    ^? number
+//    ^? 99
 "#,
     );
 }
@@ -189,7 +189,7 @@ const helpers = {
 };
 
 const p = helpers.pair(1, "two");
-//    ^? { first: number, second: string }
+//    ^? { first: 1, second: string }
 "#,
     );
 }
@@ -201,17 +201,17 @@ fn infers_destructuring_defaults_rest_params_and_variadic_trace() {
 const user = { name: "Ada", age: 36, active: true };
 const { name, age: years, ...restObj } = user;
 //      ^? string
-//                 ^? number
+//                 ^? 36
 //                           ^? { active: boolean }
 
 const { missing = "fallback", age = "ignored" } = user;
 //      ^? string
-//                            ^? number
+//                            ^? 36
 
 const [first, second, ...tail] = [10, 20, 30];
-//     ^? number
-//            ^? number
-//                       ^? number[]
+//     ^? 10 | 20 | 30
+//            ^? 10 | 20 | 30
+//                       ^? (10 | 20 | 30)[]
 
 function getName({ name }) {
 //       ^? <T>({ name: T }) => T
@@ -232,9 +232,9 @@ function collect(...xs) {
   return xs;
 }
 const nums = collect(1, 2, 3);
-//    ^? number[]
+//    ^? (1 | 2 | 3)[]
 const mixed = collect(1, "two");
-//    ^? (number | string)[]
+//    ^? (string | 1)[]
 
 function withDefault(x = 0) {
   return x;
@@ -246,13 +246,13 @@ const defNull = withDefault(null);
 //    ^? null
 // Explicit `undefined` and a missing argument do trigger the default.
 const defUndef = withDefault(undefined);
-//    ^? number
+//    ^? 0
 const defOmitted = withDefault();
-//    ^? number
+//    ^? 0
 // A union containing `undefined` may trigger it, so both types flow.
 const maybeStr = true ? undefined : "maybe";
 const defMaybe = withDefault(maybeStr);
-//    ^? number | string
+//    ^? string | 0
 // An opaque argument stays open instead of acquiring the default.
 const defOpaque = withDefault(unresolvedValue);
 //    ^? unknown
@@ -282,7 +282,7 @@ function add(a, b) {
 }
 
 const n = add(1, 2);
-//    ^? number
+//    ^? 3
 
 const s = add("foo", "bar");
 //    ^? string
@@ -298,7 +298,7 @@ function add3(a, b, c) {
   return a + b + c;
 }
 const n3 = add3(1, 2, 3);
-//    ^? number
+//    ^? 6
 const s3 = add3(1, 2, "!");
 //    ^? string
 
@@ -314,7 +314,7 @@ const tag = typeof n;
 const fallback1 = null ?? "default";
 //    ^? string
 const fallback2 = 42 ?? "default";
-//    ^? number
+//    ^? 42
 const orVal = undefined || true;
 //    ^? boolean
 "#,
@@ -337,9 +337,9 @@ function pick(flag) {
 // With `LiteralBool` + `ConditionalFlow`, literal `true`/`false` prove the active branch,
 // while an unknown runtime `boolean` (`1 < 2`) keeps both branches.
 const p = pick(runtimeFlag);
-//    ^? number | string
+//    ^? string | 1
 const pTrue = pick(true);
-//    ^? number
+//    ^? 1
 const pFalse = pick(false);
 //    ^? string
 
@@ -349,9 +349,9 @@ function maybe(flag) {
   }
 }
 const m = maybe(runtimeFlag);
-//    ^? number | undefined
+//    ^? undefined | 1
 const mTrue = maybe(true);
-//    ^? number
+//    ^? 1
 
 function fail() {
   throw "boom";
@@ -366,10 +366,10 @@ function guardReturn(flag) {
   return 42;
 }
 const ok = guardReturn(false);
-//    ^? number
+//    ^? 42
 
 const tern = true ? 1 : "hi";
-//    ^? number | string
+//    ^? string | 1
 
 // SSA-style phi merge across if/else reassignment
 function phiMerge(flag) {
@@ -382,9 +382,9 @@ function phiMerge(flag) {
   return out;
 }
 const merged = phiMerge(runtimeFlag);
-//    ^? number | string
+//    ^? string | 10
 const mergedTrue = phiMerge(true);
-//    ^? number
+//    ^? 10
 
 // Exhaustive switch with default produces no spurious `undefined`
 function switchTest(k) {
@@ -398,7 +398,7 @@ function switchTest(k) {
   }
 }
 const sw = switchTest(1);
-//    ^? number | string | boolean
+//    ^? string | boolean | 2
 "#,
     );
 }
@@ -414,7 +414,7 @@ if (typeof mixed === "string") {
   //    ^? string
 } else {
   const n = mixed;
-  //    ^? number
+  //    ^? 42
 }
 
 // Early-return typeof guard narrows the remainder of the function!
@@ -449,17 +449,17 @@ if (maybe) {
 const shape = true ? { radius: 10 } : { width: 5, height: 8 };
 if ("radius" in shape) {
   const rad = shape.radius;
-  //    ^? number
+  //    ^? 10
 } else {
   const w = shape.width;
-  //    ^? number
+  //    ^? 5
 }
 
 // `Array.isArray(x)` narrowing
 const arrOrStr = true ? [1, 2] : "hello";
 if (Array.isArray(arrOrStr)) {
   const first = arrOrStr[0];
-  //    ^? number
+  //    ^? 1 | 2
 } else {
   const strVal = arrOrStr;
   //    ^? string
@@ -467,7 +467,7 @@ if (Array.isArray(arrOrStr)) {
 
 // Ternary narrowing
 const ternNarrow = typeof mixed === "number" ? mixed : 0;
-//    ^? number
+//    ^? 0 | 42
 "#,
     );
 }
@@ -480,7 +480,7 @@ fn supports_discriminated_unions_and_correlated_union_dispatch() {
 const msg = true ? { kind: "num", val: 3.14 } : { kind: "str", val: "ok" };
 if (msg.kind === "num") {
   const numVal = msg.val;
-  //    ^? number
+  //    ^? 3.14
 } else {
   const strVal = msg.val;
   //    ^? string
@@ -498,14 +498,14 @@ function dispatch(m) {
 }
 
 const r1 = dispatch({ kind: "num", val: 3.14 });
-//    ^? number
+//    ^? 4.140000000000001
 
 const r2 = dispatch({ kind: "str", val: "ok" });
 //    ^? string
 
 // Direct dispatch on a discriminated union without losing correlation!
 const direct = handlers[msg.kind](msg.val);
-//    ^? number | string
+//    ^? string | 4.140000000000001
 // @no-error
 
 // Dynamic computed key lookup on an object table
@@ -528,7 +528,7 @@ for (const n of nums) {
   const doubled = n * 2;
   //    ^? number
   const item = n;
-  //    ^? number
+  //    ^? 1 | 2 | 3
 }
 
 for (const ch of "abc") {
@@ -552,14 +552,14 @@ function loopWiden(limit) {
   return val;
 }
 const widened = loopWiden(5);
-//    ^? number | string
+//    ^? string | 0
 
 // while loop narrowing on exit (`while (x != null)` leaves `x` narrowed to nullish)
 const maybeNum = true ? 10 : null;
 let cur = maybeNum;
 while (cur != null) {
   const active = cur;
-  //    ^? number
+  //    ^? 10
   cur = null;
 }
 "#,
@@ -575,7 +575,7 @@ function fact(n) {
   return n <= 1 ? 1 : n * fact(n - 1);
 }
 const f = fact(5);
-//    ^? number
+//    ^? number | 1
 
 // Mutual recursion (TEST_CORPUS §5)
 function isEven(n) {
@@ -594,7 +594,7 @@ function nest(n) {
   return n <= 0 ? 0 : [nest(n - 1)];
 }
 const nested = nest(10);
-//    ^? number | (μT. number | T[])[]
+//    ^? 0 | (μT. 0 | T[])[]
 // @no-error
 "#,
     );
@@ -607,7 +607,7 @@ fn supports_reassignment_strong_updates_array_push_and_escape_widening() {
 // Sequential flow-sensitive local variable reassignment
 let x = 1;
 const before = x;
-//    ^? number
+//    ^? 1
 x = "now-string";
 const after = x;
 //    ^? string
@@ -636,7 +636,7 @@ function collect() {
   return items;
 }
 const nums = collect();
-//    ^? number[]
+//    ^? (1 | 2)[]
 
 // Escaped mutation across function call — weak update widens (TEST_CORPUS §6)
 const shared = { x: 1 };
@@ -645,16 +645,16 @@ function mutate(o) {
 }
 mutate(shared);
 const val = shared.x;
-//    ^? number | string
+//    ^? string | 1
 
 // Aliased local mutation — weak update widens both aliases
 const orig = { flag: true };
 const alias = orig;
 alias.flag = 0;
 const origFlag = orig.flag;
-//    ^? number | boolean
+//    ^? boolean | 0
 const aliasFlag = alias.flag;
-//    ^? number | boolean
+//    ^? boolean | 0
 
 // Polymorphic array push helper
 function pushInto(arr, item) {
@@ -664,7 +664,7 @@ const bag = [];
 pushInto(bag, "a");
 pushInto(bag, 10);
 const bagRef = bag;
-//    ^? (number | string)[]
+//    ^? (string | 10)[]
 "#,
     );
 }
@@ -682,7 +682,7 @@ const counter = {
   },
 };
 const n = counter.inc();
-//    ^? number
+//    ^? 0 | 1 | 2
 
 // Standalone function reading `this` shows `this:` constraint and works with `.call(obj)`
 function getName() {
@@ -765,7 +765,7 @@ const rex = new Dog("Rex", true);
 const rexName = rex.getName();
 //    ^? string
 const rexLegs = rex.legs;
-//    ^? number
+//    ^? 4
 const rexLoud = rex.loud;
 //    ^? boolean
 const sound = rex.bark();
@@ -786,7 +786,7 @@ const unwrappedStr = strBox.unwrap();
 //    ^? string
 const numBox = new Box(42);
 const unwrappedNum = numBox.unwrap();
-//    ^? number
+//    ^? 42
 
 // `instanceof` narrowing across class hierarchy
 const pet = true ? new Dog("Spot", false) : new Cat("Mittens");
@@ -823,7 +823,7 @@ function getScore(k) {
   return 0;
 }
 const sc = getScore("anyone");
-//    ^? number | undefined
+//    ^? undefined | 10 | 20
 
 // Open/empty object with dynamic string key falls back explicitly to `Dynamic` (never `any`).
 // With deferred conditional branch pruning, `typeof "k" === "string"` is provably always true,
@@ -858,7 +858,7 @@ const lengths = ["a", "bb", "ccc"].map((s) => s.length);
 //    ^? number[]
 
 const found = [10, 20, 30].find((n) => n > 15);
-//    ^? number | undefined
+//    ^? undefined | 10 | 20 | 30
 
 const joined = ["x", "y"].join(",");
 //    ^? string
@@ -932,7 +932,7 @@ function getPort() {
 }
 const port = getPort();
 port();
-// ^ @error: cannot call value of type `number`
+// ^ @error: cannot call value of type `8080`
 
 function findNothing() {
   return null;
@@ -975,7 +975,7 @@ maybeRun(null);
 // Union containing a callable branch might succeed at runtime — no hard error!
 const maybeFn = true ? (() => 42) : null;
 const res = maybeFn();
-//    ^? number
+//    ^? 42
 // @no-error
 
 // Dynamic boundary never produces false-positive errors
@@ -1014,7 +1014,7 @@ function initCam() {
 }
 initCam();
 const camX = readCam();
-//    ^? number
+//    ^? 1
 
 // Subclassing an external/unresolved base class keeps instances open (no false `undefined` errors
 // on inherited members like `this.object.position` or `el.position.set(...)`):
@@ -1119,7 +1119,7 @@ function initBad() {
     <script>
       const count = 42;
       count();
-      // ^ @error: cannot call value of type `number`
+      // ^ @error: cannot call value of type `42`
     </script>
   </body>
 </html>
@@ -1154,11 +1154,11 @@ async function loadNumber() {
   return 42;
 }
 const prom = loadNumber();
-//    ^? Promise<number>
+//    ^? Promise<42>
 
 async function doubleLoaded() {
   const n = await loadNumber();
-  //    ^? number
+  //    ^? 42
   const resolved = await Promise.resolve("ok");
   //    ^? string
   return n * 2;
@@ -1170,7 +1170,7 @@ const doubledProm = doubleLoaded();
 const map = new Map();
 map.set("key", 123);
 const got = map.get("key");
-//    ^? number | undefined
+//    ^? undefined | 123
 "#,
     );
 
@@ -1247,7 +1247,7 @@ fn shares_classic_script_scope_and_isolates_module_scripts_in_html() {
       const items = wrap("hello");
       //    ^? string[]
       const nums = wrap(42);
-      //    ^? number[]
+      //    ^? 42[]
       const copy = sharedVal;
       //    ^? string
     </script>
@@ -1255,9 +1255,9 @@ fn shares_classic_script_scope_and_isolates_module_scripts_in_html() {
     <!-- Module script can read globals but keeps its own bindings isolated -->
     <script type="module">
       const localOnly = 42;
-      //    ^? number
+      //    ^? 42
       const wrappedLocal = wrap(localOnly);
-      //    ^? number[]
+      //    ^? 42[]
     </script>
 
     <!-- Subsequent scripts MUST NOT see `localOnly` from the module script -->
@@ -1285,11 +1285,11 @@ fn infers_polymorphic_functions_inside_html_script_tags() {
       const greeting = wrap("hello");
       //    ^? string[]
       const nums = wrap(42);
-      //    ^? number[]
+      //    ^? 42[]
     </script>
     <script type="module">
       export const port = 8080;
-      //           ^? number
+      //           ^? 8080
     </script>
   </body>
 </html>
@@ -1371,12 +1371,12 @@ const isBox = b instanceof Box;
             .unwrap_or("<missing>")
     };
     assert_eq!(ty_of("strs"), "string[]");
-    assert_eq!(ty_of("nums"), "number[]");
+    assert_eq!(ty_of("nums"), "42[]");
     assert_eq!(ty_of("lengths"), "number[]");
-    assert_eq!(ty_of("sumNum"), "number");
+    assert_eq!(ty_of("sumNum"), "3");
     assert_eq!(ty_of("sumStr"), "string");
     assert_eq!(ty_of("nsWrap"), "boolean[]");
-    assert_eq!(ty_of("bv"), "number");
+    assert_eq!(ty_of("bv"), "99");
     assert_eq!(ty_of("isBox"), "boolean");
 
     // 3. CommonJS `exports.wrap` / `module.exports` + `require`
@@ -1416,8 +1416,8 @@ const ext = require("unmodeled-pkg");
             .unwrap_or("<missing>")
     };
     assert_eq!(cjs_ty("s"), "string[]");
-    assert_eq!(cjs_ty("n"), "number[]");
-    assert_eq!(cjs_ty("a"), "number");
+    assert_eq!(cjs_ty("n"), "1[]");
+    assert_eq!(cjs_ty("a"), "42");
     assert_eq!(cjs_ty("ext"), "Dynamic");
 
     // 4. Summary fingerprint stability: internal refactor preserves fingerprint; export change mutates it.
@@ -1520,8 +1520,8 @@ export function double(n) {
     };
     assert_eq!(ty_of("items"), "string[]");
     assert_eq!(ty_of("title"), "string");
-    assert_eq!(ty_of("doubled"), "number");
-    assert_eq!(ty_of("fromClassic"), "number[]");
+    assert_eq!(ty_of("doubled"), "42");
+    assert_eq!(ty_of("fromClassic"), "10[]");
 }
 
 #[test]
@@ -1570,7 +1570,7 @@ function wrap(x) {
 const sArr = wrap("hi");
 //    ^? string[]
 const nArr = wrap(42);
-//    ^? number[]
+//    ^? 42[]
 
 // Stale `@param {string}` NEVER pollutes call-site polymorphism or emits false errors:
 /** @param {string} x */
@@ -1578,7 +1578,7 @@ function id(x) {
   return x;
 }
 const numId = id(99);
-//    ^? number
+//    ^? 99
 
 // Stale `@type {number}` on a concrete literal keeps the real runtime type `string` with 0 errors:
 /** @type {number} */
@@ -1664,7 +1664,7 @@ Box.prototype.self = function () {
 
 const nBox = new Box(42);
 const nVal = nBox.self().get();
-//    ^? number
+//    ^? 42
 
 const sBox = new Box("hello");
 const sVal = sBox.get();
@@ -1686,7 +1686,7 @@ Object.assign(Counter.prototype, {
 });
 const ctr = new Counter(10);
 const ctrVal = ctr.read();
-//    ^? number
+//    ^? 10
 const ctrLbl = ctr.label();
 //    ^? string
 
@@ -1718,7 +1718,7 @@ Holder.prototype.get = function () {
 const h = new Holder(123);
 const out = h.get();
 out();
-// ^ @error: cannot call value of type `number`
+// ^ @error: cannot call value of type `123`
 "#,
     );
 }
@@ -1758,7 +1758,7 @@ function buildGeo(key) {
   return idx;
 }
 const indices = buildGeo("position");
-//    ^? number[]
+//    ^? (0 | 1 | 2)[]
 // @no-error
 "#,
     );
@@ -1774,9 +1774,9 @@ function pickEnd(start, end) {
   return end.x;
 }
 const p1 = pickEnd({ x: 10 }, null);
-//    ^? number
+//    ^? 10
 const p2 = pickEnd({ x: 10 }, { x: 20 });
-//    ^? number
+//    ^? 20
 
 // 2. Unreachable else branch when `if (!x)` is guaranteed true propagates sibling assignments:
 let target = null;
@@ -1786,7 +1786,7 @@ if (!target) {
   sibling = { ok: "yes" };
 }
 const tx = target.x;
-//    ^? number
+//    ^? 1
 const sok = sibling.ok;
 //    ^? string
 
@@ -1797,7 +1797,7 @@ if (!holder.list) {
 }
 holder.list.push(7);
 const firstItem = holder.list[0];
-//    ^? number
+//    ^? 7
 
 function greetUser(flag) {
   const rec = flag ? { user: { name: "Ada" } } : { user: null };
@@ -1813,7 +1813,7 @@ const gn = greetUser(true);
 let fallback = null;
 fallback ??= { count: 5 };
 const fc = fallback.count;
-//    ^? number
+//    ^? 5
 
 let opt = undefined;
 opt ||= { label: "default" };
@@ -1839,7 +1839,7 @@ function maybeReturn(o) {
 
 const withFn = { doSomething: () => 10 };
 const yNum = maybeReturn(withFn);
-//    ^? number
+//    ^? 10
 
 const emptyObj = {};
 const yNull = maybeReturn(emptyObj);
@@ -1847,7 +1847,7 @@ const yNull = maybeReturn(emptyObj);
 
 const maybeCb = true ? () => 10 : null;
 const yUnion = maybeReturn({ doSomething: maybeCb });
-//    ^? number | null
+//    ^? null | 10
 
 // 2. Early-return guard clause (positive and negated)
 function earlyPos(o) {
@@ -1873,7 +1873,7 @@ const en2 = earlyNeg({});
 // 3. Ternary expression and SSA phi-merged reassignment
 const maybeTern = (o) => (o.doSomething ? o.doSomething() : null);
 const t1 = maybeTern({ doSomething: () => 42 });
-//    ^? number
+//    ^? 42
 const t2 = maybeTern({});
 //    ^? null
 
@@ -1885,7 +1885,7 @@ function maybePhi(o) {
   return res;
 }
 const p1 = maybePhi({ doSomething: () => 99 });
-//    ^? number
+//    ^? 99
 const p2 = maybePhi({});
 //    ^? null
 
@@ -1897,7 +1897,7 @@ function safeMaybeReturn(o) {
   return null;
 }
 const s1 = safeMaybeReturn({ doSomething: () => 7 });
-//    ^? number
+//    ^? 7
 const s2 = safeMaybeReturn({});
 //    ^? null
 const s3 = safeMaybeReturn(null);
@@ -1933,7 +1933,7 @@ function maybeCount(o) {
   return null;
 }
 const mc = maybeCount({ count: 10 });
-//    ^? number | null
+//    ^? 10
 
 // 7. Soundness: aliased/escaped object whose field is weakly mutated to `null` MUST keep both branches!
 function hasTag(o) {
@@ -1946,7 +1946,7 @@ const mutObj = { tag: "ok" };
 const aliasObj = mutObj;
 aliasObj.tag = null;
 const ym = hasTag(mutObj);
-//    ^? number | null
+//    ^? null | 1
 
 // 8. Termination: cyclic self-referential object guard terminates cleanly!
 const cyc = { self: null };
@@ -1958,7 +1958,7 @@ function hasSelf(x) {
   return null;
 }
 const cycRes = hasSelf(cyc);
-//    ^? number | null
+//    ^? null | 1
 
 // 9. Composable `GuardKind::Prop` combinator: `typeof(o.property) === "string"`,
 //    `Array.isArray(o.items)`, nested paths `o.meta.kind === "num"`, bare `mode === "fast"`.
@@ -1982,7 +1982,7 @@ function callIfFn(o) {
   return null;
 }
 const cf1 = callIfFn({ doSomething: () => 10 });
-//    ^? number
+//    ^? 10
 const cf2 = callIfFn({ doSomething: "nope" });
 //    ^? null
 
@@ -2004,7 +2004,7 @@ function checkNested(o) {
   return "other";
 }
 const cn1 = checkNested({ meta: { kind: "num" } });
-//    ^? number
+//    ^? 1
 const cn2 = checkNested({ meta: { kind: "str" } });
 //    ^? string
 
@@ -2015,7 +2015,7 @@ function pickMode(mode) {
   return "slow";
 }
 const pm1 = pickMode("fast");
-//    ^? number
+//    ^? 1
 const pm2 = pickMode("normal");
 //    ^? string
 // @no-error
@@ -2038,7 +2038,7 @@ function extractElements(value) {
   return null;
 }
 const m1 = extractElements({ isMatrix3: true, elements: [1, 2] });
-//    ^? number[]
+//    ^? (1 | 2)[]
 const m2 = extractElements({ isMatrix2: true, elements: ["a"] });
 //    ^? string[]
 const plain = extractElements({ elements: [1, 2] });
@@ -2057,7 +2057,7 @@ function generateConst(typeLength, value) {
   return null;
 }
 const gc1 = generateConst(4, { isMatrix4: true, elements: [1, 2, 3] });
-//    ^? null | number[]
+//    ^? null | (1 | 2 | 3)[]
 // Note: `typeLength >= 4` is not yet a guard kind (numbers have no literal
 // refinement), so the multi-scrutinee flow cannot prune this call yet; the
 // diagnostic is fixed via then-branch filtering, but return pruning for
@@ -2076,7 +2076,7 @@ function gatedElements(value, other) {
   return null;
 }
 const g1 = gatedElements({ isMatrix2: true, elements: [1, 2] }, { ready: true });
-//    ^? number[]
+//    ^? (1 | 2)[]
 const g2 = gatedElements({ isMatrix2: true, elements: [1, 2] }, { ready: false });
 //    ^? null
 const g3 = gatedElements("not a matrix", { ready: true });
@@ -2093,35 +2093,35 @@ fn infers_conditional_short_circuit_and_optional_chaining() {
 // 1. Polymorphic nullish coalescing (`??`)
 const getCount = (o) => o.count ?? "none";
 const gc1 = getCount({ count: 0 });
-//    ^? number
+//    ^? 0
 const gc2 = getCount({});
 //    ^? string
 const gc3 = getCount({ count: true ? 5 : null });
-//    ^? number | string
+//    ^? string | 5
 
 // 2. Polymorphic logical `&&` and `||`
 const runAnd = (o) => o.doSomething && o.doSomething();
 const ra1 = runAnd({ doSomething: () => 10 });
-//    ^? number
+//    ^? 10
 const ra2 = runAnd({});
 //    ^? undefined
 const ra3 = runAnd({ doSomething: true ? () => 10 : null });
-//    ^? number | null
+//    ^? null | 10
 
 const pickOr = (o) => o.fn || (() => "fallback");
 const po1 = pickOr({ fn: () => 10 });
-//    ^? () => number
+//    ^? () => 10
 const po2 = pickOr({});
 //    ^? () => string
 
 // 3. Optional chaining (`?.`, `?.()`, `?.[k]`, and deep chains `o?.inner?.doSomething?.()`)
 const runOpt = (o) => o.doSomething?.();
 const ro1 = runOpt({ doSomething: () => 10 });
-//    ^? number
+//    ^? 10
 const ro2 = runOpt({});
 //    ^? undefined
 const ro3 = runOpt({ doSomething: true ? () => 10 : null });
-//    ^? number | undefined
+//    ^? undefined | 10
 
 const deepOpt = (o) => o?.inner?.doSomething?.();
 const do1 = deepOpt({ inner: { doSomething: () => "ok" } });
@@ -2133,21 +2133,21 @@ const do3 = deepOpt({ inner: null });
 const do4 = deepOpt(null);
 //    ^? undefined
 const do5 = deepOpt(true ? { inner: { doSomething: () => 99 } } : null);
-//    ^? number | undefined
+//    ^? undefined | 99
 
 // 4. Concrete-lhs fast path for `??`, `||`, `&&`, and `?.`
 const bChain = 1 < 2 && 3 < 4 && 5 < 6;
 //    ^? boolean
 const cOrObj = { a: 1 } || "fallback";
-//    ^? { a: number }
+//    ^? { a: 1 }
 const cOrNull = null || "fallback";
 //    ^? string
 const cAndObj = { a: 1 } && 42;
-//    ^? number
+//    ^? 42
 const cAndNull = null && 42;
 //    ^? null
 const cCoalesce = 0 ?? "fallback";
-//    ^? number
+//    ^? 0
 const cOptObj = ({ v: "ok" })?.v;
 //    ^? string
 const cOptNull = null?.v;
@@ -2156,14 +2156,14 @@ const cOptNull = null?.v;
 // 4. Short-circuiting across non-optional tail link (`o?.a.b` does NOT crash when `o` is null!)
 const chainTail = (o) => o?.a.b;
 const ct1 = chainTail({ a: { b: 42 } });
-//    ^? number
+//    ^? 42
 const ct2 = chainTail(null);
 //    ^? undefined
 
 // 5. Combined optional chaining + nullish coalescing
 const optCoalesce = (o) => o?.doSomething?.() ?? "default";
 const oc1 = optCoalesce({ doSomething: () => 7 });
-//    ^? number
+//    ^? 7
 const oc2 = optCoalesce({});
 //    ^? string
 const oc3 = optCoalesce(null);
@@ -2201,11 +2201,11 @@ function speak(pet) {
 const sDog = speak(new Dog());
 //    ^? string
 const sCat = speak(new Cat());
-//    ^? number
+//    ^? 42
 const sPlain = speak({});
 //    ^? null
 const sUnion = speak(true ? new Dog() : new Cat());
-//    ^? number | string
+//    ^? string | 42
 
 function ownerBark(o) {
   if (o.pet instanceof Dog) {
@@ -2234,7 +2234,7 @@ function handleMsg(msg) {
 }
 
 const h1 = handleMsg({ kind: "num", val: 10 });
-//    ^? number
+//    ^? 11
 const h2 = handleMsg({ kind: "str", val: "hi" });
 //    ^? string
 const h3 = handleMsg({ kind: "a" });
@@ -2242,7 +2242,7 @@ const h3 = handleMsg({ kind: "a" });
 const h4 = handleMsg({ kind: "other" });
 //    ^? null
 const h5 = handleMsg(true ? { kind: "num", val: 10 } : { kind: "str", val: "hi" });
-//    ^? number | string
+//    ^? string | 11
 
 // 3. `switch (typeof v)` conditional pruning!
 function describeType(v) {
@@ -2282,7 +2282,7 @@ function unwrap(res) {
   return res.error;
 }
 const okVal = unwrap({ ok: true, value: 42 });
-//    ^? number
+//    ^? 42
 const errVal = unwrap({ ok: false, error: "boom" });
 //    ^? string
 
@@ -2296,24 +2296,24 @@ function unwrapExplicit(res) {
 const ue1 = unwrapExplicit({ ok: true, value: "yay" });
 //    ^? string
 const ue2 = unwrapExplicit({ ok: false, error: 500 });
-//    ^? number
+//    ^? 500
 
 // 4. Concrete union narrowing on `{ ok: true, value } | { ok: false, error }`
 const result = true ? { ok: true, value: 100 } : { ok: false, error: "fail" };
 if (result.ok) {
   const v = result.value;
-  //    ^? number
+  //    ^? 100
 } else {
   const e = result.error;
   //    ^? string
 }
 const both = unwrap(result);
-//    ^? number | string
+//    ^? string | 100
 
 // 5. Runtime non-literal `boolean` keeps both branches soundly
 const dynOk = 1 < 2;
 const dynRes = unwrap({ ok: dynOk, value: 10, error: "bad" });
-//    ^? number | string
+//    ^? string | 10
 // @no-error
 "#,
     );
@@ -2369,7 +2369,7 @@ function usePreds(v) {
 const up1 = usePreds("hello");
 //    ^? string
 const up2 = usePreds(123);
-//    ^? number
+//    ^? 0
 
 function usePropPred(o) {
   if (isString(o.property)) {
@@ -2389,7 +2389,7 @@ function runSafe(o) {
   return null;
 }
 const rs1 = runSafe({ doSomething: () => 10 });
-//    ^? number
+//    ^? 10
 const rs2 = runSafe({});
 //    ^? null
 const rs3 = runSafe(null);
@@ -2439,7 +2439,7 @@ class Texture {
 const tex = new Texture();
 tex.needsUpdate = true;
 const ver = tex.version;
-//    ^? number
+//    ^? 0
 const lbl = tex.label;
 //    ^? string
 tex.label = "diffuse";
@@ -2467,7 +2467,7 @@ class Box {
 const bs = new Box("hi").value;
 //    ^? string
 const bn = new Box(42).value;
-//    ^? number
+//    ^? 42
 
 // 2. Dynamic prototype extension opens that class & its subclasses without opening unrelated classes.
 class BaseNode {
@@ -2638,7 +2638,7 @@ function linkSelf(x, y) {
 }
 const head = linkSelf(1, 2);
 const nx = head.next.x;
-//    ^? number
+//    ^? 1
 // @no-error
 "#,
     );
@@ -2738,7 +2738,7 @@ fn models_promise_optional_then_handlers_map_set_iterators_and_array_string_meth
         r#"
 // 1. Promise.then with 1 argument (omitted onRejected) & Response methods
 const p1 = Promise.resolve(42).then((n) => n + 1);
-//    ^? Promise<number>
+//    ^? Promise<43>
 const p2 = fetch("/api/data")
   .then((res) => {
     const len = res.headers.get("Content-Length");
@@ -2757,7 +2757,7 @@ for (const k of m.keys()) {
 }
 for (const v of m.values()) {
   const v2 = v + 1;
-  //    ^? number
+  //    ^? 11
 }
 const s = new Set();
 s.add("hello");
@@ -2769,10 +2769,10 @@ for (const item of s.values()) {
 // 3. Array splice / fill / flatMap / reduce / at & String match / search
 const arr = [1, 2, 3];
 const removed = arr.splice(0, 1);
-//    ^? number[]
+//    ^? (1 | 2 | 3)[]
 const filled = Array(4).fill(0);
 const itemAt = arr.at(-1);
-//    ^? number | undefined
+//    ^? undefined | 1 | 2 | 3
 
 const matchRes = "foo-123".match(/\d+/);
 //    ^? null | string[]
@@ -2806,7 +2806,7 @@ class RectLight {
 }
 
 const ver = RectLight.version;
-//    ^? number
+//    ^? 2
 const k = RectLight.kind;
 //    ^? string
 const inst = new RectLight();
@@ -2816,7 +2816,7 @@ function cloneArr(xs) {
   return new xs.constructor(xs.length);
 }
 const clonedNums = cloneArr([1, 2, 3]);
-//    ^? number[]
+//    ^? (1 | 2 | 3)[]
 
 // Self-referential object init inside a block (`WebGLBackground.js` pattern)
 const entryCache = new Map();
@@ -2922,6 +2922,107 @@ class InvalidateThis {
 }
 new InvalidateThis().bad();
 // ^ @error: cannot read property `x` of `null`
+"#,
+    );
+}
+
+#[test]
+fn preserves_numeric_literal_types_and_folds_addition() {
+    assert_inline(
+        r#"
+const int = 42;
+//    ^? 42
+
+const frac = 2.5;
+//    ^? 2.5
+
+const neg = -4;
+//    ^? -4
+
+const negZero = -0;
+//    ^? 0
+
+const overflow = 1e999;
+//    ^? number
+
+const summed = 1 + 2;
+//    ^? 3
+
+const summedFrac = 2 + 0.5;
+//    ^? 2.5
+
+const obj = { num: 4 };
+//    ^? { num: 4 }
+
+const fromObj = obj.num;
+//    ^? 4
+// @no-error
+"#,
+    );
+}
+
+#[test]
+fn numeric_literals_do_not_pollute_polymorphic_callsites() {
+    assert_inline(
+        r#"
+function wrap(x) {
+  return x;
+}
+
+const one = wrap(1);
+//    ^? 1
+
+const two = wrap(2);
+//    ^? 2
+
+const unknown = wrap(1 + 2);
+//    ^? 3
+
+function addOne(x) {
+  return x + 1;
+}
+
+const plus = addOne(41);
+//    ^? 42
+// @no-error
+"#,
+    );
+}
+
+#[test]
+fn numeric_literals_survive_string_guard_branch_pruning() {
+    assert_inline(
+        r#"
+function dependsOnString(str) {
+  if (str === 'option1') {
+    return 4;
+  }
+  if (str === 'option2') {
+    return { num: 4 };
+  }
+  return null;
+}
+
+const a = dependsOnString('option1');
+//    ^? 4
+
+const b = dependsOnString('option2');
+//    ^? { num: 4 }
+
+const c = dependsOnString('other');
+//    ^? null
+// @no-error
+"#,
+    );
+}
+
+#[test]
+fn numeric_literal_still_errors_when_called() {
+    assert_inline(
+        r#"
+const n = 42;
+n();
+// @error: cannot call value of type `42`
 "#,
     );
 }

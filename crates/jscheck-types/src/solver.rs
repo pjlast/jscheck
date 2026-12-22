@@ -470,6 +470,7 @@ impl Solver {
             TypeData::Error => self.arena.error(),
             TypeData::LiteralStr(s) => self.arena.literal_str(s.clone()),
             TypeData::LiteralBool(b) => self.arena.literal_bool(*b),
+            TypeData::LiteralNum(bits) => self.arena.literal_num(f64::from_bits(*bits)),
             TypeData::Var(v) => {
                 if let Some(&existing_ty) = map.var_tys.get(v) {
                     map.types.insert(ty, existing_ty);
@@ -1354,7 +1355,7 @@ impl Solver {
                         TypeData::Prim(crate::Prim::String) | TypeData::Dynamic => {
                             saw_dynamic_string_key = true;
                         }
-                        TypeData::Prim(crate::Prim::Number) => {
+                        TypeData::Prim(crate::Prim::Number) | TypeData::LiteralNum(_) => {
                             // Numeric dynamic index on an array (`arr[i]`).
                             let mut base_leaves = Vec::new();
                             let mut b_visited = HashSet::new();
@@ -1776,6 +1777,13 @@ impl Solver {
                         GuardOutcome::AlwaysFalse
                     }
                 }
+                TypeData::LiteralNum(bits) => {
+                    if f64::from_bits(*bits) == 0.0 {
+                        GuardOutcome::AlwaysFalse
+                    } else {
+                        GuardOutcome::AlwaysTrue
+                    }
+                }
                 _ => GuardOutcome::Either,
             },
             GuardKind::Falsy => self
@@ -1830,12 +1838,13 @@ impl Solver {
                     (
                         TypeData::Prim(Prim::String) | TypeData::LiteralStr(_),
                         "string"
-                    ) | (TypeData::Prim(Prim::Number), "number")
-                        | (
-                            TypeData::Prim(Prim::Boolean) | TypeData::LiteralBool(_),
-                            "boolean"
-                        )
-                        | (TypeData::Prim(Prim::Undefined), "undefined")
+                    ) | (
+                        TypeData::Prim(Prim::Number) | TypeData::LiteralNum(_),
+                        "number"
+                    ) | (
+                        TypeData::Prim(Prim::Boolean) | TypeData::LiteralBool(_),
+                        "boolean"
+                    ) | (TypeData::Prim(Prim::Undefined), "undefined")
                         | (TypeData::Prim(Prim::BigInt), "bigint")
                         | (TypeData::Prim(Prim::Symbol), "symbol")
                         | (TypeData::Func { .. }, "function")
@@ -2059,6 +2068,14 @@ impl Solver {
                     self.eval_guard_on_leaf(undef, value_guard, visited)
                 }
             }
+            TypeData::LiteralNum(_) => {
+                if self.has_builtin_prim_member(Prim::Number, prop) {
+                    eval_guard_on_proto_func(value_guard)
+                } else {
+                    let undef = self.arena.undefined();
+                    self.eval_guard_on_leaf(undef, value_guard, visited)
+                }
+            }
             TypeData::Dynamic | TypeData::Unknown | TypeData::Error => GuardOutcome::Either,
             _ => {
                 let undef = self.arena.undefined();
@@ -2096,7 +2113,7 @@ impl Solver {
         }
     }
 
-    fn eval_add_pair(&self, lhs: TypeId, rhs: TypeId) -> Option<TypeId> {
+    fn eval_add_pair(&mut self, lhs: TypeId, rhs: TypeId) -> Option<TypeId> {
         use crate::Prim;
         match (self.arena.get(lhs), self.arena.get(rhs)) {
             (TypeData::Dynamic, _) | (_, TypeData::Dynamic) => Some(self.arena.dynamic()),
@@ -2108,6 +2125,19 @@ impl Solver {
             (TypeData::Prim(Prim::BigInt), TypeData::Prim(Prim::BigInt)) => {
                 Some(self.arena.bigint())
             }
+            // Numeric literal folding: two concrete literals produce the
+            // literal sum (if finite); a literal paired with a generic
+            // number loses the refinement honestly.
+            (TypeData::LiteralNum(a), TypeData::LiteralNum(b)) => {
+                let sum = f64::from_bits(*a) + f64::from_bits(*b);
+                if sum.is_finite() {
+                    Some(self.arena.literal_num(sum))
+                } else {
+                    Some(self.arena.number())
+                }
+            }
+            (TypeData::LiteralNum(_), TypeData::Prim(Prim::Number))
+            | (TypeData::Prim(Prim::Number), TypeData::LiteralNum(_)) => Some(self.arena.number()),
             (
                 TypeData::Prim(Prim::Number | Prim::Boolean | Prim::Null | Prim::Undefined)
                 | TypeData::LiteralBool(_),
@@ -2186,6 +2216,10 @@ impl Solver {
             (TypeData::LiteralStr(_), TypeData::Prim(crate::Prim::String)) => {}
             (TypeData::LiteralBool(a), TypeData::LiteralBool(b)) if a == b => {}
             (TypeData::LiteralBool(_), TypeData::Prim(crate::Prim::Boolean)) => {}
+            (TypeData::LiteralNum(a), TypeData::LiteralNum(b)) if a == b => {}
+            (TypeData::LiteralNum(_), TypeData::Prim(crate::Prim::Number)) => {}
+            // Deliberately absent: (Prim::Number, LiteralNum) falls through to
+            // a conflict — a generic number is not provably a specific literal.
 
             // Unions on the left: under Success Typing, if at least one non-`Never` branch can
             // satisfy a demanding consumer (`Func` / `Object`), propagate only compatible branches
@@ -2517,6 +2551,17 @@ impl Solver {
             (TypeData::LiteralBool(_), TypeData::Object { fields, .. }) => {
                 for (name, rhs_ty) in fields {
                     if let Some(member_ty) = self.builtin_prim_member(crate::Prim::Boolean, &name) {
+                        self.constrain(member_ty, rhs_ty, span);
+                    } else {
+                        let undef = self.arena.undefined();
+                        self.constrain_with_origin(undef, rhs_ty, span, origin_span);
+                    }
+                }
+            }
+
+            (TypeData::LiteralNum(_), TypeData::Object { fields, .. }) => {
+                for (name, rhs_ty) in fields {
+                    if let Some(member_ty) = self.builtin_prim_member(crate::Prim::Number, &name) {
                         self.constrain(member_ty, rhs_ty, span);
                     } else {
                         let undef = self.arena.undefined();
@@ -3039,6 +3084,7 @@ impl Solver {
             TypeData::Prim(_)
             | TypeData::LiteralStr(_)
             | TypeData::LiteralBool(_)
+            | TypeData::LiteralNum(_)
             | TypeData::Unknown
             | TypeData::Dynamic
             | TypeData::Never
@@ -3222,6 +3268,7 @@ impl Solver {
             TypeData::Prim(_)
             | TypeData::LiteralStr(_)
             | TypeData::LiteralBool(_)
+            | TypeData::LiteralNum(_)
             | TypeData::Unknown
             | TypeData::Dynamic
             | TypeData::Never
@@ -3511,6 +3558,9 @@ impl Solver {
             (TypeData::LiteralBool(_), TypeData::Object { fields, .. }) => fields
                 .keys()
                 .all(|k| self.has_builtin_prim_member(crate::Prim::Boolean, k)),
+            (TypeData::LiteralNum(_), TypeData::Object { fields, .. }) => fields
+                .keys()
+                .all(|k| self.has_builtin_prim_member(crate::Prim::Number, k)),
             _ => self.is_structurally_compatible(lhs, rhs),
         }
     }
@@ -3611,6 +3661,8 @@ impl Solver {
             (TypeData::LiteralStr(_), TypeData::Prim(crate::Prim::String)) => true,
             (TypeData::LiteralBool(a), TypeData::LiteralBool(b)) => a == b,
             (TypeData::LiteralBool(_), TypeData::Prim(crate::Prim::Boolean)) => true,
+            (TypeData::LiteralNum(a), TypeData::LiteralNum(b)) => a == b,
+            (TypeData::LiteralNum(_), TypeData::Prim(crate::Prim::Number)) => true,
             (TypeData::Array(_), TypeData::Array(_)) => true,
             (TypeData::Promise(_), TypeData::Promise(_)) => true,
             (TypeData::Object { .. }, TypeData::Object { .. }) => true,

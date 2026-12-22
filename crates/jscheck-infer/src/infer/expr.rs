@@ -36,7 +36,13 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 }
                 self.solver.arena.string()
             }
-            Expression::NumericLiteral(_) => self.solver.arena.number(),
+            Expression::NumericLiteral(n) => {
+                if n.value.is_finite() {
+                    self.solver.arena.literal_num(n.value)
+                } else {
+                    self.solver.arena.number()
+                }
+            }
             Expression::BooleanLiteral(b) => self.solver.arena.literal_bool(b.value),
             Expression::NullLiteral(_) => self.solver.arena.null(),
             Expression::BigIntLiteral(_) => self.solver.arena.bigint(),
@@ -1337,13 +1343,26 @@ impl<'a, 'e> InferCtx<'a, 'e> {
     }
 
     fn infer_unary_expression(&mut self, unary: &'a UnaryExpression<'a>) -> TypeId {
-        let _arg = self.infer_expression(&unary.argument);
+        let arg_ty = self.infer_expression(&unary.argument);
         match unary.operator {
             UnaryOperator::LogicalNot | UnaryOperator::Delete => self.solver.arena.boolean(),
             UnaryOperator::Typeof => self.solver.arena.string(),
-            UnaryOperator::UnaryPlus | UnaryOperator::UnaryNegation | UnaryOperator::BitwiseNot => {
+            UnaryOperator::UnaryPlus | UnaryOperator::UnaryNegation => {
+                // Fold unary +/- on a numeric literal (`-4`, `+4`); anything
+                // else coerces to a plain `number`.
+                if let Some(value) = self.solver.arena.get(arg_ty).literal_num_value() {
+                    let folded = if unary.operator == UnaryOperator::UnaryNegation {
+                        -value
+                    } else {
+                        value
+                    };
+                    if folded.is_finite() {
+                        return self.solver.arena.literal_num(folded);
+                    }
+                }
                 self.solver.arena.number()
             }
+            UnaryOperator::BitwiseNot => self.solver.arena.number(),
             UnaryOperator::Void => self.solver.arena.undefined(),
         }
     }

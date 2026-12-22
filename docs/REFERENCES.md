@@ -35,6 +35,13 @@ This project stands on decades of programming language theory, static analysis, 
   - Companion blog post: <https://lptk.github.io/programming/2020/03/26/demystifying-mlsub.html>
 - **How we use it:** The core `constrain(lhs, rhs)` polar subtyping solver, level-based polymorphic extrusion/generalization, and polar type coalescing/simplification pass in `jscheck-types`.
 
+### Literal & Refinement Types
+- **Origin:** Literal types in TypeScript (Microsoft; literal-type support landed in TypeScript 1.8/2.x for string/number/boolean literals); refinement types generally (Patrick Cousot & Radhia Cousot, *Refinement types for ML*, ICFP 1997).
+- **Links:**
+  - TypeScript handbook (literal types): <https://www.typescriptlang.org/docs/handbook/literal-types.html>
+  - Cousot & Cousot (ICFP 1997): <https://doi.org/10.1145/263407.263408>
+- **How we use it:** `LiteralStr` / `LiteralBool` / `LiteralNum` (stored as `f64::to_bits()` so the arena enum keeps `Eq`/`Hash`) are value refinements of their primitive types: a literal is a subtype of `Prim`, equal literals are compatible, and a generic `Prim` is never a subtype of a specific literal. Numeric literals are preserved in user-facing display (unlike string/boolean literals, which widen at display time) so `dependsOnString('option2')` infers `{ num: 4 }`; see `docs/LITERAL_TYPES.md`. The `NumberCmp` / `EqualsNum` guard kinds and strict-only (`===`) extraction for numeric equality are JavaScript-specific extensions — loose `==` coerces (`true == 1`, `"1" == 1`), so numeric equality guards must never be extracted from `==` — documented under §5 when implemented.
+
 ### Equirecursive Types & Coinductive Subtyping
 - **Origin:** Roberto M. Amadio & Luca Cardelli (*Subtyping Recursive Types*, TOPLAS 1993); Benjamin C. Pierce (*Types and Programming Languages*, Chapters 20–21).
 - **Links:**

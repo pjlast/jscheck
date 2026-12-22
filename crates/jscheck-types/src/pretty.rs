@@ -14,6 +14,10 @@ use crate::{Polarity, Prim, TypeArena, TypeData, TypeId, VarId};
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 enum DisplayType {
     Prim(Prim),
+    /// Numeric literal refinement, rendered as the literal value (`4`, `2.5`).
+    /// Unlike string/boolean literals, numeric literals are preserved in
+    /// user-facing output (see `docs/LITERAL_TYPES.md` §6).
+    LiteralNum(u64),
     Var(u32),
     Array(Box<DisplayType>),
     Promise(Box<DisplayType>),
@@ -235,7 +239,7 @@ fn collect_members_rec(
                 add(m, "(...unknown[]) => number", MemberKind::Method);
             }
         }
-        TypeData::Prim(Prim::Number) => {
+        TypeData::Prim(Prim::Number) | TypeData::LiteralNum(_) => {
             for m in [
                 "toFixed",
                 "toExponential",
@@ -398,6 +402,7 @@ fn collect_polarities(
         TypeData::Prim(_)
         | TypeData::LiteralStr(_)
         | TypeData::LiteralBool(_)
+        | TypeData::LiteralNum(_)
         | TypeData::Unknown
         | TypeData::Dynamic
         | TypeData::Never
@@ -434,6 +439,7 @@ impl<'a> Coalescer<'a> {
             // Widen string and boolean literal refinements in user-facing hover output.
             TypeData::LiteralStr(_) => DisplayType::Prim(Prim::String),
             TypeData::LiteralBool(_) => DisplayType::Prim(Prim::Boolean),
+            TypeData::LiteralNum(bits) => DisplayType::LiteralNum(*bits),
             TypeData::Unknown => DisplayType::Unknown,
             TypeData::Dynamic => DisplayType::Dynamic,
             TypeData::Never => DisplayType::Never,
@@ -693,6 +699,7 @@ fn contains_var(ty: &DisplayType, target: u32) -> bool {
         }
         DisplayType::Rec { var, body } => *var != target && contains_var(body, target),
         DisplayType::Prim(_)
+        | DisplayType::LiteralNum(_)
         | DisplayType::Class(_)
         | DisplayType::Unknown
         | DisplayType::Dynamic
@@ -777,6 +784,7 @@ fn assign_names(
             }
         }
         DisplayType::Prim(_)
+        | DisplayType::LiteralNum(_)
         | DisplayType::Class(_)
         | DisplayType::Unknown
         | DisplayType::Dynamic
@@ -803,6 +811,14 @@ fn canonical_type_var_name(index: usize) -> String {
 fn render(ty: &DisplayType, names: &HashMap<u32, String>, min_prec: u8) -> String {
     match ty {
         DisplayType::Prim(p) => p.as_str().to_string(),
+        DisplayType::LiteralNum(bits) => {
+            let value = f64::from_bits(*bits);
+            if value.fract() == 0.0 && value.abs() < 1e16 {
+                format!("{}", value as i64)
+            } else {
+                format!("{value}")
+            }
+        }
         DisplayType::Class(name) => name.clone(),
         DisplayType::Unknown => "unknown".to_string(),
         DisplayType::Dynamic => "Dynamic".to_string(),

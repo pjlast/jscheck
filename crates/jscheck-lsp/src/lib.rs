@@ -1232,7 +1232,7 @@ mod tests {
         assert!(
             main_diags.diagnostics[0]
                 .message
-                .contains("cannot call value of type `number`")
+                .contains("cannot call value of type `8080`")
         );
         assert_eq!(main_diags.diagnostics[0].range.start.line, 3);
 
@@ -1485,8 +1485,8 @@ mod tests {
         assert!(
             hints
                 .iter()
-                .any(|h| matches!(&h.label, InlayHintLabel::String(s) if s == ": number")),
-            "expected `: number` inlay hint on `total`, got: {hints:?}"
+                .any(|h| matches!(&h.label, InlayHintLabel::String(s) if s == ": 6")),
+            "expected `: 6` inlay hint on `total`, got: {hints:?}"
         );
 
         // 4. signatureHelp inside `add(total, 3)` at col 19 (2nd arg)
