@@ -103,10 +103,16 @@ implements none of them. Options:
 
 ### 3.2 Normalization rules (applied in `arena.literal_num`)
 
-- **Non-finite → not a literal.** `NaN` and `±Infinity` (e.g. `1e999`
-  overflows to `Infinity` in `f64`) fall back to `Prim::Number` at the
-  inference site. `NaN !== NaN` would break the value-equality invariant
-  everywhere else, and `Infinity` is better modeled as plain `number`.
+- **Non-finite values are literals too.** `NaN` and `±Infinity` (e.g.
+  `1e999` overflows to `Infinity`) are preserved as `LiteralNum` and
+  displayed as `NaN` / `Infinity` / `-Infinity`. They are valid JS with
+  defined semantics, so this is a display signal only — never a hard
+  error (Success Typing, §1.4). Bit equality stays sound as *type*
+  identity because all `NaN` bit patterns canonicalize to `f64::NAN` in
+  `literal_num`; guard evaluation must still special-case `NaN`
+  (`NaN !== NaN`, every comparison false) — see §4.3. (Revised after
+  Phase 1 shipped with a finite-only fallback; the original rationale —
+  `NaN !== NaN` — only applies to guard evaluation, not type identity.)
 - **`-0.0` → `0.0`.** JS `-0 === 0` is `true`; keeping distinct bit
   patterns for equal values would split leaves that must merge.
 - All other values are stored as-is. Equality is exact bit equality —
@@ -123,8 +129,9 @@ implements none of them. Options:
 ### 4.1 Arena (`crates/jscheck-types/src/arena.rs`)
 
 - Add `TypeData::LiteralNum(u64)` (bits) next to the other literals.
-- Add `pub fn literal_num(&mut self, value: f64) -> TypeId` (finite-only
-  contract documented; callers filter non-finite).
+- Add `pub fn literal_num(&mut self, value: f64) -> TypeId` (accepts
+  non-finite values; normalizes `-0.0` → `0.0` and all `NaN` payloads to
+  the canonical `f64::NAN` bits).
 - `type_level_rec` leaf arm: add `| TypeData::LiteralNum(_) => 0`.
 
 ### 4.2 Subtyping (`crates/jscheck-types/src/solver.rs`)
@@ -168,7 +175,7 @@ Evaluation rules (3-valued, same shape as `EqualsStr`):
 
 | Leaf | `EqualsNum { value, positive }` | `NumberCmp { op, value, _ }` |
 |---|---|---|
-| `LiteralNum(bits)` | `AlwaysTrue` iff `bits == value`, else `AlwaysFalse` (then flip by `positive`) | compare decoded `f64`s; `AlwaysTrue`/`AlwaysFalse` |
+| `LiteralNum(bits)` | `AlwaysTrue` iff `bits == value` **and the leaf is not `NaN`** (then flip by `positive`); `NaN` → `AlwaysFalse` | compare decoded `f64`s; `NaN` leaf or `NaN` value → `AlwaysFalse` |
 | `Prim::Number` | `Either` | `Either` — no literal refinement, cannot decide `>= 4` |
 | `Dynamic` / `Unknown` / `Error` | `Either` | `Either` |
 | anything else (`LiteralBool`, `LiteralStr`, `null`, …) | `AlwaysFalse` (flip by `positive`) | `AlwaysFalse` |
@@ -230,7 +237,8 @@ need the literal arms or one path will silently keep widening.
 
 ### 4.6 Inference of literals and operators (`infer/expr.rs`)
 
-- `Expression::NumericLiteral(n)` → `if n.value.is_finite() { literal_num(n.value) } else { number() }`.
+- `Expression::NumericLiteral(n)` → `literal_num(n.value)` (non-finite
+  included; see §3.2).
 - `UnaryOperator::UnaryNegation` / `UnaryPlus` on a `LiteralNum` argument
   → folded literal (negating `0.0` normalizes to `0.0`). Other unary ops
   keep returning `number()`.
@@ -242,8 +250,8 @@ need the literal arms or one path will silently keep widening.
 
 ### 4.7 Deferred operations (`solver.rs`)
 
-- `eval_add_pair`: `(LiteralNum(a), LiteralNum(b))` → `LiteralNum(a+b)` if
-  finite, else `Prim::Number`. `(LiteralNum, Prim::Number)` /
+- `eval_add_pair`: `(LiteralNum(a), LiteralNum(b))` → `LiteralNum(a+b)`
+  (non-finite results preserved, `NaN` canonicalized). `(LiteralNum, Prim::Number)` /
   `(Prim::Number, LiteralNum)` → `Prim::Number` (literal lost, honestly).
   Keep the string-dominance and `LiteralBool` arms untouched.
 - `GetProp` firing: the `Prim::Number` arm (array index) must also fire
@@ -299,8 +307,8 @@ Literal folding should reuse the deferred pattern:
 - Introduce `DeferredConstraint::NumericOp { op, lhs, rhs, out, span }` for
   the numeric-only ops (mirroring `Add`), folding only when *both* sides
   have a single literal leaf; mixed literal/number pairs yield `Prim::Number`.
-- Division/modulo by zero and overflow to `±Infinity`/`NaN` widen to
-  `Prim::Number` (per §3.2). `**` with fractional exponents, shifts, and
+- Division/modulo by zero and overflow to `±Infinity`/`NaN` fold to the
+  corresponding non-finite `LiteralNum` (per §3.2). `**` with fractional exponents, shifts, and
   bitwise ops follow JS semantics (bitwise ops coerce via `ToInt32` —
   fold only when both operands are integral and in range, else `number`).
 - **Termination:** deferred firing is bounded by the existing watcher /
@@ -421,6 +429,7 @@ Inline expectation fixtures in `crates/jscheck-infer/src/infer/tests.rs`:
   demand where the value is unknown stays silent (Success Typing).
 - **Termination:** recursive function returning `[f(n - 1) + 1]`;
   self-referential object with a numeric-literal field.
-- **Edge values:** `-0` → `0`, `1e999` → `number`, `0.1 + 0.2` ≠ `0.3`
+- **Edge values:** `-0` → `0`, `1e999` → `Infinity`, `-1e999` →
+  `-Infinity`, `1e999 + -1e999` → `NaN`, `0.1 + 0.2` ≠ `0.3`
   (assert both literal values, not equality), `if (n)` with `n: 0` →
   falsy branch, `if (n)` with `n: 2` → truthy branch.

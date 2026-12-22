@@ -2126,16 +2126,13 @@ impl Solver {
                 Some(self.arena.bigint())
             }
             // Numeric literal folding: two concrete literals produce the
-            // literal sum (if finite); a literal paired with a generic
-            // number loses the refinement honestly.
-            (TypeData::LiteralNum(a), TypeData::LiteralNum(b)) => {
-                let sum = f64::from_bits(*a) + f64::from_bits(*b);
-                if sum.is_finite() {
-                    Some(self.arena.literal_num(sum))
-                } else {
-                    Some(self.arena.number())
-                }
-            }
+            // literal sum, including non-finite results (`1e999 + -1e999`
+            // folds to the canonical `NaN` literal); a literal paired with
+            // a generic number loses the refinement honestly.
+            (TypeData::LiteralNum(a), TypeData::LiteralNum(b)) => Some(
+                self.arena
+                    .literal_num(f64::from_bits(*a) + f64::from_bits(*b)),
+            ),
             (TypeData::LiteralNum(_), TypeData::Prim(Prim::Number))
             | (TypeData::Prim(Prim::Number), TypeData::LiteralNum(_)) => Some(self.arena.number()),
             (

@@ -280,14 +280,24 @@ impl TypeArena {
         self.alloc(TypeData::LiteralBool(value))
     }
 
-    /// Create a numeric literal refinement for a finite `f64`. Callers must
-    /// filter non-finite values (`NaN`, `±Infinity`) to [`TypeArena::number`]
-    /// first: `NaN !== NaN` breaks value equality, and infinities are
-    /// better modeled as plain `number`. `-0.0` normalizes to `0.0` since
-    /// JS `-0 === 0`.
+    /// Create a numeric literal refinement for any `f64`, including
+    /// `NaN` and `±Infinity`. Preserving non-finite literals is deliberate:
+    /// they are valid JS with defined semantics (so never a diagnostic,
+    /// per Success Typing), but hovering `Infinity` instead of `number`
+    /// surfaces an overflowing literal like `1e999` while editing.
+    /// Normalization keeps bit equality sound as *type* identity: `-0.0`
+    /// becomes `0.0` (JS `-0 === 0`) and every `NaN` bit pattern collapses
+    /// to the canonical `f64::NAN` bits. Guard evaluation must still
+    /// special-case `NaN` (`NaN !== NaN`, all comparisons false) — see
+    /// `docs/LITERAL_TYPES.md` §4.3.
     pub fn literal_num(&mut self, value: f64) -> TypeId {
-        debug_assert!(value.is_finite());
-        let normalized = if value == 0.0 { 0.0 } else { value };
+        let normalized = if value.is_nan() {
+            f64::NAN
+        } else if value == 0.0 {
+            0.0
+        } else {
+            value
+        };
         self.alloc(TypeData::LiteralNum(normalized.to_bits()))
     }
 

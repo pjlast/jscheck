@@ -813,7 +813,15 @@ fn render(ty: &DisplayType, names: &HashMap<u32, String>, min_prec: u8) -> Strin
         DisplayType::Prim(p) => p.as_str().to_string(),
         DisplayType::LiteralNum(bits) => {
             let value = f64::from_bits(*bits);
-            if value.fract() == 0.0 && value.abs() < 1e16 {
+            if value.is_nan() {
+                "NaN".to_string()
+            } else if value.is_infinite() {
+                if value > 0.0 {
+                    "Infinity".to_string()
+                } else {
+                    "-Infinity".to_string()
+                }
+            } else if value.fract() == 0.0 && value.abs() < 1e16 {
                 format!("{}", value as i64)
             } else {
                 format!("{value}")

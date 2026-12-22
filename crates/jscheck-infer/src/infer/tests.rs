@@ -2943,7 +2943,16 @@ const negZero = -0;
 //    ^? 0
 
 const overflow = 1e999;
-//    ^? number
+//    ^? Infinity
+
+const negOverflow = -1e999;
+//    ^? -Infinity
+
+const nanFold = 1e999 + -1e999;
+//    ^? NaN
+
+const infPlus = 1e999 + 1;
+//    ^? Infinity
 
 const summed = 1 + 2;
 //    ^? 3

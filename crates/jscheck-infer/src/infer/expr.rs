@@ -36,13 +36,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 }
                 self.solver.arena.string()
             }
-            Expression::NumericLiteral(n) => {
-                if n.value.is_finite() {
-                    self.solver.arena.literal_num(n.value)
-                } else {
-                    self.solver.arena.number()
-                }
-            }
+            Expression::NumericLiteral(n) => self.solver.arena.literal_num(n.value),
             Expression::BooleanLiteral(b) => self.solver.arena.literal_bool(b.value),
             Expression::NullLiteral(_) => self.solver.arena.null(),
             Expression::BigIntLiteral(_) => self.solver.arena.bigint(),
@@ -1356,9 +1350,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     } else {
                         value
                     };
-                    if folded.is_finite() {
-                        return self.solver.arena.literal_num(folded);
-                    }
+                    return self.solver.arena.literal_num(folded);
                 }
                 self.solver.arena.number()
             }
