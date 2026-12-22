@@ -285,3 +285,13 @@ carry no blame labels yet.
   - Acceptance: `WebGLRenderer.js` reports zero diagnostics; a genuinely detached nested
     function (`const f = obj.method; f()` where `method` reads `this.x`) still errors, and
     the existing `this`-binding tests keep passing.
+
+## Literal Types (design scoped, not implemented)
+
+- [ ] **Numeric literal refinement (`LiteralNum`) + numeric guards** — Design in
+  [`docs/LITERAL_TYPES.md`](LITERAL_TYPES.md). `dependsOnString('option2')` should infer
+  `{ num: 4 }` (currently `{ num: number }`; string-guard pruning already works), and
+  `generateConst(4, …)` should prune to `number[]` via a decidable `>= 4` guard once
+  numeric literals and `NumberCmp`/`EqualsNum` guards exist. Phased: core `LiteralNum`,
+  `EqualsNum`, `NumberCmp`, arithmetic folding, then display-widening policy + `.d.ts`.
+  Strict-only equality extraction is mandatory (`true == 1` coercion).
