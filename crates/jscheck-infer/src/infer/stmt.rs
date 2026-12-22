@@ -8,8 +8,8 @@ use oxc_ast::ast::{
     ExportAllDeclaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind,
     ExportFromDeclaration, ExportNamedDeclaration, Expression, ForInStatement, ForOfStatement,
     ForStatement, ForStatementInit, ForStatementLeft, Function, IfStatement, ImportDeclaration,
-    ImportDeclarationSpecifier, MethodDefinitionKind, Statement, SwitchStatement, TryStatement,
-    VariableDeclaration, VariableDeclarationKind, WhileStatement,
+    ImportDeclarationSpecifier, LogicalOperator, MethodDefinitionKind, Statement, SwitchStatement,
+    TryStatement, VariableDeclaration, VariableDeclarationKind, WhileStatement,
 };
 use oxc_semantic::SymbolId;
 
@@ -274,11 +274,71 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         guard: GuardKind,
         span: Span,
     ) {
-        if self.symbols.get(&guard_sym) == base_symbols.get(&guard_sym) {
+        // `apply_narrow_facts` may already have rebound `guard_sym`. When the
+        // fact-narrowed type is still a lazy `Var` (e.g. a `GuardFilter` var for a
+        // truthiness fact), the full guard must still be applied — skipping it
+        // whenever the binding changed dropped disjunctive guards
+        // (`a && (b.x || b.y)`) whose only encoding is the fallback filter,
+        // leaving concrete leaves (e.g. a `string` call-site argument)
+        // unfiltered in the then-branch. When fact-narrowing produced a concrete
+        // type instead (e.g. `undefined` for `entry === undefined`), the guard is
+        // already exact, so preserve the previous skip.
+        let Some(&entry) = self.symbols.get(&guard_sym) else {
+            return;
+        };
+        if self.symbols.get(&guard_sym) != base_symbols.get(&guard_sym) {
+            let current_ty = self.resolve_entry(entry);
+            if !matches!(self.solver.arena.get(current_ty), TypeData::Var(_)) {
+                return;
+            }
+        }
+        let (_, filtered) = self.solver.arena.fresh_var(self.level, span);
+        self.solver
+            .add_deferred_guard_filter(scrutinee_ty, guard, filtered, span);
+        self.symbols.insert(guard_sym, BindingEntry::Mono(filtered));
+    }
+
+    /// Apply one `GuardFilter` per top-level `&&` conjunct of `test` that is a
+    /// single-scrutinee guard. Only sound for the then-branch (a conjunction is
+    /// true iff every conjunct is true); the else-branch implies only one
+    /// conjunct failed, so conjunct filters must not be negated there.
+    ///
+    /// This covers conditions `extract_branch_guard` rejects wholesale because
+    /// the conjuncts mention different symbols (e.g.
+    /// `typeLength >= 4 && value && (value.isMatrix2 || …)`), where `extract_facts`
+    /// can only narrow the decomposable conjuncts and the disjunctive one would
+    /// otherwise leave concrete leaves unfiltered. Each conjunct filter chains
+    /// on the current binding, so filters intersect instead of replacing each
+    /// other.
+    fn apply_conjunct_guard_filters(&mut self, test: &'a Expression<'a>, span: Span) {
+        fn conjuncts<'b>(expr: &'b Expression<'b>, out: &mut Vec<&'b Expression<'b>>) {
+            match unwrap_parens(expr) {
+                Expression::LogicalExpression(logical)
+                    if logical.operator == LogicalOperator::And =>
+                {
+                    conjuncts(&logical.left, out);
+                    conjuncts(&logical.right, out);
+                }
+                _ => out.push(expr),
+            }
+        }
+        let mut parts = Vec::new();
+        conjuncts(test, &mut parts);
+        for part in parts {
+            let Some((sym, guard)) = extract_branch_guard(part, &self.guard_ctx()) else {
+                continue;
+            };
+            let Some(&entry) = self.symbols.get(&sym) else {
+                continue;
+            };
+            let src_ty = self.resolve_entry(entry);
+            if matches!(self.solver.arena.get(src_ty), TypeData::Never) {
+                continue;
+            }
             let (_, filtered) = self.solver.arena.fresh_var(self.level, span);
             self.solver
-                .add_deferred_guard_filter(scrutinee_ty, guard, filtered, span);
-            self.symbols.insert(guard_sym, BindingEntry::Mono(filtered));
+                .add_deferred_guard_filter(src_ty, guard, filtered, span);
+            self.symbols.insert(sym, BindingEntry::Mono(filtered));
         }
     }
 
@@ -462,6 +522,8 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 guard.clone(),
                 span,
             );
+        } else {
+            self.apply_conjunct_guard_filters(&if_stmt.test, span);
         }
         let post_then_narrow = self.symbols.clone();
         self.infer_statement(&if_stmt.consequent);

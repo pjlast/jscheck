@@ -221,7 +221,7 @@ carry no blame labels yet.
     x.length : 0; if (n !== 0) { x.foo }` on opaque `x` stays clean, while
     `if (n !== 0) { undefined.foo }` still errors.
 
-- [ ] **Boolean-flag narrowing: `isMatrix2/3/4` implies `elements`**
+- [x] **Boolean-flag narrowing: `isMatrix2/3/4` implies `elements`** — Fixed: the root cause was not flag semantics but guard plumbing. `apply_fallback_guard_filter` was skipped whenever `apply_narrow_facts` had already rebound the scrutinee (dropping disjunctive guards), and multi-symbol `&&` conditions got no fallback filter at all. Now the full guard is applied when fact-narrowing left a lazy `Var`, and `apply_conjunct_guard_filters` applies per-conjunct filters on the then-branch when no whole-condition guard exists. Remaining precision gap: multi-symbol conditions still merge both branches' returns (`null | number[]`), so only the diagnostic is fixed, not return-type pruning. Regression test: `disjunctive_flag_guard_filters_concrete_leaves_in_then_branch`.
   - Diagnostic: `src/nodes/core/NodeBuilder.js:1702` — `cannot read property `map` of
     `undefined`` at `value.elements.map(…)` (blame label: "value of type `undefined`
     originated here" on `value.elements`).

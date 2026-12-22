@@ -2024,6 +2024,50 @@ const pm2 = pickMode("normal");
 }
 
 #[test]
+fn disjunctive_flag_guard_filters_concrete_leaves_in_then_branch() {
+    // Regression (Three.js `NodeBuilder.generateConst`): a disjunctive
+    // `isMatrix2 || isMatrix3 || isMatrix4` flag guard inside an `&&` chain
+    // must filter concrete call-site leaves (string/number/bool) out of the
+    // then-branch, so `value.elements` is not proved `undefined` there.
+    assert_inline(
+        r#"
+function extractElements(value) {
+  if (value && (value.isMatrix2 || value.isMatrix3 || value.isMatrix4)) {
+    return value.elements.map((x) => x);
+  }
+  return null;
+}
+const m1 = extractElements({ isMatrix3: true, elements: [1, 2] });
+//    ^? number[]
+const m2 = extractElements({ isMatrix2: true, elements: ["a"] });
+//    ^? string[]
+const plain = extractElements({ elements: [1, 2] });
+//    ^? null
+const strArg = extractElements("not a matrix");
+//    ^? null
+const numArg = extractElements(0);
+//    ^? null
+
+// Multi-symbol `&&`: the `typeLength >= 4` conjunct must not prevent the
+// disjunctive flag guard from filtering `value` (Three.js `generateConst`).
+function generateConst(typeLength, value) {
+  if (typeLength >= 4 && value && (value.isMatrix2 || value.isMatrix3 || value.isMatrix4)) {
+    return value.elements.map((x) => x);
+  }
+  return null;
+}
+const gc1 = generateConst(4, { isMatrix4: true, elements: [1, 2, 3] });
+//    ^? null | number[]
+const gc2 = generateConst(4, "not a matrix");
+//    ^? null
+const gc3 = generateConst(4, 0);
+//    ^? null
+// @no-error
+"#,
+    );
+}
+
+#[test]
 fn infers_conditional_short_circuit_and_optional_chaining() {
     assert_inline(
         r#"
