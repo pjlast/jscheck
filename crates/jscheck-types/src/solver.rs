@@ -916,9 +916,25 @@ impl Solver {
         self.fire_deferred_indexed(idx, &constraint);
     }
 
+    /// Apply a mutable array push to every concrete array currently reachable from `array`.
+    fn apply_array_push_now(&mut self, array: TypeId, elem: TypeId, span: Span) {
+        let mut targets = Vec::new();
+        let mut visited = HashSet::new();
+        self.collect_concrete_leaves(array, &mut targets, &mut visited);
+        for target in targets {
+            if let TypeData::Array(elem_cell) = *self.arena.get(target) {
+                self.constrain(elem, elem_cell, span);
+            }
+        }
+    }
+
     /// Register a mutable array push `array.push(elem)`.
     pub fn add_deferred_array_push(&mut self, array: TypeId, elem: TypeId, span: Span) {
         if self.deferred.len() >= MAX_DEFERRED_CONSTRAINTS {
+            // Budget exhausted: apply what is known now instead of silently dropping the push.
+            // Leaving a concrete element type in place could turn a widened runtime boundary
+            // into a provable primitive and emit a false hard error (Success Typing).
+            self.apply_array_push_now(array, elem, span);
             return;
         }
         let constraint = DeferredConstraint::ArrayPush { array, elem, span };
@@ -1350,14 +1366,7 @@ impl Solver {
                 self.apply_write_prop_now(base, prop, value, span);
             }
             DeferredConstraint::ArrayPush { array, elem, span } => {
-                let mut targets = Vec::new();
-                let mut visited = HashSet::new();
-                self.collect_concrete_leaves(array, &mut targets, &mut visited);
-                for target in targets {
-                    if let TypeData::Array(elem_cell) = *self.arena.get(target) {
-                        self.constrain(elem, elem_cell, span);
-                    }
-                }
+                self.apply_array_push_now(array, elem, span);
             }
             DeferredConstraint::DefaultParam {
                 src,
@@ -3701,6 +3710,33 @@ mod tests {
         assert!(
             rendered.contains("null") && rendered.contains("string"),
             "expected widened field, got `{rendered}`"
+        );
+    }
+
+    #[test]
+    fn deferred_budget_exhaustion_still_applies_array_pushes() {
+        let mut solver = Solver::new();
+        let span = Span::new(0, 12);
+
+        // Array element cell initially narrowed to `number`.
+        let (_, elem_cell) = solver.arena.fresh_var(0, span);
+        solver.constrain(solver.arena.number(), elem_cell, span);
+        let arr = solver.arena.array(elem_cell);
+
+        // Exhaust the deferred-registration budget with inert constraints.
+        let lhs = solver.arena.number();
+        let rhs = solver.arena.number();
+        for _ in 0..MAX_DEFERRED_CONSTRAINTS {
+            let (_, out) = solver.arena.fresh_var(0, span);
+            solver.add_deferred_add(lhs, rhs, out, span);
+        }
+
+        solver.add_deferred_array_push(arr, solver.arena.string(), span);
+
+        let rendered = crate::format_type(&solver.arena, elem_cell);
+        assert!(
+            rendered.contains("number") && rendered.contains("string"),
+            "expected widened element, got `{rendered}`"
         );
     }
 
