@@ -3035,3 +3035,307 @@ n();
 "#,
     );
 }
+
+fn array_with_tail(prefix: &str, tail: &str) -> String {
+    format!("[{prefix}, {tail}]")
+}
+
+fn repeat_prefix(entry: &str, count: usize) -> String {
+    std::iter::repeat_n(entry, count)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn distinct_prefix(count: usize) -> String {
+    (1..=count)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn choose_fixture(values: &str, call: &str, tail: &str) -> String {
+    format!(
+        r#"
+function choose(n) {{
+  if (n) return null;
+  return {{ ok: 1 }};
+}}
+const values = {values};
+{call}
+{tail}
+"#
+    )
+}
+
+#[test]
+fn truncated_64_leaf_guard_keeps_both_branches() {
+    // Repeated and distinct prefixes: the unseen trailing `0` must keep
+    // the else branch, with the exact union type at the call.
+    for prefix in [repeat_prefix("1", 64), distinct_prefix(64)] {
+        assert_inline(&choose_fixture(
+            &array_with_tail(&prefix, "0"),
+            "const result = choose(values[64]);\n//    ^? null | { ok: 1 }",
+            "const access = result.ok;\n// @no-error",
+        ));
+    }
+}
+
+#[test]
+fn complete_truthy_prefixes_still_prune_guard_and_error() {
+    // 63 and exactly-64 truthy leaves (plain and `+ 1`): complete, so
+    // the guard prunes and the `null` access is a genuine error.
+    for (count, call) in [
+        (63, "const access = choose(values[0]).ok;"),
+        (64, "const access = choose(values[0]).ok;"),
+        (64, "const access = choose(values[0] + 1).ok;"),
+    ] {
+        assert_inline(&choose_fixture(
+            &format!("[{}]", distinct_prefix(count)),
+            call,
+            "// @error: cannot read property `ok` of `null`",
+        ));
+    }
+}
+
+#[test]
+fn truncated_64_leaf_array_keeps_default_param_for_trailing_undefined() {
+    assert_inline(&format!(
+        r#"
+function pick(x = () => {{}}) {{
+  return x;
+}}
+const values = {};
+const picked = pick(values[64]);
+//    ^? 1 | (() => undefined)
+picked();
+// @no-error
+"#,
+        array_with_tail(&repeat_prefix("1", 64), "undefined")
+    ));
+}
+
+#[test]
+fn truncated_64_leaf_getprop_key_keeps_unseen_handler() {
+    assert_inline(&format!(
+        r#"
+const table = {{ bad: 1, good: () => {{}} }};
+const values = {};
+const result = table[values[64]];
+//    ^? 1 | Dynamic
+result();
+// @no-error
+"#,
+        array_with_tail(&repeat_prefix("'bad'", 64), "'good'")
+    ));
+}
+
+#[test]
+fn complete_getprop_key_still_errors_for_noncallable_handler() {
+    assert_inline(
+        r#"
+const table = { bad: 1, good: () => {} };
+const result = table["bad"];
+result();
+// @error: cannot call value of type `1`
+"#,
+    );
+}
+
+#[test]
+fn truncated_64_leaf_add_keeps_falsy_sum_branch() {
+    assert_inline(&choose_fixture(
+        &array_with_tail(&distinct_prefix(64), "-1"),
+        "const access = choose(values[64] + 1).ok;",
+        "// @no-error",
+    ));
+}
+
+#[test]
+fn truncated_64_leaf_prop_guard_keeps_both_branches() {
+    assert_inline(&format!(
+        r#"
+function check(o) {{
+  if (o.flag) return null;
+  return {{ ok: 1 }};
+}}
+const flags = {};
+const obj = {{ flag: flags[64] }};
+const result = check(obj);
+//    ^? null | {{ ok: 1 }}
+const access = result.ok;
+//    ^? 1
+// @no-error
+"#,
+        array_with_tail(&distinct_prefix(64), "0")
+    ));
+}
+
+#[test]
+fn default_param_isolation_across_call_sites() {
+    assert_inline(
+        r#"
+function pick(x = () => {}) {
+  return x;
+}
+pick(undefined)();
+// @no-error
+const bad = pick(1);
+bad();
+// @error: cannot call value of type `1`
+"#,
+    );
+}
+
+#[test]
+fn truncated_64_leaf_correlated_call_keeps_unseen_handler() {
+    assert_inline(&format!(
+        r#"
+const handlers = {{ bad: x => 1, good: x => () => {{}} }};
+const variants = {};
+const item = variants[64];
+const result = handlers[item.tag](item.v);
+result();
+// @no-error
+"#,
+        array_with_tail(
+            &repeat_prefix("{ tag: 'bad', v: 1 }", 64),
+            "{ tag: 'good', v: 0 }"
+        )
+    ));
+}
+
+#[test]
+fn truncated_64_leaf_array_push_widens_unseen_array() {
+    assert_inline(&format!(
+        r#"
+const last = [1];
+const arrays = {};
+const dest = arrays[64];
+dest.push(() => {{}});
+const result = last[1];
+result();
+// @no-error
+"#,
+        array_with_tail(&repeat_prefix("[1]", 64), "last")
+    ));
+}
+
+#[test]
+fn truncated_64_leaf_weak_write_widens_unseen_target() {
+    // The 65th target (`last`) is beyond the proof cap, but the weak
+    // write through `update` must still widen its field cell.
+    assert_inline(&format!(
+        r#"
+function update(item) {{
+  item.f = () => {{}};
+}}
+const last = {{ f: 1 }};
+const targets = {};
+update(targets[64]);
+const result = last.f;
+result();
+// @no-error
+"#,
+        array_with_tail(&repeat_prefix("{ f: 1 }", 64), "last")
+    ));
+}
+
+#[test]
+fn wrapped_getprop_truncation_widens_through_return_var() {
+    // The truncation fallback must propagate along the already-attached
+    // Var -> Var upper bound from `lookup`'s return var to the call site.
+    assert_inline(&format!(
+        r#"
+const t = {{ bad: 1, good: () => {{}} }};
+function lookup(k) {{
+  return t[k];
+}}
+const ks = {};
+const result = lookup(ks[64]);
+//    ^? 1 | Dynamic
+result();
+// @no-error
+"#,
+        array_with_tail(&repeat_prefix("'bad'", 64), "'good'")
+    ));
+}
+
+#[test]
+fn wrapped_dispatch_truncation_widens_through_return_var() {
+    assert_inline(&format!(
+        r#"
+const t = {{ bad: x => 1, good: x => () => {{}} }};
+function lookup(item) {{
+  return t[item.key](item.val);
+}}
+const ks = {};
+const result = lookup(ks[64]);
+//    ^? 1 | Dynamic
+result();
+// @no-error
+"#,
+        array_with_tail(
+            &repeat_prefix("{ key: 'bad', val: 1 }", 64),
+            "{ key: 'good', val: 0 }"
+        )
+    ));
+}
+
+#[test]
+fn wrapped_add_truncation_keeps_falsy_branch_through_wrapper() {
+    assert_inline(&format!(
+        r#"
+function choose(n) {{
+  if (n) return null;
+  return {{ ok: 1 }};
+}}
+function sum(i) {{
+  return i + 1;
+}}
+const xs = {};
+const result = choose(sum(xs[64]));
+//    ^? null | {{ ok: 1 }}
+const access = result.ok;
+// @no-error
+"#,
+        array_with_tail(&repeat_prefix("1", 64), "-1")
+    ));
+}
+
+#[test]
+fn guarded_callback_beyond_64_leaves_is_forwarded() {
+    // GuardFilter forwarding is uncapped: the 65th callback must reach
+    // the result (exact type, no Dynamic fallback).
+    for guard in ["if (x) return x;", "if (x !== undefined) return x;"] {
+        assert_inline(&format!(
+            r#"
+function pass(x) {{{guard} return 1;}}
+const xs = {};
+const result = pass(xs[64]);
+//    ^? 1 | (() => undefined)
+result();
+// @no-error
+"#,
+            array_with_tail(&repeat_prefix("1", 64), "() => {}")
+        ));
+    }
+}
+
+#[test]
+fn default_param_beyond_64_leaves_keeps_non_undefined_value() {
+    // A non-`undefined` 65th value must be forwarded precisely (no
+    // blanket default, no Dynamic), so `toFixed` stays callable.
+    assert_inline(&format!(
+        r#"
+function pick(x = null) {{
+  return x;
+}}
+const values = {};
+const result = pick(values[64]);
+//    ^? 1 | 2
+result.toFixed();
+// @no-error
+"#,
+        array_with_tail(&repeat_prefix("1", 64), "2")
+    ));
+}

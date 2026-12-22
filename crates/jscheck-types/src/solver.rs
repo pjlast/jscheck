@@ -9,6 +9,9 @@
 //! - Conflict recording follows the **Success Typing** philosophy (Lindahl & Sagonas, PPDP 2006).
 //! - The deferred-budget fallback for weak property writes is a project-specific extension
 //!   documented in `docs/REFERENCES.md` under "Deferred-Budget Fallback for Weak Property Writes".
+//! - Truncation-aware bounded leaf collection (explicit `truncated` reporting,
+//!   separate `undefined` existence query) is a project-specific extension
+//!   documented in `docs/REFERENCES.md` under "Truncation-Aware Leaf Collection".
 //!
 //! See `docs/REFERENCES.md` for full citations and links.
 
@@ -267,6 +270,10 @@ pub enum DeferredConstraint {
 /// termination on pathological cyclic or infinitely expanding inputs.
 const MAX_CONSTRAIN_DEPTH: u32 = 64;
 
+/// Exactly 64 distinct leaves form a complete observation. Only a further
+/// distinct leaf sets `CollectedLeaves::truncated`.
+const MAX_LEAF_COLLECTION: usize = 64;
+
 /// Maximum number of type nodes grafted per `GraftMap` before widening cleanly to `Unknown`
 /// (prevents exponential arena growth across deep diamond imports and large barrel files).
 const MAX_GRAFT_NODES: usize = 4_096;
@@ -322,6 +329,30 @@ pub struct Solver {
     /// resolves to the class constructor (e.g. `clone() { return new this.constructor(...); }`)
     /// without embedding a cyclic `constructor` field in every class instance object.
     class_ctors: BTreeMap<ClassId, TypeScheme>,
+}
+
+/// Which leaf classification a [`Solver::collect_leaves`] walk uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeafKind {
+    /// Every non-`Var`/`Union` node except `Never`/`Unknown` is a leaf.
+    Concrete,
+    /// Like `Concrete`, but `Unknown` is recorded as `saw_unknown`
+    /// instead of becoming a leaf (branch-pruning consumers).
+    Conditional,
+    /// Like `Conditional`, but `Dynamic`/`Error` also record
+    /// `saw_unknown` and empty `Var`/`Union` nodes do too (guard-value
+    /// consumers, where an opaque value may fail any predicate).
+    GuardValue,
+}
+
+/// Result of a capped leaf walk: distinct leaves in deterministic
+/// (depth-first, stored-order) discovery order, whether the walk was
+/// cut short at [`MAX_LEAF_COLLECTION`] (partial, never exhaustive),
+/// and whether an opaque/empty boundary was seen.
+struct CollectedLeaves {
+    leaves: Vec<TypeId>,
+    truncated: bool,
+    saw_unknown: bool,
 }
 
 impl Solver {
@@ -927,10 +958,10 @@ impl Solver {
 
     /// Apply a weak-update property write to every concrete object currently reachable from `base`.
     fn apply_write_prop_now(&mut self, base: TypeId, prop: &str, value: TypeId, span: Span) {
-        let mut targets = Vec::new();
-        let mut visited = HashSet::new();
-        self.collect_concrete_leaves(base, &mut targets, &mut visited);
-        for target in targets {
+        // Exhaustive (not 64-leaf-capped): a weak write must widen *every*
+        // reachable field cell, or an unseen target keeps a provable stale
+        // value (e.g. `1`) and downstream reads/calls falsely error.
+        for target in self.collect_all_concrete_leaves(base) {
             if let TypeData::Object { fields, .. } = self.arena.get(target).clone()
                 && let Some(&field_cell) = fields.get(prop)
             {
@@ -968,10 +999,10 @@ impl Solver {
 
     /// Apply a mutable array push to every concrete array currently reachable from `array`.
     fn apply_array_push_now(&mut self, array: TypeId, elem: TypeId, span: Span) {
-        let mut targets = Vec::new();
-        let mut visited = HashSet::new();
-        self.collect_concrete_leaves(array, &mut targets, &mut visited);
-        for target in targets {
+        // Exhaustive (not 64-leaf-capped): a push must widen *every*
+        // reachable element cell, or an unseen array keeps a provable
+        // element type and downstream reads/calls falsely error.
+        for target in self.collect_all_concrete_leaves(array) {
             if let TypeData::Array(elem_cell) = *self.arena.get(target) {
                 self.constrain(elem, elem_cell, span);
             }
@@ -1003,13 +1034,39 @@ impl Solver {
     /// re-fires as later lower bounds arrive, so a later `undefined` leaf still triggers it).
     /// See `docs/REFERENCES.md` §5 (Opaque-Boundary Default Initializers).
     pub fn has_undefined_lower_bound(&self, ty: TypeId) -> bool {
-        let mut leaves = Vec::new();
-        let mut has_unknown = false;
+        // Separate iterative existence query, deliberately not the capped
+        // leaf collector: `undefined` may sit beyond the leaf bound (e.g.
+        // after 64 distinct positive values), and a partial scan must not
+        // conclude "no undefined" and suppress a default. Work is bounded
+        // by the visited set (each reachable `Var`/`Union` node is expanded
+        // once, so cycles terminate) and the search stops at the first
+        // `undefined`. A `false` result means no `undefined` is reachable in
+        // the current graph; opaque (`Unknown`/`Dynamic`/`Error`) or unbound
+        // leaves are not `undefined`, so no default is invented for them —
+        // the deferred constraint re-fires if a concrete `undefined` bound
+        // arrives later. See `docs/REFERENCES.md` §5.
         let mut visited = HashSet::new();
-        self.collect_guard_value_leaves(ty, &mut leaves, &mut has_unknown, &mut visited);
-        leaves
-            .iter()
-            .any(|&leaf| matches!(self.arena.get(leaf), TypeData::Prim(crate::Prim::Undefined)))
+        let mut stack = vec![ty];
+        while let Some(current) = stack.pop() {
+            if !visited.insert(current) {
+                continue;
+            }
+            match self.arena.get(current) {
+                TypeData::Prim(crate::Prim::Undefined) => return true,
+                TypeData::Var(v) => {
+                    for &lb in self.arena.var(*v).lower_bounds.iter().rev() {
+                        stack.push(lb);
+                    }
+                }
+                TypeData::Union(ms) => {
+                    for &m in ms.iter().rev() {
+                        stack.push(m);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Register a default-parameter lower bound that fires only when `src` may be `undefined`.
@@ -1147,10 +1204,11 @@ impl Solver {
                 self.watch_vars_for_guard_rec(ty, inner, deferred_idx, seen, depth);
             }
             GuardKind::HasProp(prop) => {
-                let mut leaves = Vec::new();
-                let mut visited = HashSet::new();
-                self.collect_concrete_leaves(ty, &mut leaves, &mut visited);
-                for leaf in leaves {
+                // Exhaustive: a field cell on an unseen (>64) target
+                // must be watched so a late weak write wakes this
+                // constraint. Bounded by the visited set in the walk;
+                // `ty` itself stays watched and re-registers on wake.
+                for leaf in self.collect_all_concrete_leaves(ty) {
                     if let TypeData::Object { fields, .. } = self.arena.get(leaf).clone()
                         && let Some(&field_ty) = fields.get(prop)
                     {
@@ -1159,10 +1217,10 @@ impl Solver {
                 }
             }
             GuardKind::Prop { prop, inner } => {
-                let mut leaves = Vec::new();
-                let mut visited = HashSet::new();
-                self.collect_concrete_leaves(ty, &mut leaves, &mut visited);
-                for leaf in leaves {
+                // Exhaustive as in `HasProp`; recursion is bounded by
+                // `depth` and the `seen` set, so unseen nested fields
+                // are watched without unbounded traversal.
+                for leaf in self.collect_all_concrete_leaves(ty) {
                     if !seen.insert(leaf) {
                         continue;
                     }
@@ -1294,12 +1352,11 @@ impl Solver {
                 out,
                 span,
             } => {
-                let mut lhs_prims = Vec::new();
-                let mut rhs_prims = Vec::new();
-                let mut visited = HashSet::new();
-                self.collect_concrete_leaves(lhs, &mut lhs_prims, &mut visited);
-                visited.clear();
-                self.collect_concrete_leaves(rhs, &mut rhs_prims, &mut visited);
+                let lhs_collected = self.collect_leaves(LeafKind::Concrete, lhs);
+                let rhs_collected = self.collect_leaves(LeafKind::Concrete, rhs);
+                let lhs_prims = lhs_collected.leaves;
+                let rhs_prims = rhs_collected.leaves;
+                let truncated = lhs_collected.truncated || rhs_collected.truncated;
 
                 if lhs_prims.is_empty() && rhs_prims.is_empty() {
                     return;
@@ -1332,6 +1389,14 @@ impl Solver {
                         }
                     }
                 }
+                if truncated {
+                    // The observed pairs are a partial set: an unseen pair
+                    // (e.g. a falsy `0` beyond the leaf bound, or a string)
+                    // could change both the result and downstream guards.
+                    // Flow the observed pairs above, plus an explicit opaque
+                    // fallback so guards see uncertainty instead of proof.
+                    self.widen_out_for_truncation(out, span);
+                }
             }
             DeferredConstraint::GetProp {
                 base,
@@ -1339,9 +1404,9 @@ impl Solver {
                 out,
                 span,
             } => {
-                let mut key_leaves = Vec::new();
-                let mut visited = HashSet::new();
-                self.collect_concrete_leaves(key, &mut key_leaves, &mut visited);
+                let key_collected = self.collect_leaves(LeafKind::Concrete, key);
+                let key_leaves = key_collected.leaves;
+                let key_truncated = key_collected.truncated;
 
                 let mut saw_dynamic_string_key = false;
                 for k in key_leaves {
@@ -1357,9 +1422,11 @@ impl Solver {
                         }
                         TypeData::Prim(crate::Prim::Number) | TypeData::LiteralNum(_) => {
                             // Numeric dynamic index on an array (`arr[i]`).
-                            let mut base_leaves = Vec::new();
-                            let mut b_visited = HashSet::new();
-                            self.collect_concrete_leaves(base, &mut base_leaves, &mut b_visited);
+                            let base_collected = self.collect_leaves(LeafKind::Concrete, base);
+                            let base_leaves = base_collected.leaves;
+                            if base_collected.truncated {
+                                self.widen_out_for_truncation(out, span);
+                            }
                             for b in base_leaves {
                                 if let TypeData::Array(elem) = *self.arena.get(b) {
                                     self.constrain(elem, out, span);
@@ -1370,10 +1437,18 @@ impl Solver {
                     }
                 }
 
+                if key_truncated {
+                    // An unseen key (e.g. `'good'` beyond the bound) may
+                    // resolve to a different handler/value than any observed
+                    // key, so the observed lookups cannot prove the result.
+                    self.widen_out_for_truncation(out, span);
+                }
                 if saw_dynamic_string_key {
-                    let mut base_leaves = Vec::new();
-                    let mut b_visited = HashSet::new();
-                    self.collect_concrete_leaves(base, &mut base_leaves, &mut b_visited);
+                    let base_collected = self.collect_leaves(LeafKind::Concrete, base);
+                    let base_leaves = base_collected.leaves;
+                    if base_collected.truncated {
+                        self.widen_out_for_truncation(out, span);
+                    }
                     if base_leaves.is_empty() {
                         let dyn_ty = self.arena.dynamic();
                         self.constrain(dyn_ty, out, span);
@@ -1414,9 +1489,9 @@ impl Solver {
                 out,
                 span,
             } => {
-                let mut source_variants = Vec::new();
-                let mut visited = HashSet::new();
-                self.collect_concrete_leaves(source, &mut source_variants, &mut visited);
+                let source_collected = self.collect_leaves(LeafKind::Concrete, source);
+                let source_variants = source_collected.leaves;
+                let mut truncated = source_collected.truncated;
                 for variant in source_variants {
                     let TypeData::Object { fields, .. } = self.arena.get(variant).clone() else {
                         continue;
@@ -1429,9 +1504,9 @@ impl Solver {
                         .copied()
                         .unwrap_or_else(|| self.arena.undefined());
 
-                    let mut key_leaves = Vec::new();
-                    let mut k_visited = HashSet::new();
-                    self.collect_concrete_leaves(key_ty, &mut key_leaves, &mut k_visited);
+                    let key_collected = self.collect_leaves(LeafKind::Concrete, key_ty);
+                    let key_leaves = key_collected.leaves;
+                    truncated |= key_collected.truncated;
                     for k in key_leaves {
                         if let TypeData::LiteralStr(prop_name) = self.arena.get(k).clone() {
                             let call_expect = self.arena.func(vec![val_ty], out);
@@ -1441,6 +1516,13 @@ impl Solver {
                             self.constrain(table, req_obj, span);
                         }
                     }
+                }
+                if truncated {
+                    // An unseen variant/key may dispatch to a handler with a
+                    // different return type than every observed one, so the
+                    // observed demands cannot prove `out` (same fallback as
+                    // `GetProp`). Observed demands above are still applied.
+                    self.widen_out_for_truncation(out, span);
                 }
             }
             DeferredConstraint::WriteProp {
@@ -1470,10 +1552,13 @@ impl Solver {
                 out,
                 span,
             } => {
-                let mut leaves = Vec::new();
-                let mut visited = HashSet::new();
-                self.collect_concrete_leaves_with_origins(src, &mut leaves, &mut visited);
-                for (leaf, origin) in leaves {
+                // Value forwarding, like a weak write: walk *all*
+                // distinct reachable leaves (no 64 proof cap on
+                // forwarding; the nested guard proof itself stays
+                // capped) and flow each passing leaf with its origin.
+                // A capped scan here would drop a passing 65th leaf
+                // (e.g. a callback) and prove the result narrower.
+                for (leaf, origin) in self.collect_concrete_leaves_with_origins(src) {
                     if self.leaf_passes_guard(leaf, guard) {
                         self.constrain_with_origin(leaf, out, span, origin);
                     }
@@ -1487,18 +1572,12 @@ impl Solver {
                 out,
                 span,
             } => {
-                let mut leaves = Vec::new();
-                let mut saw_unknown = false;
-                let mut visited = HashSet::new();
-                self.collect_conditional_leaves(
-                    scrutinee,
-                    &mut leaves,
-                    &mut saw_unknown,
-                    &mut visited,
-                );
-                let mut need_then = saw_unknown;
-                let mut need_else = saw_unknown;
-                for leaf in leaves {
+                let collected = self.collect_leaves(LeafKind::Conditional, scrutinee);
+                // Truncation: unseen leaves may take either branch, so the
+                // partial leaf set cannot prune either side.
+                let mut need_then = collected.saw_unknown || collected.truncated;
+                let mut need_else = collected.saw_unknown || collected.truncated;
+                for leaf in collected.leaves {
                     let mut eval_visited = HashSet::new();
                     match self.eval_guard_on_leaf(leaf, guard, &mut eval_visited) {
                         GuardOutcome::AlwaysTrue => need_then = true,
@@ -1550,11 +1629,14 @@ impl Solver {
         let mut per_scrutinee: Vec<Vec<TypeId>> = Vec::with_capacity(guards.len());
         let mut any_unbound = false;
         for &(scrutinee, _) in guards {
-            let mut leaves = Vec::new();
-            let mut saw_unknown = false;
-            let mut visited = HashSet::new();
-            self.collect_conditional_leaves(scrutinee, &mut leaves, &mut saw_unknown, &mut visited);
-            if saw_unknown {
+            let collected = self.collect_leaves(LeafKind::Conditional, scrutinee);
+            if collected.truncated {
+                // A partial leaf set for one scrutinee cannot prove the
+                // conjunction or its negation over the unseen combinations.
+                return (true, true);
+            }
+            let leaves = collected.leaves;
+            if collected.saw_unknown {
                 // An `Unknown` scrutinee may satisfy or fail its guard.
                 return (true, true);
             }
@@ -1615,122 +1697,6 @@ impl Solver {
             }
         }
         (need_then, need_else)
-    }
-
-    fn collect_conditional_leaves(
-        &self,
-        ty: TypeId,
-        out: &mut Vec<TypeId>,
-        saw_unknown: &mut bool,
-        visited: &mut HashSet<TypeId>,
-    ) {
-        if out.len() >= 64 || !visited.insert(ty) {
-            return;
-        }
-        match self.arena.get(ty) {
-            TypeData::Var(v) => {
-                for &lb in &self.arena.var(*v).lower_bounds {
-                    self.collect_conditional_leaves(lb, out, saw_unknown, visited);
-                }
-            }
-            TypeData::Union(ms) => {
-                for &m in ms {
-                    self.collect_conditional_leaves(m, out, saw_unknown, visited);
-                }
-            }
-            TypeData::Never => {}
-            TypeData::Unknown => {
-                *saw_unknown = true;
-            }
-            _ => {
-                if !out.contains(&ty) {
-                    out.push(ty);
-                }
-            }
-        }
-    }
-
-    fn collect_guard_value_leaves(
-        &self,
-        ty: TypeId,
-        out: &mut Vec<TypeId>,
-        has_unknown: &mut bool,
-        visited: &mut HashSet<TypeId>,
-    ) {
-        if out.len() >= 64 || !visited.insert(ty) {
-            return;
-        }
-        match self.arena.get(ty) {
-            TypeData::Var(v) => {
-                let lowers = &self.arena.var(*v).lower_bounds;
-                if lowers.is_empty() {
-                    *has_unknown = true;
-                } else {
-                    for &lb in lowers {
-                        self.collect_guard_value_leaves(lb, out, has_unknown, visited);
-                    }
-                }
-            }
-            TypeData::Union(ms) => {
-                if ms.is_empty() {
-                    *has_unknown = true;
-                } else {
-                    for &m in ms {
-                        self.collect_guard_value_leaves(m, out, has_unknown, visited);
-                    }
-                }
-            }
-            TypeData::Never => {}
-            TypeData::Unknown | TypeData::Dynamic | TypeData::Error => {
-                *has_unknown = true;
-            }
-            _ => {
-                if !out.contains(&ty) {
-                    out.push(ty);
-                }
-            }
-        }
-    }
-
-    fn collect_concrete_leaves_with_origins(
-        &self,
-        ty: TypeId,
-        out: &mut Vec<(TypeId, Option<Span>)>,
-        visited: &mut HashSet<TypeId>,
-    ) {
-        if out.len() >= 64 || !visited.insert(ty) {
-            return;
-        }
-        match self.arena.get(ty) {
-            TypeData::Var(v) => {
-                let state = self.arena.var(*v);
-                for (i, &lb) in state.lower_bounds.iter().enumerate() {
-                    let edge_origin = state.lower_origins.get(i).copied().or(Some(state.origin));
-                    match self.arena.get(lb) {
-                        TypeData::Var(_) | TypeData::Union(_) => {
-                            self.collect_concrete_leaves_with_origins(lb, out, visited);
-                        }
-                        TypeData::Never | TypeData::Unknown => {}
-                        _ => {
-                            if !out.iter().any(|(t, _)| *t == lb) {
-                                out.push((lb, edge_origin));
-                            }
-                        }
-                    }
-                }
-            }
-            TypeData::Union(ms) => {
-                for &m in ms {
-                    self.collect_concrete_leaves_with_origins(m, out, visited);
-                }
-            }
-            TypeData::Never | TypeData::Unknown => {}
-            _ => {
-                if !out.iter().any(|(t, _)| *t == ty) {
-                    out.push((ty, None));
-                }
-            }
-        }
     }
 
     fn leaf_passes_guard(&self, leaf: TypeId, guard: &GuardKind) -> bool {
@@ -1876,16 +1842,14 @@ impl Solver {
                         if !visited.insert(leaf) {
                             return GuardOutcome::Either;
                         }
-                        let mut fl = Vec::new();
-                        let mut has_unk = false;
-                        self.collect_guard_value_leaves(
-                            field_ty,
-                            &mut fl,
-                            &mut has_unk,
-                            &mut HashSet::new(),
-                        );
+                        // Both flags force `Either`: an opaque leaf, or
+                        // truncation (unseen leaves may be `undefined`).
+                        let guard_collected = self.collect_leaves(LeafKind::GuardValue, field_ty);
+                        let fl = guard_collected.leaves;
+                        let has_unk = guard_collected.saw_unknown;
                         visited.remove(&leaf);
                         if !has_unk
+                            && !guard_collected.truncated
                             && !fl.is_empty()
                             && fl.iter().all(|&f| {
                                 !matches!(self.arena.get(f), TypeData::Prim(Prim::Undefined))
@@ -1973,15 +1937,13 @@ impl Solver {
                         if !visited.insert(leaf) {
                             return GuardOutcome::Either;
                         }
-                        let mut fl = Vec::new();
-                        let mut has_unk = false;
-                        self.collect_guard_value_leaves(
-                            field_ty,
-                            &mut fl,
-                            &mut has_unk,
-                            &mut HashSet::new(),
-                        );
-                        let outcome = if has_unk || fl.is_empty() {
+                        // Both flags force `Either`: an opaque leaf, or
+                        // truncation (unseen leaves may be `undefined` /
+                        // falsy).
+                        let guard_collected = self.collect_leaves(LeafKind::GuardValue, field_ty);
+                        let fl = guard_collected.leaves;
+                        let has_unk = guard_collected.saw_unknown;
+                        let outcome = if has_unk || guard_collected.truncated || fl.is_empty() {
                             GuardOutcome::Either
                         } else {
                             let mut saw_true = false;
@@ -2084,32 +2046,141 @@ impl Solver {
         }
     }
 
-    fn collect_concrete_leaves(
-        &self,
-        ty: TypeId,
-        out: &mut Vec<TypeId>,
-        visited: &mut HashSet<TypeId>,
-    ) {
-        if out.len() >= 64 || !visited.insert(ty) {
-            return;
+    /// Shared iterative, cycle-safe walk over `Var` lower bounds and
+    /// `Union` members, collecting up to [`MAX_LEAF_COLLECTION`] distinct
+    /// leaves. Unlike recursive collectors, stack depth is O(1) and each
+    /// node is visited once; containers are always fully expanded (only
+    /// leaf additions are capped), so 64 leaves followed by `Never` /
+    /// duplicate / cyclic nodes stay complete. `truncated` is set only
+    /// when a new leaf would exceed the cap. Proof consumers must treat
+    /// `truncated` as uncertainty; effect consumers use
+    /// [`Solver::collect_all_concrete_leaves`] instead.
+    fn collect_leaves(&self, kind: LeafKind, root: TypeId) -> CollectedLeaves {
+        let mut result = CollectedLeaves {
+            leaves: Vec::new(),
+            truncated: false,
+            saw_unknown: false,
+        };
+        let mut visited = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(current) = stack.pop() {
+            if !visited.insert(current) {
+                continue;
+            }
+            match self.arena.get(current) {
+                TypeData::Var(v) => {
+                    let state = self.arena.var(*v);
+                    if state.lower_bounds.is_empty() && kind == LeafKind::GuardValue {
+                        result.saw_unknown = true;
+                    }
+                    for &lb in state.lower_bounds.iter().rev() {
+                        stack.push(lb);
+                    }
+                }
+                TypeData::Union(ms) => {
+                    if ms.is_empty() && kind == LeafKind::GuardValue {
+                        result.saw_unknown = true;
+                    }
+                    for &m in ms.iter().rev() {
+                        stack.push(m);
+                    }
+                }
+                TypeData::Never => {}
+                TypeData::Unknown => {
+                    if kind != LeafKind::Concrete {
+                        result.saw_unknown = true;
+                    }
+                }
+                TypeData::Dynamic | TypeData::Error if kind == LeafKind::GuardValue => {
+                    result.saw_unknown = true;
+                }
+                // Single catch-all leaf cap (`Dynamic`/`Error` for other
+                // kinds, plus every concrete leaf). `truncated` and
+                // `saw_unknown` stay distinct: truncation is not an
+                // opaque boundary, and must not overwrite `saw_unknown`.
+                _ => {
+                    if result.leaves.len() >= MAX_LEAF_COLLECTION {
+                        result.truncated = true;
+                        return result;
+                    }
+                    result.leaves.push(current);
+                }
+            }
         }
-        match self.arena.get(ty) {
-            TypeData::Var(v) => {
-                for &lb in &self.arena.var(*v).lower_bounds {
-                    self.collect_concrete_leaves(lb, out, visited);
+        result
+    }
+
+    /// Exhaustive, origin-preserving leaf walk shared by *effects*
+    /// (weak writes, array pushes), `GuardFilter` forwarding, and
+    /// guard-watcher registration. Unlike [`Solver::collect_leaves`]
+    /// there is no 64-leaf proof cap: every distinct reachable concrete
+    /// leaf is returned, in discovery order. Bounded only by the visited
+    /// set (each node expanded once), so it terminates on cyclic graphs
+    /// and reaches targets beyond any proof cap. A leaf that is a direct
+    /// lower bound of a `Var` carries that edge's provenance `Span`;
+    /// leaves reached through `Union` members or the root carry `None`.
+    fn collect_concrete_leaves_with_origins(&self, root: TypeId) -> Vec<(TypeId, Option<Span>)> {
+        let mut out: Vec<(TypeId, Option<Span>)> = Vec::new();
+        let mut visited = HashSet::new();
+        // Stack entries carry the origin to attach if this node is a leaf.
+        let mut stack: Vec<(TypeId, Option<Span>)> = vec![(root, None)];
+        while let Some((current, origin)) = stack.pop() {
+            if !visited.insert(current) {
+                continue;
+            }
+            match self.arena.get(current) {
+                TypeData::Var(v) => {
+                    // Borrow (no clone) and push EVERY lower bound in
+                    // reverse stored order, carrying its edge origin;
+                    // classification happens only on pop, so discovery
+                    // order and origins are preserved exactly.
+                    let state = self.arena.var(*v);
+                    for (i, &lb) in state.lower_bounds.iter().enumerate().rev() {
+                        let edge_origin =
+                            state.lower_origins.get(i).copied().or(Some(state.origin));
+                        stack.push((lb, edge_origin));
+                    }
+                }
+                TypeData::Union(ms) => {
+                    for &m in ms.iter().rev() {
+                        stack.push((m, None));
+                    }
+                }
+                TypeData::Never | TypeData::Unknown => {}
+                _ => out.push((current, origin)),
+            }
+        }
+        out
+    }
+
+    /// Exhaustive leaf IDs for mutation targets and field watchers.
+    fn collect_all_concrete_leaves(&self, root: TypeId) -> impl Iterator<Item = TypeId> + use<> {
+        self.collect_concrete_leaves_with_origins(root)
+            .into_iter()
+            .map(|(leaf, _)| leaf)
+    }
+
+    /// Truncation-only fallback for computed outputs (`Add`, `GetProp`,
+    /// `CorrelatedCall`): widen `out` to `Dynamic`, carrying it along
+    /// *already attached* `Var` -> `Var` upper bounds. The plain
+    /// `(Dynamic, Var)` arm records the lower bound but does not forward
+    /// to existing uppers, so a `Dynamic` on an intermediate return var
+    /// would be lost before the call-site var. The visited set breaks
+    /// cycles in the upper-bound graph.
+    fn widen_out_for_truncation(&mut self, out: TypeId, span: Span) {
+        let dyn_ty = self.arena.dynamic();
+        let mut visited = HashSet::new();
+        let mut stack = vec![out];
+        while let Some(current) = stack.pop() {
+            if !visited.insert(current) {
+                continue;
+            }
+            if let TypeData::Var(v) = *self.arena.get(current) {
+                for &upper in self.arena.var(v).upper_bounds.iter().rev() {
+                    stack.push(upper);
                 }
             }
-            TypeData::Union(ms) => {
-                for &m in ms {
-                    self.collect_concrete_leaves(m, out, visited);
-                }
-            }
-            TypeData::Never | TypeData::Unknown => {}
-            _ => {
-                if !out.contains(&ty) {
-                    out.push(ty);
-                }
-            }
+            self.constrain(dyn_ty, current, span);
         }
     }
 
@@ -4140,5 +4211,295 @@ mod tests {
         let call3 = dst.arena.func(vec![arg3], r3);
         dst.constrain(inst3, call3, span);
         assert_eq!(crate::format_type(&dst.arena, r3), "number | null");
+    }
+
+    fn literal_num_union(solver: &mut Solver, values: &[f64]) -> TypeId {
+        let members: Vec<TypeId> = values
+            .iter()
+            .map(|&v| solver.arena.literal_num(v))
+            .collect();
+        solver.arena.union(members)
+    }
+
+    #[test]
+    fn has_undefined_lower_bound_finds_undefined_beyond_64_leaves_and_in_cycles() {
+        let mut solver = Solver::new();
+        let span = Span::new(0, 12);
+        // 64 distinct truthy literals then `undefined`, in either order.
+        let vals: Vec<f64> = (1..=64).map(|n| n as f64).collect();
+        let mut members = vals
+            .iter()
+            .map(|&v| solver.arena.literal_num(v))
+            .collect::<Vec<_>>();
+        members.push(solver.arena.undefined());
+        let union_fwd = solver.arena.union(members);
+        assert!(solver.has_undefined_lower_bound(union_fwd));
+        let mut members_rev = vec![solver.arena.undefined()];
+        members_rev.extend((1..=64).map(|n| solver.arena.literal_num(n as f64)));
+        let union_rev = solver.arena.union(members_rev);
+        assert!(solver.has_undefined_lower_bound(union_rev));
+        // Exactly 64 truthy leaves (complete): no undefined.
+        let vals64: Vec<f64> = (1..=64).map(|n| n as f64).collect();
+        let union64 = literal_num_union(&mut solver, &vals64);
+        assert!(!solver.has_undefined_lower_bound(union64));
+        // 65 truthy leaves, none undefined: still false (no blind default).
+        let vals65: Vec<f64> = (1..=65).map(|n| n as f64).collect();
+        let union65 = literal_num_union(&mut solver, &vals65);
+        assert!(!solver.has_undefined_lower_bound(union65));
+        // Opaque / unbound do not count as undefined.
+        assert!(!solver.has_undefined_lower_bound(solver.arena.unknown()));
+        assert!(!solver.has_undefined_lower_bound(solver.arena.dynamic()));
+        // Real cycle built only with `var_mut`: `cyc` lists itself as
+        // its FIRST lower bound, then the 64-leaf union, then
+        // `undefined`. The walk must visit (and skip) the cycle before
+        // reaching `undefined`, not short-circuit past it.
+        let leaf64: Vec<TypeId> = (1..=64u32)
+            .map(|n| solver.arena.literal_num(n as f64))
+            .collect();
+        let cyc_union = solver.arena.union(leaf64);
+        let undef = solver.arena.undefined();
+        let (cyc_id, cyc) = solver.arena.fresh_var(0, span);
+        {
+            let state = solver.arena.var_mut(cyc_id);
+            for lb in [cyc, cyc_union, undef] {
+                state.lower_bounds.push(lb);
+                state.lower_origins.push(span);
+            }
+        }
+        assert!(solver.has_undefined_lower_bound(cyc));
+        // Negative: same shape but no `undefined` — the cycle alone
+        // must not make the query spuriously true.
+        let (neg_id, neg) = solver.arena.fresh_var(0, span);
+        {
+            let state = solver.arena.var_mut(neg_id);
+            for lb in [neg, cyc_union] {
+                state.lower_bounds.push(lb);
+                state.lower_origins.push(span);
+            }
+        }
+        assert!(!solver.has_undefined_lower_bound(neg));
+        // Actual deep chain (200 vars linked only via `var_mut`
+        // lower bounds, no `constrain` flattening) ending in `undefined`.
+        let mut chain: Vec<(VarId, TypeId)> = Vec::with_capacity(200);
+        for _ in 0..200 {
+            chain.push(solver.arena.fresh_var(0, span));
+        }
+        for (i, (vid, _)) in chain.iter().enumerate() {
+            let next = if i + 1 < chain.len() {
+                chain[i + 1].1
+            } else {
+                undef
+            };
+            let state = solver.arena.var_mut(*vid);
+            state.lower_bounds.push(next);
+            state.lower_origins.push(span);
+        }
+        let head = chain[0].1;
+        assert!(solver.has_undefined_lower_bound(head));
+        // `collect_leaves` on the same deep chain: single leaf, not truncated.
+        let collected = solver.collect_leaves(LeafKind::Concrete, head);
+        assert!(!collected.truncated);
+        assert_eq!(collected.leaves.len(), 1);
+        assert!(matches!(
+            solver.arena.get(collected.leaves[0]),
+            TypeData::Prim(crate::Prim::Undefined)
+        ));
+    }
+
+    #[test]
+    fn truncated_conditional_flow_keeps_both_branches_but_64_prunes() {
+        let mut solver = Solver::new();
+        let span = Span::new(0, 12);
+        // Complete: 63 truthy literals -> then branch only.
+        let vals63: Vec<f64> = (1..=63).map(|n| n as f64).collect();
+        let union63 = literal_num_union(&mut solver, &vals63);
+        let (_, out63) = solver.arena.fresh_var(0, span);
+        solver.add_deferred_conditional_flow(
+            union63,
+            GuardKind::Truthy,
+            solver.arena.number(),
+            solver.arena.null(),
+            out63,
+            span,
+        );
+        assert_eq!(crate::format_type(&solver.arena, out63), "number");
+        // Exactly 64 truthy literals -> still complete, then only.
+        let vals64: Vec<f64> = (1..=64).map(|n| n as f64).collect();
+        let union64 = literal_num_union(&mut solver, &vals64);
+        let (_, out64) = solver.arena.fresh_var(0, span);
+        solver.add_deferred_conditional_flow(
+            union64,
+            GuardKind::Truthy,
+            solver.arena.number(),
+            solver.arena.null(),
+            out64,
+            span,
+        );
+        assert_eq!(crate::format_type(&solver.arena, out64), "number");
+        // 65 leaves: 64 truthy then `0` (falsy, unseen) -> both branches.
+        let mut vals65: Vec<f64> = (1..=64).map(|n| n as f64).collect();
+        vals65.push(0.0);
+        let union65 = literal_num_union(&mut solver, &vals65);
+        let (_, out65) = solver.arena.fresh_var(0, span);
+        solver.add_deferred_conditional_flow(
+            union65,
+            GuardKind::Truthy,
+            solver.arena.number(),
+            solver.arena.null(),
+            out65,
+            span,
+        );
+        let rendered = crate::format_type(&solver.arena, out65);
+        assert!(
+            rendered.contains("number") && rendered.contains("null"),
+            "expected both branches, got `{rendered}`"
+        );
+        // Late bound: register first, then add a falsy bound after the leaf
+        // bound was already passed by an earlier firing.
+        let (_, scrut) = solver.arena.fresh_var(0, span);
+        let (_, late_out) = solver.arena.fresh_var(0, span);
+        solver.add_deferred_conditional_flow(
+            scrut,
+            GuardKind::Truthy,
+            solver.arena.number(),
+            solver.arena.null(),
+            late_out,
+            span,
+        );
+        let scrut_union = literal_num_union(&mut solver, &vals64);
+        solver.constrain(scrut_union, scrut, span);
+        // A later bound arrives via the watcher; the deferred constraint
+        // re-fires and must not have permanently pruned `else`.
+        let zero_ty = solver.arena.literal_num(0.0);
+        solver.constrain(zero_ty, scrut, span);
+        let late = crate::format_type(&solver.arena, late_out);
+        assert!(
+            late.contains("number") && late.contains("null"),
+            "late falsy bound must restore else branch, got `{late}`"
+        );
+    }
+
+    #[test]
+    fn guard_filter_forwards_all_leaves_beyond_64_with_origins() {
+        let mut solver = Solver::new();
+        let span = Span::new(0, 12);
+        // 64 truthy literals, then falsy `0`, then a callback as the 66th
+        // lower bound: forwarding is uncapped, so the callback must reach
+        // `out` (with its origin) and `0` must be filtered out.
+        let callback = solver.arena.func(vec![], solver.arena.undefined());
+        let truthy: Vec<TypeId> = (1..=64u32)
+            .map(|n| solver.arena.literal_num(n as f64))
+            .collect();
+        let zero = solver.arena.literal_num(0.0);
+        let (src_id, src) = solver.arena.fresh_var(0, span);
+        {
+            let state = solver.arena.var_mut(src_id);
+            for (n, &leaf) in truthy.iter().enumerate() {
+                state.lower_bounds.push(leaf);
+                state
+                    .lower_origins
+                    .push(Span::new((n + 2) as u32, (n + 3) as u32));
+            }
+            state.lower_bounds.push(zero);
+            state.lower_origins.push(Span::new(65, 66));
+            state.lower_bounds.push(callback);
+            state.lower_origins.push(Span::new(66, 67));
+        }
+        let leaves = solver.collect_concrete_leaves_with_origins(src);
+        assert_eq!(leaves.len(), 66);
+        assert_eq!(leaves[0].1, Some(Span::new(2, 3)));
+        assert_eq!(leaves.last().unwrap(), &(callback, Some(Span::new(66, 67))));
+        let (out_id, out) = solver.arena.fresh_var(0, span);
+        solver.add_deferred_guard_filter(src, GuardKind::Truthy, out, span);
+        let out_state = solver.arena.var(out_id);
+        assert!(
+            out_state.lower_bounds.contains(&callback),
+            "65th+ passing leaf must be forwarded, got lowers {:?}",
+            out_state.lower_bounds
+        );
+        assert_eq!(out_state.lower_bounds.len(), 65);
+        assert!(!out_state.lower_bounds.contains(&zero));
+        assert_eq!(out_state.lower_origins.last(), Some(&Span::new(66, 67)));
+        assert!(
+            !crate::format_type(&solver.arena, out).contains("Dynamic"),
+            "precise forwarding must not fall back to Dynamic"
+        );
+        // Prop guard: field union of 64 truthy literals then falsy `0`;
+        // evaluation must be Either, not AlwaysTrue.
+        let mut field_members: Vec<TypeId> = (1..=64)
+            .map(|n| solver.arena.literal_num(n as f64))
+            .collect();
+        field_members.push(solver.arena.literal_num(0.0));
+        let mut fields = BTreeMap::new();
+        fields.insert("flag".to_string(), solver.arena.union(field_members));
+        let obj = solver.arena.object(fields, false);
+        let mut visited = HashSet::new();
+        assert_eq!(
+            solver.eval_guard_on_leaf(
+                obj,
+                &GuardKind::prop("flag", GuardKind::Truthy),
+                &mut visited
+            ),
+            GuardOutcome::Either
+        );
+    }
+
+    #[test]
+    fn origins_collector_is_exhaustive_and_dedups() {
+        let mut solver = Solver::new();
+        let span = Span::new(0, 12);
+        // 65 direct `Var` lower bounds: the exhaustive walk returns all
+        // of them, in discovery order, with their edge origins.
+        let leaf65: Vec<TypeId> = (1..=65u32)
+            .map(|n| solver.arena.literal_num(n as f64))
+            .collect();
+        let (vid, vty) = solver.arena.fresh_var(0, span);
+        {
+            let state = solver.arena.var_mut(vid);
+            for (n, &leaf) in leaf65.iter().enumerate() {
+                state.lower_bounds.push(leaf);
+                state
+                    .lower_origins
+                    .push(Span::new((n + 1) as u32, (n + 2) as u32));
+            }
+        }
+        let leaves = solver.collect_concrete_leaves_with_origins(vty);
+        assert_eq!(leaves.len(), 65);
+        assert_eq!(leaves[0].1, Some(Span::new(1, 2)));
+        assert_eq!(leaves.last().unwrap().1, Some(Span::new(65, 66)));
+        // 64 distinct lowers + a duplicate of the first + `Never`: the
+        // duplicate and `Never` must not exhaust the cap.
+        let leaf64: Vec<TypeId> = (1..=64u32)
+            .map(|n| solver.arena.literal_num(n as f64))
+            .collect();
+        let dup = leaf64[0]; // same node reachable via a second edge
+        let never = solver.arena.never();
+        let (vid2, vty2) = solver.arena.fresh_var(0, span);
+        {
+            let state = solver.arena.var_mut(vid2);
+            for &leaf in &leaf64 {
+                state.lower_bounds.push(leaf);
+                state.lower_origins.push(span);
+            }
+            state.lower_bounds.push(dup);
+            state.lower_origins.push(span);
+            state.lower_bounds.push(never);
+            state.lower_origins.push(span);
+        }
+        let leaves2 = solver.collect_concrete_leaves_with_origins(vty2);
+        assert_eq!(leaves2.len(), 64, "duplicate + Never add no new leaves");
+        // Shared walk: 64 truthy leaves followed by duplicates and `Never`
+        // stay complete, so a conditional still prunes to the then branch.
+        let mut members: Vec<TypeId> = (1..=64)
+            .map(|n| solver.arena.literal_num(n as f64))
+            .collect();
+        members.push(members[0]); // same node, second occurrence
+        members.push(solver.arena.never());
+        let scrut = solver.arena.union(members);
+        let then_ty = solver.arena.number();
+        let else_ty = solver.arena.null();
+        let (_, out) = solver.arena.fresh_var(0, span);
+        solver.add_deferred_conditional_flow(scrut, GuardKind::Truthy, then_ty, else_ty, out, span);
+        assert_eq!(crate::format_type(&solver.arena, out), "number");
     }
 }
