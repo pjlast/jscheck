@@ -221,8 +221,11 @@ pub enum DeferredConstraint {
         out: TypeId,
         span: Span,
     },
-    /// JavaScript default-parameter lowering: contribute `default` to `out` only once `src`
-    /// receives a concrete argument or an explicit `undefined`. Opaque `Unknown`/`Dynamic`
+    /// JavaScript default-parameter lowering: contribute `default` to `out` only when `src`
+    /// may actually be `undefined` — i.e. a concrete `undefined` leaf is observable among its
+    /// lower bounds (explicit `undefined`, a missing argument, or a union containing
+    /// `undefined`). A provably non-`undefined` argument (e.g. `"hi"`) never triggers the
+    /// default, matching `if (x === undefined) { x = default; }`. Opaque `Unknown`/`Dynamic`
     /// arguments and still-unconstrained inference variables must keep the parameter open.
     ///
     /// See `docs/REFERENCES.md` §5 (Opaque-Boundary Default Initializers).
@@ -925,20 +928,25 @@ impl Solver {
         self.fire_deferred_indexed(idx, &constraint);
     }
 
-    /// True when `ty` has at least one concrete lower bound after ignoring opaque boundaries.
+    /// True when a concrete `undefined` leaf is observable among `ty`'s lower bounds.
     ///
-    /// Used by [`DeferredConstraint::DefaultParam`]: an argument that is still `Unknown`,
-    /// `Dynamic`, or an unconstrained inference variable must not acquire the default's concrete
-    /// lower bound. See `docs/REFERENCES.md` §5 (Opaque-Boundary Default Initializers).
-    pub fn has_concrete_lower_bound(&self, ty: TypeId) -> bool {
+    /// Used by [`DeferredConstraint::DefaultParam`]: a default initializer only applies when
+    /// the incoming value `=== undefined`, so a provably non-`undefined` argument must not
+    /// acquire the default's type, and an argument that is still `Unknown`, `Dynamic`, or an
+    /// unconstrained inference variable must keep the parameter open (the deferred constraint
+    /// re-fires as later lower bounds arrive, so a later `undefined` leaf still triggers it).
+    /// See `docs/REFERENCES.md` §5 (Opaque-Boundary Default Initializers).
+    pub fn has_undefined_lower_bound(&self, ty: TypeId) -> bool {
         let mut leaves = Vec::new();
         let mut has_unknown = false;
         let mut visited = HashSet::new();
         self.collect_guard_value_leaves(ty, &mut leaves, &mut has_unknown, &mut visited);
-        !leaves.is_empty()
+        leaves
+            .iter()
+            .any(|&leaf| matches!(self.arena.get(leaf), TypeData::Prim(crate::Prim::Undefined)))
     }
 
-    /// Register a default-parameter lower bound that fires only when `src` has a concrete argument.
+    /// Register a default-parameter lower bound that fires only when `src` may be `undefined`.
     pub fn add_deferred_default_param(
         &mut self,
         src: TypeId,
@@ -1357,7 +1365,7 @@ impl Solver {
                 out,
                 span,
             } => {
-                if self.has_concrete_lower_bound(src) {
+                if self.has_undefined_lower_bound(src) {
                     self.constrain(default, out, span);
                 }
             }
@@ -3697,7 +3705,7 @@ mod tests {
     }
 
     #[test]
-    fn default_param_deferred_constraint_distinguishes_concrete_and_opaque_arguments() {
+    fn default_param_deferred_constraint_only_fires_on_undefined() {
         let mut solver = Solver::new();
         let span = Span::new(0, 12);
 
@@ -3711,24 +3719,33 @@ mod tests {
             body: solver.arena.func(vec![x], ret),
         };
 
-        // A concrete argument keeps the default as a lower bound, polymorphically per call site.
-        let inst_string = solver.instantiate(scheme, 0);
-        let (_, out_string) = solver.arena.fresh_var(0, span);
-        let arg_string = solver.arena.string();
-        let call_string = solver.arena.func(vec![arg_string], out_string);
-        solver.constrain(inst_string, call_string, span);
-        assert_eq!(
-            crate::format_type(&solver.arena, out_string),
-            "number | string"
-        );
+        let call_with = |solver: &mut Solver, args: Vec<TypeId>| {
+            let inst = solver.instantiate(scheme, 0);
+            let (_, out) = solver.arena.fresh_var(0, span);
+            let call = solver.arena.func(args, out);
+            solver.constrain(inst, call, span);
+            crate::format_type(&solver.arena, out)
+        };
+
+        // A provably non-`undefined` argument never triggers the default, per call site.
+        let string_arg = solver.arena.string();
+        assert_eq!(call_with(&mut solver, vec![string_arg]), "string");
+        // `null` is not `undefined`, so the default does not apply either.
+        let null_arg = solver.arena.null();
+        assert_eq!(call_with(&mut solver, vec![null_arg]), "null");
+        // Explicit `undefined` and a missing argument trigger the default.
+        let undef_arg = solver.arena.undefined();
+        assert_eq!(call_with(&mut solver, vec![undef_arg]), "number");
+        assert_eq!(call_with(&mut solver, vec![]), "number");
+        // A union containing `undefined` may trigger it.
+        let union = solver
+            .arena
+            .union(vec![solver.arena.string(), solver.arena.undefined()]);
+        assert_eq!(call_with(&mut solver, vec![union]), "number | string");
 
         // An opaque `unknown` argument stays open: no invented nullish/numeric default flow.
-        let inst_unknown = solver.instantiate(scheme, 0);
-        let (_, out_unknown) = solver.arena.fresh_var(0, span);
-        let arg_unknown = solver.arena.unknown();
-        let call_unknown = solver.arena.func(vec![arg_unknown], out_unknown);
-        solver.constrain(inst_unknown, call_unknown, span);
-        assert_eq!(crate::format_type(&solver.arena, out_unknown), "unknown");
+        let unknown_arg = solver.arena.unknown();
+        assert_eq!(call_with(&mut solver, vec![unknown_arg]), "unknown");
     }
 
     #[test]

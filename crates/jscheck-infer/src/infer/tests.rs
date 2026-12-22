@@ -239,8 +239,23 @@ const mixed = collect(1, "two");
 function withDefault(x = 0) {
   return x;
 }
+// A provably non-`undefined` argument never triggers the default.
 const defStr = withDefault("hi");
+//    ^? string
+const defNull = withDefault(null);
+//    ^? null
+// Explicit `undefined` and a missing argument do trigger the default.
+const defUndef = withDefault(undefined);
+//    ^? number
+const defOmitted = withDefault();
+//    ^? number
+// A union containing `undefined` may trigger it, so both types flow.
+const maybeStr = true ? undefined : "maybe";
+const defMaybe = withDefault(maybeStr);
 //    ^? number | string
+// An opaque argument stays open instead of acquiring the default.
+const defOpaque = withDefault(unresolvedValue);
+//    ^? unknown
 
 // Variadic higher-order wrapper preserving polymorphism (TEST_CORPUS §1)!
 function wrap(x) {

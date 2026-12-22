@@ -1,9 +1,11 @@
 //! Parameter binding, destructuring patterns, default values, and nullishness helpers.
 //!
-//! Default initializers defer their default lower bound until a concrete argument (or explicit
-//! `undefined`) arrives. Opaque `Unknown`/`Dynamic` boundaries already cover the omitted-argument
-//! case, so they must not invent a concrete nullish flow that was never observed. This is a
-//! project-specific Success-Typing extension; see `docs/REFERENCES.md` §5.
+//! Default initializers defer their default lower bound until a concrete `undefined` is
+//! observable in the incoming argument (explicit `undefined`, a missing argument, or a union
+//! containing `undefined`). A provably non-`undefined` argument never triggers the default,
+//! matching `if (x === undefined) { x = default; }`. Opaque `Unknown`/`Dynamic` boundaries
+//! must not invent a concrete nullish flow that was never observed. This is a project-specific
+//! Success-Typing extension; see `docs/REFERENCES.md` §5.
 
 use std::collections::BTreeMap;
 
@@ -144,9 +146,11 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                     combined,
                     span,
                 );
-                // The default is only a lower bound once inference sees a concrete argument (or an
-                // explicit `undefined`). An unconstrained `unknown` argument from an unresolved
-                // call/member must stay open instead of acquiring a provable nullish flow.
+                // The default is only a lower bound once inference sees a concrete `undefined`
+                // (explicit, missing, or inside a union). A provably non-`undefined` argument
+                // (e.g. `"hi"`) never triggers it, and an unconstrained `unknown` argument from
+                // an unresolved call/member must stay open instead of acquiring a provable
+                // nullish flow.
                 self.solver
                     .add_deferred_default_param(val_ty, default_ty, combined, span);
                 combined
