@@ -2058,9 +2058,28 @@ function generateConst(typeLength, value) {
 }
 const gc1 = generateConst(4, { isMatrix4: true, elements: [1, 2, 3] });
 //    ^? null | number[]
+// Note: `typeLength >= 4` is not yet a guard kind (numbers have no literal
+// refinement), so the multi-scrutinee flow cannot prune this call yet; the
+// diagnostic is fixed via then-branch filtering, but return pruning for
+// numeric comparisons needs literal numeric types first.
 const gc2 = generateConst(4, "not a matrix");
 //    ^? null
 const gc3 = generateConst(4, 0);
+//    ^? null
+
+// Two extractable conjuncts on different scrutinees: the conjunction must
+// prune both branches' returns (then iff *every* conjunct holds).
+function gatedElements(value, other) {
+  if (value && value.isMatrix2 && other.ready) {
+    return value.elements.map((x) => x);
+  }
+  return null;
+}
+const g1 = gatedElements({ isMatrix2: true, elements: [1, 2] }, { ready: true });
+//    ^? number[]
+const g2 = gatedElements({ isMatrix2: true, elements: [1, 2] }, { ready: false });
+//    ^? null
+const g3 = gatedElements("not a matrix", { ready: true });
 //    ^? null
 // @no-error
 "#,

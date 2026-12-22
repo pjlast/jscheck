@@ -266,6 +266,78 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         Some((sym, scrutinee_ty, guard))
     }
 
+    /// Extract guards for the whole condition as a conjunction over one or
+    /// more scrutinees. Prefers a single-scrutinee guard when the condition
+    /// collapses to one; otherwise requires *every* top-level `&&` conjunct to
+    /// be a single-scrutinee guard (partial coverage would unsoundly prune).
+    fn extract_resolved_branch_guards(
+        &mut self,
+        test: &'a Expression<'a>,
+    ) -> Option<Vec<(SymbolId, TypeId, GuardKind)>> {
+        if let Some(single) = self.extract_resolved_branch_guard(test) {
+            return Some(vec![single]);
+        }
+        let mut parts = Vec::new();
+        Self::and_conjuncts(test, &mut parts);
+        if parts.len() < 2 {
+            return None;
+        }
+        let mut guards = Vec::with_capacity(parts.len());
+        for part in parts {
+            let (sym, guard) = extract_branch_guard(part, &self.guard_ctx())?;
+            let entry = *self.symbols.get(&sym)?;
+            let scrutinee_ty = self.resolve_entry(entry);
+            guards.push((sym, scrutinee_ty, guard));
+        }
+        Some(guards)
+    }
+
+    fn and_conjuncts<'b>(expr: &'b Expression<'b>, out: &mut Vec<&'b Expression<'b>>) {
+        match unwrap_parens(expr) {
+            Expression::LogicalExpression(logical) if logical.operator == LogicalOperator::And => {
+                Self::and_conjuncts(&logical.left, out);
+                Self::and_conjuncts(&logical.right, out);
+            }
+            _ => out.push(expr),
+        }
+    }
+
+    /// Emit the guarded return-flow constraint joining two branch return
+    /// frames under a (possibly multi-scrutinee) conjunction guard.
+    fn emit_guarded_return_flow(
+        &mut self,
+        guards: &[(SymbolId, TypeId, GuardKind)],
+        then_val: TypeId,
+        else_val: TypeId,
+        span: Span,
+    ) {
+        let Some(parent) = self.return_stack.last_mut() else {
+            return;
+        };
+        let parent_ret = parent.ret_ty;
+        parent.saw_return = true;
+        match guards {
+            [(.., scrutinee_ty, guard)] => self.solver.add_deferred_conditional_flow(
+                *scrutinee_ty,
+                guard.clone(),
+                then_val,
+                else_val,
+                parent_ret,
+                span,
+            ),
+            _ => self.solver.add_deferred_conditional_flow_multi(
+                guards
+                    .iter()
+                    .map(|&(_, scrutinee_ty, ref guard)| (scrutinee_ty, guard.clone()))
+                    .collect(),
+                then_val,
+                else_val,
+                parent_ret,
+                span,
+            ),
+        }
+    }
+
     pub(super) fn apply_fallback_guard_filter(
         &mut self,
         base_symbols: &HashMap<SymbolId, BindingEntry>,
@@ -351,9 +423,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         rest: &'a [Statement<'a>],
         is_fn_body_tail: bool,
     ) -> bool {
-        let Some((guard_sym, scrutinee_ty, guard)) =
-            self.extract_resolved_branch_guard(&if_stmt.test)
-        else {
+        let Some(guards) = self.extract_resolved_branch_guards(&if_stmt.test) else {
             return false;
         };
 
@@ -371,13 +441,15 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         });
         self.terminated = false;
         self.apply_narrow_facts(&then_facts, span);
-        self.apply_fallback_guard_filter(
-            &base_symbols,
-            guard_sym,
-            scrutinee_ty,
-            guard.clone(),
-            span,
-        );
+        for (guard_sym, scrutinee_ty, guard) in &guards {
+            self.apply_fallback_guard_filter(
+                &base_symbols,
+                *guard_sym,
+                *scrutinee_ty,
+                guard.clone(),
+                span,
+            );
+        }
         let post_then_narrow = self.symbols.clone();
         self.infer_statement(&if_stmt.consequent);
         let then_frame = self.return_stack.pop().expect("return frame balanced");
@@ -393,13 +465,18 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             });
             self.terminated = false;
             self.apply_narrow_facts(&else_facts, span);
-            self.apply_fallback_guard_filter(
-                &base_symbols,
-                guard_sym,
-                scrutinee_ty,
-                negate_guard(guard.clone()),
-                span,
-            );
+            // Only a single-scrutinee guard can be negated for the else
+            // continuation; a conjunction implies only that some conjunct
+            // failed, so no per-scrutinee filter is sound there.
+            if let [(guard_sym, scrutinee_ty, guard)] = guards.as_slice() {
+                self.apply_fallback_guard_filter(
+                    &base_symbols,
+                    *guard_sym,
+                    *scrutinee_ty,
+                    negate_guard(guard.clone()),
+                    span,
+                );
+            }
             self.infer_statements_body(rest, is_fn_body_tail);
             let else_frame = self.return_stack.pop().expect("return frame balanced");
             let else_terminated = self.terminated;
@@ -423,18 +500,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 } else {
                     self.solver.arena.never()
                 };
-                if let Some(parent) = self.return_stack.last_mut() {
-                    let parent_ret = parent.ret_ty;
-                    parent.saw_return = true;
-                    self.solver.add_deferred_conditional_flow(
-                        scrutinee_ty,
-                        guard,
-                        then_val,
-                        else_val,
-                        parent_ret,
-                        span,
-                    );
-                }
+                self.emit_guarded_return_flow(&guards, then_val, else_val, span);
             }
 
             self.terminated = final_terminated;
@@ -445,31 +511,22 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         // letting the loop continue with `rest`!
         self.terminated = false;
         self.apply_narrow_facts(&else_facts, span);
-        self.apply_fallback_guard_filter(
-            &base_symbols,
-            guard_sym,
-            scrutinee_ty,
-            negate_guard(guard.clone()),
-            span,
-        );
+        if let [(guard_sym, scrutinee_ty, guard)] = guards.as_slice() {
+            self.apply_fallback_guard_filter(
+                &base_symbols,
+                *guard_sym,
+                *scrutinee_ty,
+                negate_guard(guard.clone()),
+                span,
+            );
+        }
         let post_else_narrow = self.symbols.clone();
         let else_symbols = std::mem::take(&mut self.symbols);
         let else_terminated = self.terminated;
 
-        if then_frame.saw_return
-            && let Some(parent) = self.return_stack.last_mut()
-        {
-            let parent_ret = parent.ret_ty;
-            parent.saw_return = true;
+        if then_frame.saw_return {
             let never = self.solver.arena.never();
-            self.solver.add_deferred_conditional_flow(
-                scrutinee_ty,
-                guard.clone(),
-                then_frame.ret_ty,
-                never,
-                parent_ret,
-                span,
-            );
+            self.emit_guarded_return_flow(&guards, then_frame.ret_ty, never, span);
         }
 
         self.merge_branches_guarded(
@@ -480,14 +537,14 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             &post_else_narrow,
             else_symbols,
             else_terminated,
-            Some((guard_sym, scrutinee_ty, guard)),
+            Some(guards),
             span,
         );
         false
     }
 
     fn infer_if_statement(&mut self, if_stmt: &'a IfStatement<'a>) {
-        let branch_guard = self.extract_resolved_branch_guard(&if_stmt.test);
+        let branch_guards = self.extract_resolved_branch_guards(&if_stmt.test);
         self.infer_expression(&if_stmt.test);
         let span = self.shift_raw_span(if_stmt.span);
         let base_symbols = self.symbols.clone();
@@ -498,7 +555,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         let then_this_guards = extract_this_prop_guards(&if_stmt.test, self.scoping, true);
         let else_this_guards = extract_this_prop_guards(&if_stmt.test, self.scoping, false);
 
-        let track_guarded_returns = branch_guard.is_some() && !self.return_stack.is_empty();
+        let track_guarded_returns = branch_guards.is_some() && !self.return_stack.is_empty();
 
         // Consequent branch with positive narrowing facts.
         let then_sub_frame = if track_guarded_returns {
@@ -514,14 +571,16 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.terminated = false;
         self.apply_narrow_facts(&then_facts, span);
         self.apply_this_prop_guards(&then_this_guards, span);
-        if let Some((guard_sym, scrutinee_ty, ref guard)) = branch_guard {
-            self.apply_fallback_guard_filter(
-                &base_symbols,
-                guard_sym,
-                scrutinee_ty,
-                guard.clone(),
-                span,
-            );
+        if let Some(guards) = &branch_guards {
+            for (guard_sym, scrutinee_ty, guard) in guards {
+                self.apply_fallback_guard_filter(
+                    &base_symbols,
+                    *guard_sym,
+                    *scrutinee_ty,
+                    guard.clone(),
+                    span,
+                );
+            }
         } else {
             self.apply_conjunct_guard_filters(&if_stmt.test, span);
         }
@@ -551,11 +610,14 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         self.terminated = false;
         self.apply_narrow_facts(&else_facts, span);
         self.apply_this_prop_guards(&else_this_guards, span);
-        if let Some((guard_sym, scrutinee_ty, ref guard)) = branch_guard {
+        // Only a single-scrutinee guard can be negated for the else branch;
+        // for a conjunction, the else branch implies only that *some*
+        // conjunct failed, so no per-scrutinee filter is sound there.
+        if let Some([(guard_sym, scrutinee_ty, guard)]) = branch_guards.as_deref() {
             self.apply_fallback_guard_filter(
                 &base_symbols,
-                guard_sym,
-                scrutinee_ty,
+                *guard_sym,
+                *scrutinee_ty,
                 negate_guard(guard.clone()),
                 span,
             );
@@ -579,13 +641,9 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             _ => base_this_props,
         };
 
-        if let (Some((_, scrutinee_ty, guard)), Some(tf), Some(ef)) =
-            (&branch_guard, then_frame, else_frame)
+        if let (Some(guards), Some(tf), Some(ef)) = (&branch_guards, then_frame, else_frame)
             && (tf.saw_return || ef.saw_return)
-            && let Some(parent) = self.return_stack.last_mut()
         {
-            let parent_ret = parent.ret_ty;
-            parent.saw_return = true;
             let then_val = if tf.saw_return {
                 tf.ret_ty
             } else {
@@ -596,14 +654,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             } else {
                 self.solver.arena.never()
             };
-            self.solver.add_deferred_conditional_flow(
-                *scrutinee_ty,
-                guard.clone(),
-                then_val,
-                else_val,
-                parent_ret,
-                span,
-            );
+            self.emit_guarded_return_flow(guards, then_val, else_val, span);
         }
 
         self.merge_branches_guarded(
@@ -614,7 +665,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
             &post_else_narrow,
             else_symbols,
             else_terminated,
-            branch_guard,
+            branch_guards,
             span,
         );
     }
@@ -1120,7 +1171,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
         post_else_narrow: &HashMap<SymbolId, BindingEntry>,
         else_symbols: HashMap<SymbolId, BindingEntry>,
         else_terminated: bool,
-        branch_guard: Option<(SymbolId, TypeId, GuardKind)>,
+        branch_guards: Option<Vec<(SymbolId, TypeId, GuardKind)>>,
         span: Span,
     ) {
         match (then_terminated, else_terminated) {
@@ -1137,7 +1188,7 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                 self.terminated = false;
             }
             (false, false) => {
-                if let Some((_, scrutinee_ty, guard)) = branch_guard {
+                if let Some(guards) = &branch_guards {
                     let mut merged = then_symbols;
                     let mut keys: Vec<SymbolId> = merged.keys().copied().collect();
                     keys.sort_unstable();
@@ -1163,14 +1214,32 @@ impl<'a, 'e> InferCtx<'a, 'e> {
                         let ty_a = self.resolve_entry(a);
                         let ty_b = self.resolve_entry(b);
                         let (_, phi) = self.solver.arena.fresh_var(self.level, span);
-                        self.solver.add_deferred_conditional_flow(
-                            scrutinee_ty,
-                            guard.clone(),
-                            ty_a,
-                            ty_b,
-                            phi,
-                            span,
-                        );
+                        match guards.as_slice() {
+                            [(.., scrutinee_ty, guard)] => {
+                                self.solver.add_deferred_conditional_flow(
+                                    *scrutinee_ty,
+                                    guard.clone(),
+                                    ty_a,
+                                    ty_b,
+                                    phi,
+                                    span,
+                                );
+                            }
+                            _ => {
+                                self.solver.add_deferred_conditional_flow_multi(
+                                    guards
+                                        .iter()
+                                        .map(|&(_, scrutinee_ty, ref guard)| {
+                                            (scrutinee_ty, guard.clone())
+                                        })
+                                        .collect(),
+                                    ty_a,
+                                    ty_b,
+                                    phi,
+                                    span,
+                                );
+                            }
+                        }
                         merged.insert(sym_id, BindingEntry::Mono(phi));
                     }
                     self.symbols = merged;

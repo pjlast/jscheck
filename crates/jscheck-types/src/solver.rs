@@ -249,6 +249,18 @@ pub enum DeferredConstraint {
         out: TypeId,
         span: Span,
     },
+    /// Conjunction of conditional flows over several scrutinees: the `then`
+    /// branch is taken iff *every* `(scrutinee, guard)` pair evaluates
+    /// `AlwaysTrue` on the corresponding leaves. Used for multi-symbol `&&`
+    /// conditions (e.g. `typeLength >= 4 && value && (value.isMatrix2 || …)`),
+    /// where no single scrutinee captures the whole condition.
+    ConditionalFlowMulti {
+        guards: Vec<(TypeId, GuardKind)>,
+        then_ty: TypeId,
+        else_ty: TypeId,
+        out: TypeId,
+        span: Span,
+    },
 }
 
 /// Maximum structural subtyping recursion depth before widening/stopping to guarantee
@@ -770,8 +782,45 @@ impl Solver {
                         vec![nsc],
                     )
                 }
+                DeferredConstraint::ConditionalFlowMulti {
+                    guards,
+                    then_ty,
+                    else_ty,
+                    out,
+                    span,
+                } => {
+                    let mut ng = Vec::with_capacity(guards.len());
+                    let mut watched = Vec::with_capacity(guards.len());
+                    for (sc, g) in guards {
+                        let nsc = self.graft_type(src, *sc, map, clear_origins);
+                        ng.push((nsc, self.graft_guard(src, g, map)));
+                        watched.push(nsc);
+                    }
+                    (
+                        DeferredConstraint::ConditionalFlowMulti {
+                            guards: ng,
+                            then_ty: self.graft_type(src, *then_ty, map, clear_origins),
+                            else_ty: self.graft_type(src, *else_ty, map, clear_origins),
+                            out: self.graft_type(src, *out, map, clear_origins),
+                            span: map_span(*span),
+                        },
+                        watched,
+                    )
+                }
             };
             let new_idx = self.deferred.len();
+            // Watch every scrutinee of a multi-guard flow individually; the
+            // single-guard arms below only handle one pair.
+            if let DeferredConstraint::ConditionalFlowMulti { guards, .. } = &mapped {
+                for (sc, g) in guards {
+                    self.watch_vars_for_guard(*sc, g, new_idx);
+                }
+                self.deferred.push(mapped);
+                for w in watched {
+                    self.watch_vars_in(w, new_idx);
+                }
+                continue;
+            }
             let guard_watch = match &mapped {
                 DeferredConstraint::ConditionalFlow {
                     scrutinee, guard, ..
@@ -1037,6 +1086,37 @@ impl Solver {
         self.fire_deferred_indexed(idx, &constraint);
     }
 
+    /// Register a deferred conditional branch constraint over a conjunction of
+    /// `(scrutinee, guard)` pairs: `then_ty` flows into `out` iff every guard
+    /// holds, `else_ty` iff at least one guard fails.
+    pub fn add_deferred_conditional_flow_multi(
+        &mut self,
+        guards: Vec<(TypeId, GuardKind)>,
+        then_ty: TypeId,
+        else_ty: TypeId,
+        out: TypeId,
+        span: Span,
+    ) {
+        if self.deferred.len() >= MAX_DEFERRED_CONSTRAINTS {
+            self.constrain(then_ty, out, span);
+            self.constrain(else_ty, out, span);
+            return;
+        }
+        let constraint = DeferredConstraint::ConditionalFlowMulti {
+            guards: guards.clone(),
+            then_ty,
+            else_ty,
+            out,
+            span,
+        };
+        let idx = self.deferred.len();
+        self.deferred.push(constraint.clone());
+        for (scrutinee, guard) in &guards {
+            self.watch_vars_for_guard(*scrutinee, guard, idx);
+        }
+        self.fire_deferred_indexed(idx, &constraint);
+    }
+
     /// Watch `scrutinee` and, for property-inspecting guards (including nested paths `o.a.b`),
     /// also watch the referenced field cells on any concrete object lower bounds so late
     /// weak-update mutations wake the guard.
@@ -1180,6 +1260,11 @@ impl Solver {
                         scrutinee, guard, ..
                     } => {
                         self.watch_vars_for_guard(*scrutinee, guard, idx);
+                    }
+                    DeferredConstraint::ConditionalFlowMulti { guards, .. } => {
+                        for (scrutinee, guard) in guards {
+                            self.watch_vars_for_guard(*scrutinee, guard, idx);
+                        }
                     }
                 }
                 self.fire_deferred_indexed(idx, &c);
@@ -1433,7 +1518,102 @@ impl Solver {
                     self.constrain(else_ty, out, span);
                 }
             }
+            DeferredConstraint::ConditionalFlowMulti {
+                ref guards,
+                then_ty,
+                else_ty,
+                out,
+                span,
+            } => {
+                let (need_then, need_else) = self.eval_conditional_flow_multi(guards);
+                if need_then {
+                    self.constrain(then_ty, out, span);
+                }
+                if need_else {
+                    self.constrain(else_ty, out, span);
+                }
+            }
         }
+    }
+
+    /// Evaluate a conjunction of `(scrutinee, guard)` pairs. Returns whether
+    /// the `then` branch (all guards true) and/or `else` branch (some guard
+    /// false) is still possible. Scrutinee leaves are independent, so the
+    /// conjunction is decidable only over the cartesian product of leaf sets;
+    /// any `Either` outcome, unknown scrutinee, or combination explosion
+    /// conservatively needs both branches.
+    fn eval_conditional_flow_multi(&self, guards: &[(TypeId, GuardKind)]) -> (bool, bool) {
+        if guards.is_empty() {
+            return (true, false);
+        }
+        let mut per_scrutinee: Vec<Vec<TypeId>> = Vec::with_capacity(guards.len());
+        let mut any_unbound = false;
+        for &(scrutinee, _) in guards {
+            let mut leaves = Vec::new();
+            let mut saw_unknown = false;
+            let mut visited = HashSet::new();
+            self.collect_conditional_leaves(scrutinee, &mut leaves, &mut saw_unknown, &mut visited);
+            if saw_unknown {
+                // An `Unknown` scrutinee may satisfy or fail its guard.
+                return (true, true);
+            }
+            if leaves.is_empty() {
+                // Not-yet-bound scrutinee: defer until lower bounds arrive,
+                // mirroring the single-scrutinee `ConditionalFlow`.
+                any_unbound = true;
+            }
+            per_scrutinee.push(leaves);
+        }
+        if any_unbound {
+            return (false, false);
+        }
+        let total: usize = per_scrutinee.iter().map(|l| l.len()).product();
+        if total > 64 {
+            return (true, true);
+        }
+        let mut combos: Vec<Vec<TypeId>> = vec![Vec::new()];
+        for leaves in &per_scrutinee {
+            let mut next = Vec::with_capacity(combos.len() * leaves.len());
+            for combo in &combos {
+                for &leaf in leaves {
+                    let mut c = combo.clone();
+                    c.push(leaf);
+                    next.push(c);
+                }
+            }
+            combos = next;
+        }
+        let mut need_then = false;
+        let mut need_else = false;
+        for combo in combos {
+            let mut verdict = GuardOutcome::AlwaysTrue;
+            for ((_, guard), &leaf) in guards.iter().zip(combo.iter()) {
+                let mut eval_visited = HashSet::new();
+                match self.eval_guard_on_leaf(leaf, guard, &mut eval_visited) {
+                    GuardOutcome::AlwaysFalse => {
+                        verdict = GuardOutcome::AlwaysFalse;
+                        break;
+                    }
+                    GuardOutcome::Either => {
+                        verdict = GuardOutcome::Either;
+                        break;
+                    }
+                    GuardOutcome::AlwaysTrue => {}
+                }
+            }
+            match verdict {
+                GuardOutcome::AlwaysTrue => need_then = true,
+                GuardOutcome::AlwaysFalse => need_else = true,
+                GuardOutcome::Either => {
+                    need_then = true;
+                    need_else = true;
+                }
+            }
+            if need_then && need_else {
+                break;
+            }
+        }
+        (need_then, need_else)
     }
 
     fn collect_conditional_leaves(
@@ -2626,6 +2806,53 @@ impl Solver {
                                 new_else,
                                 new_out,
                                 span,
+                            );
+                        }
+                        DeferredConstraint::ConditionalFlowMulti {
+                            guards,
+                            then_ty,
+                            else_ty,
+                            out,
+                            span,
+                        } => {
+                            let new_guards: Vec<(TypeId, GuardKind)> = guards
+                                .iter()
+                                .map(|&(sc, ref g)| {
+                                    (
+                                        self.instantiate_rec(
+                                            sc,
+                                            scheme.level,
+                                            at_level,
+                                            &mut copies,
+                                            &mut ty_cache,
+                                        ),
+                                        g.clone(),
+                                    )
+                                })
+                                .collect();
+                            let new_then = self.instantiate_rec(
+                                then_ty,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            let new_else = self.instantiate_rec(
+                                else_ty,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            let new_out = self.instantiate_rec(
+                                out,
+                                scheme.level,
+                                at_level,
+                                &mut copies,
+                                &mut ty_cache,
+                            );
+                            self.add_deferred_conditional_flow_multi(
+                                new_guards, new_then, new_else, new_out, span,
                             );
                         }
                     }
